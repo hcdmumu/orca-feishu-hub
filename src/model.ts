@@ -1,0 +1,572 @@
+import { z } from 'zod'
+import { randomUUID, createHash } from 'node:crypto'
+import permissions from './scopes.json'
+import {
+  eventName,
+  callbackName,
+  scopeGroups,
+  defaultScopeGroupIds,
+  requiredScopeGroupIds,
+  normalizeScopeGroups,
+  resolveTenantScopes,
+  buildScopeManifest,
+  buildAddons
+} from './permissions'
+export {
+  eventName,
+  callbackName,
+  scopeGroups,
+  defaultScopeGroupIds,
+  requiredScopeGroupIds,
+  normalizeScopeGroups,
+  resolveTenantScopes,
+  buildScopeManifest,
+  buildAddons
+}
+export const scopes = permissions.scopes.tenant
+export const addons = buildAddons()
+export const uid = () => randomUUID()
+export const hash = (...args: unknown[]) =>
+  createHash('sha256').update(JSON.stringify(args)).digest('hex')
+export class Issue extends Error {}
+export function requireThat(val: unknown, message: string): asserts val {
+  if (!val) throw new Issue(message)
+}
+export const reason = (e: unknown) =>
+  e instanceof Issue ? e.message : '服务暂时不可用，请检查连接和权限'
+const id = z
+  .string()
+  .min(1)
+  .max(180)
+  .regex(/^[\w:.~-]+$/)
+  .refine((x) => !['constructor', '__proto__', 'prototype'].includes(x))
+const label = z
+  .string()
+  .trim()
+  .min(1)
+  .max(24)
+  .regex(/^[\p{L}\p{N}_· -]+$/u)
+const ids = z.array(id).max(500)
+export const modes = ['流式卡片', '简洁文本', '分步折叠'] as const
+const policy = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('new') }),
+  z.object({
+    kind: z.literal('seed'),
+    summary: z.string().trim().min(1).max(4000),
+    version: z.number().int().positive()
+  }),
+  z.object({ kind: z.literal('bind'), chat: id, consent: z.literal(true) }),
+  z.object({
+    kind: z.literal('branch'),
+    source: id,
+    anchor: id,
+    preview: z.string().max(160),
+    date: z.string().max(60),
+    branches: ids.min(1),
+    consent: z.literal(true)
+  })
+])
+const feature = z.object({
+  key: id,
+  bot: id,
+  name: label,
+  alias: label.regex(/^\S+$/),
+  enabled: z.boolean(),
+  public: z.boolean(),
+  dm: z.boolean().default(true),
+  groupAt: z.boolean().default(true),
+  members: ids,
+  groups: ids,
+  delegate: z.boolean().default(false),
+  mode: z.enum(modes),
+  policy
+})
+const rules = z.object({
+  dm: z.boolean().default(true),
+  at: z.boolean().default(true),
+  people: ids.default([]),
+  groups: ids.default([]),
+  history: z.number().int().min(0).max(50),
+  fallback: z.union([id, z.literal('')]),
+  features: z.array(feature).max(50),
+  overrides: z
+    .array(
+      z.object({
+        group: id,
+        defaultKey: z.union([id, z.literal('')]),
+        policies: z.array(z.object({ key: id, policy }))
+      })
+    )
+    .max(100),
+  relay: z.boolean().default(false),
+  accessVersion: z.number().int().optional()
+})
+export type Rules = z.infer<typeof rules>
+export type Feature = z.infer<typeof feature>
+export type Policy = z.infer<typeof policy>
+export type Identity = {
+  app: string
+  tenant: string
+  owner: string
+  ownerName?: string
+  self: string
+  name: string
+  avatar?: string
+}
+export type Named = { id: string; name: string }
+export type Chat = Named & {
+  home: boolean
+  closed: boolean
+  rawName?: string
+  updatedAt?: string
+  lastActivityAt?: number
+  lastAsked?: string
+  lastSaid?: string
+}
+export type Channel = { room: string; dm: boolean; actor: string }
+export type Resource = { kind: 'image' | 'file'; key: string; name: string }
+export type Msg = {
+  id: string
+  time: number
+  root?: string
+  parent?: string
+  thread?: string
+  text: string
+  files: Resource[]
+  forward?: boolean
+  mediaWarning?: boolean
+  removed?: boolean
+  own?: boolean
+  senderId?: string
+  senderName?: string
+  senderType?: string
+  replies?: Msg[]
+}
+export type Incoming = IdentityEvent & Channel & Msg & { at: boolean; hydrate?: boolean }
+export type IdentityEvent = { app: string; tenant: string; event: string }
+export type Click = IdentityEvent &
+  Channel & {
+    token: string
+    card: string
+    thread?: string
+    form: Record<string, unknown>
+    pick?: number
+    quote?: string
+  }
+export type Decision = { prompt: string; options: string[]; multi: boolean; recommended?: number }
+export type Question = {
+  number: number
+  version: number
+  event: string
+  uid: string
+  title?: string
+  body?: string
+  decisions: Decision[]
+}
+export type Topic = {
+  key: string
+  bot: string
+  room: string
+  dm: boolean
+  person: string
+  root: string
+  thread?: string
+  chat?: string
+  strategy: Policy['kind']
+  source?: string
+  anchor?: string
+  version: number
+  cursor: number
+  seen: string[]
+  lastSeenMessageId?: string
+  lastSeenAtMs?: number
+  syncedRulesHash?: string
+  syncedChatId?: string
+  policyVersion: number
+  label: string
+  lastInputId?: string
+  lastDeliveredAt?: number
+  lastDeliveredTextHash?: string
+  lastDeliveredTurnId?: string
+  lastObservedActivityAt?: number
+  lastObservedSaidHash?: string
+  lastActiveAt?: number
+  watchActive?: boolean
+  jobTags?: string[]
+  deliveredHashes?: string[]
+  handledQuestions?: string[]
+  desktopInterruptedAt?: number
+}
+export type Stage =
+  | 'recovering'
+  | 'choose'
+  | 'queued'
+  | 'creating'
+  | 'verifying'
+  | 'running'
+  | 'asking'
+  | 'answering'
+  | 'outbox'
+  | 'review'
+  | 'done'
+export type Job = {
+  id: string
+  topic: string
+  input: Incoming
+  stage: Stage
+  start: number
+  policy?: Policy
+  request?: string
+  reply?: string
+  progress?: string
+  stream?: { card: string; seq: number; hash?: string; closed?: boolean; failed?: boolean }
+  pages?: number
+  before?: { room?: number; thread?: number }
+  noted?: boolean
+  waitingFor?: string
+
+  error?: string
+  attempt?: number
+  retry?: number
+  dir?: string
+  answerBy?: string
+  lastCheck?: number
+  partial?: string
+  sourceCount?: number
+  present?: string[]
+  latestMessageId?: string
+  latestAtMs?: number
+  rulesHash?: string
+  outAt?: number
+  parts?: number
+  shared?: string
+  interimHash?: string
+  activityAt?: number
+  saidHash?: string
+  asyncFollowUp?: boolean
+  replay?: { key: string; text: string; terminal?: string; subject?: string }
+}
+export type Ticket = {
+  token: string
+  job: string
+  type: 'ask' | 'choose' | 'probe'
+  card?: string
+  expires: number
+  choices?: string[]
+  q?: Question
+  state: 'open' | 'locked' | 'accepted' | 'closed'
+  actor?: string
+  at?: number
+  nonce?: string
+  digest?: string
+  receipt?: string
+  sent?: boolean
+}
+export type State = {
+  identity: Identity
+  directory?: { groups: Named[]; people: Named[] }
+  rules: Rules
+  revision: number
+  online: boolean
+  topics: Record<string, Topic>
+  refs: Record<string, string>
+  seen: Record<string, number>
+  jobs: Record<string, Job>
+  cards: Record<string, Ticket>
+  logs: { time: number; note: string }[]
+  checks: Record<string, number>
+  grants: string[] | null
+  chatRules?: Record<string, string>
+}
+export function fresh(identity: Identity): State {
+  return {
+    identity,
+    rules: {
+      dm: true,
+      at: true,
+      people: [],
+      groups: [],
+      features: [],
+      history: 10,
+      fallback: '',
+      overrides: [],
+      relay: false,
+      accessVersion: 2
+    },
+    revision: 0,
+    online: false,
+    topics: {},
+    refs: {},
+    seen: {},
+    jobs: {},
+    cards: {},
+    logs: [],
+    checks: {},
+    grants: null
+  }
+}
+export function log(s: State, note: string) {
+  s.logs.unshift({ note, time: Date.now() })
+  s.logs.length = Math.min(60, s.logs.length)
+}
+function migrateLegacyPolicy(p: unknown): unknown {
+  if (p && typeof p === 'object' && !Array.isArray(p) && (p as Record<string, unknown>).kind === 'fork') {
+    return { kind: 'new' }
+  }
+  return p
+}
+function migratePoliciesInRules(obj: Record<string, any>): Record<string, any> {
+  let changed = false
+  const features = Array.isArray(obj.features)
+    ? obj.features.map((f: any) => {
+        if (!f || typeof f !== 'object') return f
+        const nextPolicy = migrateLegacyPolicy(f.policy)
+        if (nextPolicy === f.policy) return f
+        changed = true
+        return { ...f, policy: nextPolicy }
+      })
+    : obj.features
+  const overrides = Array.isArray(obj.overrides)
+    ? obj.overrides.map((o: any) => {
+        if (!o || typeof o !== 'object' || !Array.isArray(o.policies)) return o
+        let oChanged = false
+        const policies = o.policies.map((entry: any) => {
+          if (!entry || typeof entry !== 'object') return entry
+          const nextPolicy = migrateLegacyPolicy(entry.policy)
+          if (nextPolicy === entry.policy) return entry
+          oChanged = true
+          changed = true
+          return { ...entry, policy: nextPolicy }
+        })
+        return oChanged ? { ...o, policies } : o
+      })
+    : obj.overrides
+  return changed ? { ...obj, features, overrides } : obj
+}
+export function upgradeRules(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const obj = migratePoliciesInRules(raw as Record<string, any>)
+  if (obj.accessVersion === 2 || !Array.isArray(obj.features)) return obj
+  const needsCarry = obj.features.some(
+    (f: any) =>
+      f &&
+      typeof f === 'object' &&
+      (typeof f.dm !== 'boolean' || typeof f.groupAt !== 'boolean' || typeof f.delegate !== 'boolean')
+  )
+  if (!needsCarry) {
+    return { ...obj, accessVersion: 2 }
+  }
+  const outerGroups: string[] = Array.isArray(obj.groups) ? obj.groups : []
+  const outerPeople: string[] = Array.isArray(obj.people) ? obj.people : []
+  const outerDm = obj.dm !== false
+  const outerAt = obj.at !== false
+  const outerRelay = obj.relay === true
+  const features = obj.features.map((f: any) => {
+    if (!f || typeof f !== 'object') return f
+    const fGroups: string[] = Array.isArray(f.groups) ? f.groups : []
+    const fMembers: string[] = Array.isArray(f.members) ? f.members : []
+    const groups = fGroups.length
+      ? outerGroups.length
+        ? fGroups.filter((g) => outerGroups.includes(g))
+        : [...fGroups]
+      : [...outerGroups]
+    const members = fMembers.length
+      ? outerPeople.length
+        ? fMembers.filter((m) => outerPeople.includes(m))
+        : []
+      : []
+    return {
+      ...f,
+      dm: typeof f.dm === 'boolean' ? f.dm : outerDm && !fGroups.length,
+      groupAt: typeof f.groupAt === 'boolean' ? f.groupAt : outerAt,
+      groups,
+      members,
+      delegate: typeof f.delegate === 'boolean' ? f.delegate : outerRelay
+    }
+  })
+  return {
+    ...obj,
+    dm: true,
+    at: true,
+    people: [],
+    groups: [],
+    relay: false,
+    accessVersion: 2,
+    features
+  }
+}
+export function migrateLegacyState(state: State): State {
+  state.rules = validate(state.rules)
+  if (state.topics && typeof state.topics === 'object') {
+    for (const t of Object.values(state.topics)) {
+      if ((t.strategy as string) === 'fork') {
+        t.strategy = 'new'
+        delete t.source
+        delete (t as Record<string, unknown>).sourceTitle
+      }
+    }
+  }
+  if (state.jobs && typeof state.jobs === 'object') {
+    for (const j of Object.values(state.jobs)) {
+      if ((j.policy as Record<string, unknown> | undefined)?.kind === 'fork') {
+        j.policy = { kind: 'new' }
+      }
+    }
+  }
+  return state
+}
+export function validate(raw: unknown) {
+  const r = rules.safeParse(upgradeRules(raw))
+  requireThat(r.success, '请检查别名、群、成员、会话和确认项，历史范围为 0–50')
+  const v = { ...r.data, accessVersion: 2 }
+  const unique = (xs: string[]) => new Set(xs).size === xs.length
+  const keys = v.features.map((f) => f.key)
+  requireThat(unique(keys) && unique(v.features.map((f) => normalize(f.alias))), '绑定或别名不能重复')
+  requireThat(!v.fallback || keys.includes(v.fallback), '默认 Bot 不存在')
+  requireThat(unique(v.overrides.map((x) => x.group)), '同一群不能配置两个默认值')
+  const used = new Set<string>(),
+    sources = new Set<string>()
+  for (const f of v.features) {
+    requireThat(
+      f.policy.kind === 'new' || f.policy.kind === 'bind',
+      '新话题方式仅支持新建独立会话或复用固定会话'
+    )
+    if (f.policy.kind === 'bind') {
+      requireThat(!used.has(f.policy.chat), '同一会话不能重复用于多个 Bot 或规则')
+      used.add(f.policy.chat)
+    }
+  }
+  for (const o of v.overrides) {
+    requireThat(!o.defaultKey || keys.includes(o.defaultKey), '群默认 Bot 不存在')
+    requireThat(unique(o.policies.map((x) => x.key)), '同一个群内每个 Bot 只能有一种会话方式')
+    for (const { key, policy: p } of o.policies) {
+      requireThat(keys.includes(key), '群规则缺少对应的 Bot')
+      if (p.kind === 'branch') sources.add(p.source)
+      for (const chat of p.kind === 'branch' ? p.branches : p.kind === 'bind' ? [p.chat] : []) {
+        requireThat(!used.has(chat), '同一会话不能重复用于其他群规则或分支')
+        used.add(chat)
+      }
+    }
+  }
+  for (const source of sources) requireThat(!used.has(source), '不允许向分支源会话投递')
+  return v
+}
+export const normalize = (x: string) => x.normalize('NFKC').toLowerCase()
+export function featureAllowed(s: State, c: Channel, f: Feature) {
+  const i = s.identity
+  if (!c.actor || !i.owner || !i.tenant || !f.enabled) return false
+  if (c.dm ? !f.dm : !f.groupAt) return false
+  if (!c.dm && f.groups.length && !f.groups.includes(c.room)) return false
+  if (c.actor !== i.owner && !f.members.includes(c.actor)) return false
+  return true
+}
+export function allowed(s: State, c: Channel, f?: Feature) {
+  const i = s.identity
+  if (!c.actor || !i.owner || !i.tenant) return false
+  if (f) return featureAllowed(s, c, f)
+  if (!s.rules.features.length) return c.actor === i.owner
+  return s.rules.features.some((x) => featureAllowed(s, c, x))
+}
+export const scope = (m: Channel) => [m.dm ? 'dm' : 'group', m.room, m.dm ? m.actor : '']
+export const ref = (m: Channel, value: string) => hash(...scope(m), value)
+export function findTopic(s: State, m: Incoming) {
+  const hits = [m.thread, m.root, m.parent, m.id]
+    .filter(Boolean)
+    .map((x) => s.refs[ref(m, x!)])
+    .filter(Boolean)
+  requireThat(new Set(hits).size <= 1, '回复链存在冲突，请引用唯一的原话题')
+  return hits[0] || ''
+}
+export function permitted(s: State, t: Topic, c: Channel) {
+  const f = s.rules.features.find((f) => f.key === t.key && f.bot === t.bot)
+  return !!(
+    f &&
+    allowed(s, c, f) &&
+    t.room === c.room &&
+    t.dm === c.dm &&
+    (!t.dm || t.person === c.actor)
+  )
+}
+export function route(s: State, m: Incoming, selected?: string) {
+  if (m.app !== s.identity.app || m.tenant !== s.identity.tenant || !allowed(s, m))
+    return { stop: '消息来源或发送人未获授权' }
+  const topic = findTopic(s, m),
+    bound = s.topics[topic]
+  if (!m.dm && !m.at && !bound) return { stop: '群首问需要真实 @' }
+  if (!bound && m.parent && m.dm)
+    return { stop: '无法确认原话题，请引用原问题或回复卡，或另发新消息', hint: true }
+  const list = s.rules.features.filter((f) => allowed(s, m, f))
+  const alias = m.text.match(/^\/([^\s]+)/u)?.[1]
+  const override = !m.dm ? s.rules.overrides.find((o) => o.group === m.room) : undefined
+  const exact = alias ? list.find((f) => normalize(f.alias) === normalize(alias)) : undefined
+  if (bound && !permitted(s, bound, m)) return { stop: '该话题已暂停或无权访问' }
+  if (bound && alias && bound.key !== exact?.key)
+    return { stop: '此话题已绑定，请另开新话题切换 Bot', hint: true }
+  let key = bound?.key || selected || exact?.key || override?.defaultKey || s.rules.fallback
+  if ((alias && !exact) || !list.length) return { stop: 'Bot 不可用或未授权' }
+  const f = key ? list.find((f) => f.key === key) : list.length === 1 ? list[0] : undefined
+  if (key && !f) return { stop: '指定的 Bot 已暂停或不可用' }
+  if (!f) return { choices: list.filter((x) => x.public), topic }
+  const policy = override?.policies.find((p) => p.key === f.key)?.policy || f.policy
+  return {
+    feature: f,
+    topic,
+    policy,
+    why: bound
+      ? '续用原话题'
+      : selected
+        ? '发起人选择'
+        : alias
+          ? '显式别名'
+          : override?.defaultKey
+            ? '群默认'
+            : s.rules.fallback
+              ? '机器人默认'
+              : '唯一可用'
+  }
+}
+// Correlation syntax is reserved, not the ordinary FT- business prefix.
+// Match both bare protocol tokens and malformed or repeated control envelopes.
+export function privateControl(value: string) {
+  const normalized = value.normalize('NFKC').replace(/[\u200B-\u200F\u2060\uFEFF]/gu, '')
+  const compact = normalized.replace(/\s+/g, '')
+  return /(?:\[\s*FT\s*[-_:]|FT-(?:READ|PAIR|AUTH|ACK|TOKEN)[-_:]|FT-[a-f0-9]{16,}|FT-[a-z0-9_]{24,}|ACK-[a-z0-9]{12,}|ORCA-[A-Z0-9]{6}\b|配对(?:码)?[-:：=]|(?:测试)?授权码[:=])/iu.test(
+    compact
+  )
+}
+export function historicalText(x: string) {
+  return (!x.trim() || safe(x)) && !/(?:\bQA-[\w-]{3,}|\bORCA-[A-Z0-9]{6}\b|校验码\s*[:：=]|配对[-：:])/iu.test(x)
+}
+export function diagnostic(value: string | undefined) {
+  return !value || historicalText(value) ? value : '内容已隐藏，请在本机核对'
+}
+export function safe(x: string) {
+  return (
+    !!x.trim() &&
+    !privateControl(x) &&
+    !/(?:\b(?:app[_ -]?secret|client[_ -]?secret|private[_ -]?key|tenant[_ -]?access[_ -]?token|refresh[_ -]?token|authorization)\b|(?:token|密钥|密码|凭据|授权码)["']?\s*[:=：]|(?:img_v\d+_|file_v\d+_|ap1-)[\w-]{6,})/iu.test(
+      x.normalize('NFKC')
+    ) &&
+    !/(?:<\s*\/?(?:think|analysis|reasoning|at|script)\b|私钥|内部推理|思维链|终端原文|(?:^|\n)(?:\$ |Traceback \(|at \w+ \()|\b(?:secret|api[_ -]?key|password|access[_ -]?token)\b|(?:^|\s)(?:sudo|curl|export|ssh|bash|zsh)\s|(?:\/(?:Users|home|private|var|tmp|etc|Volumes|root|opt|mnt|Windows)\/|~\/|[a-z]:\\|file:\/\/)|(?:token|password|secret|api[_-]?key|密钥|密码|凭据|授权码)\s*[:=：]|(?:sk-|ghp_|xox[bpa]-|Bearer\s+|ou_|oc_|om_|cli_|orca_session_id:)[\w-]{5,}|-----BEGIN|https?:\/\/\S*[?&]\S+=|[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})/im.test(
+      x
+    )
+  )
+}
+export function scopeDiff(grants: string[] | null, checks: Record<string, number> = {}) {
+  const literal = grants === null ? null : scopes.filter((k) => !grants.includes(k))
+  const covered: Record<string, string> = {}
+  for (const scope of literal || []) {
+    if (['im:chat:readonly', 'im:chat.group_info:readonly'].includes(scope)) {
+      if (checks.groupDetail && checks.groupSearch) covered[scope] = '群能力已验证'
+      else if (grants?.includes('im:chat:read')) covered[scope] = '已有群读取权限'
+    }
+    if (scope === 'im:message:readonly' && grants?.includes('im:message'))
+      covered[scope] = '已有消息读写权限'
+  }
+  return {
+    literal,
+    covered,
+    missing: literal?.filter((k) => !covered[k]) ?? null,
+    extra: grants?.filter((k) => !scopes.includes(k)) || []
+  }
+}

@@ -1,0 +1,1686 @@
+import { historyPage } from './scoped-history'
+import {
+  allowed,
+  findTopic,
+  hash,
+  Issue,
+  log,
+  permitted,
+  privateControl,
+  reason,
+  ref,
+  requireThat,
+  route,
+  safe,
+  uid,
+  type State,
+  type Job,
+  type Topic,
+  type Ticket,
+  type Click,
+  type Incoming,
+  type IdentityEvent,
+  type Feature,
+  type Question,
+  type Msg
+} from './model'
+import { Store } from './store'
+import { buildBridgeRules, clean, context, fileType } from './context'
+import {
+  extractTaskSummary,
+  formatSessionTitle,
+  isAsyncWakePrompt,
+  isFeishuPrompt,
+  isFinishedChatState,
+  LostReceipt,
+  marker,
+  parseAssistantText,
+  parseTimestampMs,
+  readQuestion,
+  type BotPort,
+  type ChatEntry
+} from './orca'
+import type { Delivery, Transport } from './feishu'
+import { decode, statusCard, summaryFromMarkdown, ticketCard, type Card } from './cards'
+
+const minute = 60000
+const ACTIVE_WINDOW_MS = 30 * minute
+const WATCH_EXPIRE_MS = 24 * 60 * minute
+const ACTIVE_POLL_MS = 4000
+const QUIET_POLL_MS = 20000
+const cards = (s: State, j: Job) => Object.values(s.cards).filter((c) => c.job === j.id)
+function claim(s: State, m: Incoming, chosen?: string, id = uid() as string) {
+  const r = route(s, m, chosen)
+  if (r.stop) return { stop: r.stop, hint: r.hint }
+  const j: Job = { id, input: m, topic: '', start: Date.now(), stage: 'queued' }
+  if (r.choices) {
+    if (!r.choices.length) return { stop: '请指定可用别名', hint: true }
+    j.stage = 'choose'
+    s.jobs[id] = j
+    return {
+      ticket: ticket(
+        s,
+        j,
+        'choose',
+        undefined,
+        r.choices.map((f) => f.key)
+      )
+    }
+  }
+  const f = r.feature!,
+    p = r.policy!,
+    root = m.root || m.id
+  const key = r.topic || ref(m, root)
+  if (!s.topics[key]) {
+    const t: Topic = {
+      root,
+      key: f.key,
+      bot: f.bot,
+      room: m.room,
+      thread: m.thread,
+      dm: m.dm,
+      person: m.actor,
+      strategy: p.kind,
+      version: p.kind === 'seed' ? p.version : s.revision,
+      policyVersion: s.revision,
+      cursor: 0,
+      seen: [],
+      label: '话题 ' + (Object.keys(s.topics).length + 1)
+    }
+    if (p.kind === 'branch' || p.kind === 'bind') {
+      const featureBind = p.kind === 'bind' && f.policy.kind === 'bind' && f.policy.chat === p.chat
+      requireThat(featureBind || !m.dm, '专用会话只允许绑定到指定群')
+      const occupied = Object.values(s.topics)
+      const target =
+        p.kind === 'branch'
+          ? p.branches.find((x) => !occupied.some((t) => t.chat === x || t.source === x))
+          : p.chat
+      requireThat(target, '暂无可用分支，请在 Orca 桌面创建并补充分支')
+      requireThat(
+        !occupied.some(
+          (t) =>
+            t.source === target ||
+            (t.chat === target &&
+              ((!featureBind && (t.dm || t.room !== m.room)) ||
+                t.bot !== f.bot ||
+                t.key !== f.key ||
+                t.strategy !== 'bind' ||
+                p.kind !== 'bind'))
+        ),
+        '会话已在其他信任范围内使用'
+      )
+      if (p.kind === 'branch') {
+        requireThat(target !== p.source && !occupied.some((t) => t.chat === p.source), '禁止写入分支源')
+        t.source = p.source
+        t.anchor = p.anchor
+      }
+      t.chat = target
+    }
+    s.topics[key] = t
+    j.policy = p
+  }
+  j.topic = key
+  const t = s.topics[key]
+  requireThat(!m.thread || !t.thread || t.thread === m.thread, '实际话题与已绑定话题不一致')
+  t.thread ||= m.thread
+  t.lastInputId = m.id
+  t.lastActiveAt = Date.now()
+  t.jobTags = [...new Set([...(t.jobTags || []), marker(id)])].slice(-20)
+  delete t.desktopInterruptedAt
+  for (const a of [t.root, m.id, m.thread].filter(Boolean)) s.refs[ref(m, a!)] = key
+  s.jobs[id] = j
+  return { id }
+}
+function ticket(s: State, j: Job, type: Ticket['type'], q?: Question, choices?: string[]) {
+  const token = uid()
+  const c: Ticket = {
+    token,
+    job: j.id,
+    type,
+    expires: Date.now() + (q ? 30 : 10) * minute,
+    q,
+    choices,
+    state: 'open'
+  }
+  s.cards[token] = c
+  return token
+}
+function identity(s: State, x: IdentityEvent) {
+  return !!x.event && x.app === s.identity.app && x.tenant === s.identity.tenant && !!s.identity.tenant
+}
+function aliasTopic(s: State, topicKey: string, channel: { room: string; dm: boolean; actor: string }, d: Delivery) {
+  const t = s.topics[topicKey]
+  if (!t) return
+  if (d.thread && t.thread && d.thread !== t.thread) throw new Issue('话题回执不匹配')
+  t.thread ||= d.thread
+  for (const a of [d.id, d.thread].filter(Boolean)) {
+    const key = ref(channel, a!)
+    requireThat(!s.refs[key] || s.refs[key] === topicKey, '回帖目标冲突')
+    s.refs[key] = topicKey
+  }
+}
+function alias(s: State, j: Job, d: Delivery) {
+  if (!j.topic) return
+  aliasTopic(s, j.topic, j.input, d)
+}
+const finish = (j: Job) => {
+  j.stage = 'done'
+  j.input.text = ''
+  j.input.files = []
+  delete j.policy
+  delete j.replay
+  delete j.reply
+  delete j.dir
+  delete j.present
+  delete j.latestMessageId
+  delete j.latestAtMs
+  delete j.rulesHash
+  delete j.interimHash
+  delete j.activityAt
+  delete j.saidHash
+}
+const mask = (id: string) => hash(id).slice(0, 6)
+function receipt(c: Ticket) {
+  return (
+    '已答复 · 成员 ' +
+    mask(c.actor!) +
+    ' · ' +
+    new Date(c.at!).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+  )
+}
+const sendingKey = (j: Job, step: string) => hash(j.id, step).slice(0, 32)
+export class Engine {
+  private running = new Set<string>()
+  private closing = false
+  private committing = new Set<string>()
+  private watching = false
+  private watchingChats = new Set<string>()
+  private botWatchNext = new Map<string, number>()
+  private botHasPendingAsync = new Map<string, boolean>()
+  private chatPending = new Set<string>()
+  constructor(
+    readonly db: Store,
+    readonly bot: BotPort,
+    readonly io: Transport,
+    private rulesProvider: () => { text: string; hash: string } = () => buildBridgeRules()
+  ) {}
+  get s() {
+    return this.db.state
+  }
+  stop() {
+    this.closing = true
+  }
+  private assert(j: Job, actor?: string) {
+    const t = this.s.topics[j.topic]
+    requireThat(
+      !this.closing && !!t && permitted(this.s, t, { ...j.input, actor: actor || j.input.actor }),
+      '权限或绑定变更，停止投递'
+    )
+    return this.s.rules.features.find((x) => x.key === t.key)!
+  }
+  private async issue(id: string, error: unknown, review = true) {
+    const note = error instanceof Issue ? error.message : '请求未完成，请在本机核对'
+    await this.db.edit((s) => {
+      const j = s.jobs[id]
+      if (j && j.stage !== 'done') {
+        if (review) j.stage = 'review'
+        j.error = note
+        j.attempt = (j.attempt || 0) + 1
+        j.retry = Date.now() + Math.min(120, 2 ** Math.min(j.attempt, 7)) * 1000
+      }
+      log(s, note)
+    })
+  }
+  async recover() {
+    const dirs: string[] = []
+    await this.db.edit((s) => {
+      for (const j of Object.values(s.jobs)) {
+        if (j.stage === 'creating') {
+          j.stage = 'review'
+          j.error = '投递中断，先在 Orca 核对，不自动重发'
+        }
+        if (j.stage === 'queued' || j.stage === 'done' || j.stage === 'review') dirs.push(j.id)
+      }
+      for (const c of Object.values(s.cards)) {
+        if (c.state === 'locked' && c.type !== 'ask') c.state = 'open'
+      }
+    })
+    await Promise.all(dirs.map((id) => clean(id).catch(() => {})))
+  }
+  private async sendCard(token: string) {
+    const c = this.s.cards[token],
+      j = this.s.jobs[c.job],
+      m = j.input
+    if (c.type === 'ask') this.assert(j)
+    else requireThat(allowed(this.s, m) && !this.closing, '权限已变更')
+    const labels = c.choices?.map(
+      (k) =>
+        this.s.rules.features.find((f) => f.key === k && f.public && allowed(this.s, m, f))?.name ||
+        '已不可用'
+    )
+    const card = ticketCard(c, '等待确认 · 请在原话题答复', labels)
+    let d: Delivery
+    try {
+      d = await this.io.reply(m, card, token)
+    } catch (e) {
+      if (c.type === 'ask') {
+        const msg = 'Needs you 交互卡片发送失败：' + reason(e)
+        await this.db.edit((s) => {
+          if (s.cards[token]) s.cards[token].state = 'closed'
+          log(s, msg)
+        })
+        throw new Issue(msg)
+      }
+      throw e
+    }
+    await this.db.edit((s) => {
+      s.cards[token].card = d.id
+      s.jobs[j.id].input.thread ||= d.thread
+      alias(s, s.jobs[j.id], d)
+    })
+  }
+  async receive(m: Incoming) {
+    if (
+      this.closing ||
+      !identity(this.s, m) ||
+      !allowed(this.s, m) ||
+      privateControl(m.text) ||
+      m.removed ||
+      m.own ||
+      !m.id ||
+      !Number.isFinite(m.time) ||
+      m.time < Date.now() - 24 * 60 * minute ||
+      m.time > Date.now() + minute
+    )
+      return
+    const quoted = m.parent && Object.values(this.s.cards).find((c) => c.card === m.parent)
+    if (quoted) {
+      if (quoted.type === 'ask' && quoted.state === 'open')
+        return this.submit({ ...m, card: m.parent!, token: quoted.token, quote: m.text, form: {} })
+      if (quoted.type !== 'ask' || quoted.state !== 'accepted') return
+    }
+    let result
+    try {
+      result = await this.db.edit((s) => {
+        if (this.closing || !identity(s, m) || !allowed(s, m) || !this.mark(s, m, m.id)) return
+        const existing = findTopic(s, m)
+        if (!m.dm && !m.at && !existing) return
+        s.checks.event = s.checks[eventKey(m)] = Date.now()
+        if (m.actor === s.identity.owner && m.text === '/测试按钮') {
+          const id = uid(),
+            j: Job = { id, topic: '', stage: 'choose', input: m, start: Date.now() }
+          s.jobs[id] = j
+          return { ticket: ticket(s, j, 'probe') }
+        }
+        if (m.text === '/查看绑定' || m.text === '/新话题' || m.text === '/换机器人') {
+          const t = s.topics[existing],
+            f = t && s.rules.features.find((x) => x.key === t.key)
+          return {
+            hint: true,
+            stop:
+              m.text === '/查看绑定' && t && permitted(s, t, m) && f
+                ? f.name + '  /' + f.alias + ' · ' + t.label
+                : '请另开话题，用 /别名 选择 Orca Bot。'
+          }
+        }
+        if (
+          Object.values(s.jobs).some(
+            (j) =>
+              j.stage === 'choose' &&
+              j.input.room === m.room &&
+              ((m.root || m.id) === (j.input.root || j.input.id) ||
+                (m.thread && m.thread === j.input.thread))
+          )
+        )
+          return
+        return claim(s, m)
+      })
+    } catch (e) {
+      await this.issue('', e)
+      return
+    }
+    if (!result) return
+    if (result.stop) {
+      if (result.hint && allowed(this.s, m))
+        await this.io.reply(m, result.stop, uid()).catch(() => this.issue('', new Issue('提示未能投递')))
+      return
+    }
+    if (result.ticket)
+      await this.sendCard(result.ticket).catch((e) => this.issue(this.s.cards[result.ticket!].job, e))
+    if (result.id) {
+      const j = this.s.jobs[result.id]
+      try {
+        this.assert(j)
+        if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only'))
+          await this.io.react(m, 'OK')
+      } catch {}
+    }
+    return result.id
+  }
+  private mark(s: State, x: IdentityEvent, msg?: string) {
+    const keys = [hash('event', x.event), ...(msg ? [hash('msg', msg)] : [])]
+    if (keys.some((k) => s.seen[k])) return false
+    keys.forEach((k) => (s.seen[k] = Date.now()))
+    return true
+  }
+  check(c: Ticket, x: Click, s = this.s) {
+    const j = s.jobs[c.job],
+      m = j?.input,
+      t = j ? s.topics[j.topic] : undefined,
+      f = t ? s.rules.features.find((v) => v.key === t.key && v.bot === t.bot) : undefined
+    const askAllowed =
+      c.type === 'ask' &&
+      !!t &&
+      !!f &&
+      permitted(s, t, x) &&
+      (m.dm ? m.actor === x.actor : f.delegate || x.actor === s.identity.owner || x.actor === m.actor)
+    return !!(
+      m &&
+      x.actor &&
+      x.card &&
+      x.card === c.card &&
+      x.room === m.room &&
+      m.dm === x.dm &&
+      (!m.dm || m.actor === x.actor) &&
+      identity(s, x) &&
+      allowed(s, x) &&
+      c.expires > Date.now() &&
+      (!x.thread || x.thread === (t?.thread || m.thread)) &&
+      (c.type === 'ask' ? askAllowed : m.actor === x.actor)
+    )
+  }
+  async submit(x: Click) {
+    if (this.closing || !Object.hasOwn(this.s.cards, x.token)) return false
+    const c = this.s.cards[x.token]
+    if (c.state !== 'open' || !this.check(c, x)) return false
+    let answer = ''
+    try {
+      if (c.type === 'ask') answer = decode(c, x)
+      const ok = await this.db.edit((s) => {
+        const k = s.cards[x.token],
+          j = s.jobs[k.job]
+        if (
+          this.closing ||
+          k.state !== 'open' ||
+          !this.check(k, x, s) ||
+          !this.mark(s, x, x.quote ? (x as any).id : undefined)
+        )
+          return false
+        if (k.type === 'choose') {
+          const key = k.choices?.[x.pick ?? -1]
+          requireThat(
+            key && s.rules.features.some((f) => f.key === key && f.public && allowed(s, x, f)),
+            '候选已变化'
+          )
+          requireThat(!findTopic(s, j.input), '原问题已经绑定')
+          const r = claim(s, j.input, key, j.id)
+          requireThat(r.id, '候选已不可用')
+          alias(s, s.jobs[j.id], { id: k.card! })
+          k.state = 'accepted'
+          k.receipt = '已选择 · ' + s.rules.features.find((f) => f.key === key)!.name
+        } else if (k.type === 'probe') {
+          requireThat(!x.quote && x.actor === s.identity.owner, '仅本人能验证')
+          k.state = 'accepted'
+          k.receipt = '已收到本人点击 · 卡片回传正常'
+          finish(j)
+        } else {
+          requireThat(j.stage === 'asking', '问题已关闭')
+          k.state = 'locked'
+          k.digest = hash(answer)
+          k.nonce = 'ACK-' + uid().replaceAll('-', '')
+          j.stage = 'answering'
+        }
+        k.actor = x.actor
+        k.at = Date.now()
+        return true
+      })
+      if (!ok) return false
+      if (c.type === 'ask') await this.forward(x, answer)
+      else await this.ack(x.token)
+      return true
+    } catch {
+      return false
+    }
+  }
+  private async forward(x: Click, answer: string) {
+    const token = x.token,
+      c = this.s.cards[token],
+      j = this.s.jobs[c.job],
+      t = this.s.topics[j.topic]
+    this.committing.add(j.id)
+    try {
+      if (!(await this.bot.current(t, c.q!))) {
+        await this.db.edit((s) => {
+          s.cards[token].state = 'closed'
+          s.jobs[j.id].stage = 'running'
+          log(s, '问题版本已改变，旧卡失效')
+        })
+        return
+      }
+      if (!this.check(c, x) || this.closing) {
+        await this.db.edit((s) => {
+          s.cards[token].state = 'open'
+          s.jobs[j.id].stage = 'asking'
+        })
+        return
+      }
+      const r = await this.bot.relay(t, c.q!, answer, c.nonce!, j.id, () =>
+        requireThat(!this.closing && this.check(c, x), '答复权限已变化')
+      )
+      await this.db.edit((s) => {
+        s.jobs[j.id].request = r.request
+      })
+    } catch {
+      await this.issue(j.id, new Issue('答复写入待核对，禁止再次提交'), false)
+    } finally {
+      this.committing.delete(j.id)
+    }
+  }
+  private async ack(token: string) {
+    const c = this.s.cards[token],
+      j = this.s.jobs[c.job]
+    if (!c.card || !c.receipt || c.sent || this.closing) return
+    if (c.type === 'ask') this.assert(j, c.actor)
+    else if (!allowed(this.s, j.input)) return
+    await this.io.patch(c.card, ticketCard(c, '处理回执'))
+    await this.db.edit((s) => {
+      s.cards[token].sent = true
+      if (c.type === 'probe') s.checks.callback = Date.now()
+    })
+  }
+  // Exactly one active job for each topic and for each dedicated Chat. A deferred poll holds its place.
+  async tick() {
+    if (this.closing) return
+    const now = Date.now(),
+      topics = new Set<string>(),
+      chats = new Set<string>(),
+      batch: Promise<void>[] = []
+    for (const j of Object.values(this.s.jobs)) {
+      if (j.stage === 'done') continue
+      const chat = this.s.topics[j.topic]?.chat
+      if ((j.topic && topics.has(j.topic)) || (chat && chats.has(chat))) continue
+      if (j.topic) topics.add(j.topic)
+      if (chat) chats.add(chat)
+      if (
+        this.running.has(j.id) ||
+        this.committing.has(j.id) ||
+        (chat && this.watchingChats.has(chat)) ||
+        j.stage === 'review' ||
+        (j.retry && j.retry > now)
+      )
+        continue
+      const pending = cards(this.s, j).find((c) => c.state === 'open')
+      if (j.stage === 'choose' && pending && pending.expires > now) continue
+      this.running.add(j.id)
+      batch.push(this.step(j.id).finally(() => this.running.delete(j.id)))
+      if (batch.length >= 8) break
+    }
+    await Promise.all(batch)
+  }
+  async maintain() {
+    const now = Date.now()
+    for (const c of Object.values(this.s.cards)) {
+      if (c.receipt && !c.sent && this.s.jobs[c.job]?.stage !== 'review' && now - c.at! < 30 * minute)
+        await this.ack(c.token).catch(() => {})
+    }
+    await this.db.edit((s) => {
+      for (const [key, v] of Object.entries(s.seen)) if (v < now - 25 * 60 * minute) delete s.seen[key]
+      for (const [k, c] of Object.entries(s.cards))
+        if (c.expires < now - 24 * 60 * minute && s.jobs[c.job]?.stage === 'done') delete s.cards[k]
+      for (const [k, j] of Object.entries(s.jobs)) {
+        if (j.stage === 'done' && now - j.start > 26 * 60 * minute && !cards(s, j).length)
+          delete s.jobs[k]
+        else if (j.stage === 'review' && now - j.start > 24 * 60 * minute) {
+          j.input.text = ''
+          j.input.files = []
+          delete j.reply
+          delete j.policy
+          delete j.replay
+        }
+      }
+    })
+  }
+  private async step(id: string) {
+    let j = this.s.jobs[id],
+      t = this.s.topics[j.topic]
+    try {
+      if (j.stage === 'choose') {
+        await this.db.edit((s) => {
+          for (const c of cards(s, j)) c.state = 'closed'
+          finish(s.jobs[id])
+          log(s, '选择或自检已过期')
+        })
+        return
+      }
+      const locked = cards(this.s, j).find((c) => c.state === 'locked')
+      if (j.stage === 'answering' && locked) {
+        this.assert(j, locked.actor)
+        if (await this.bot.confirmed(t, locked.q!, locked.nonce!, locked.digest)) {
+          await this.db.edit((s) => {
+            const c = s.cards[locked.token]
+            c.state = 'accepted'
+            c.receipt = receipt(c)
+            const next = s.jobs[id]
+            next.stage = 'running'
+            next.answerBy = c.actor
+            delete next.waitingFor
+            delete next.interimHash
+            next.noted = false
+            delete next.error
+            s.checks.answer = Date.now()
+          })
+          await this.ack(locked.token).catch(() => this.issue('', new Issue('答复已确认，原卡待修复')))
+          if (permitted(this.s, t, j.input))
+            await this.progress(this.s.jobs[id], t, '已收到答复，继续处理')
+        } else if (Date.now() - locked.at! > 10 * minute)
+          await this.issue(id, new Issue('未确认写入，请在 Orca 核对'))
+        return
+      }
+      if (j.stage === 'asking') {
+        const c = cards(this.s, j).find((c) => c.state === 'open')
+        if (c && c.expires > Date.now()) {
+          const active = this.s.rules.features.find((f) => f.key === t.key && f.bot === t.bot)
+          if (
+            active?.enabled &&
+            permitted(this.s, t, { ...j.input, actor: t.dm ? t.person : this.s.identity.owner }) &&
+            (await this.bot.current(t, c.q!))
+          )
+            return
+        }
+        await this.db.edit((s) => {
+          if (c && s.cards[c.token].state !== 'open') return
+          if (c) s.cards[c.token].state = 'closed'
+          if (s.jobs[id].stage === 'asking') {
+            if (s.jobs[id].asyncFollowUp) {
+              finish(s.jobs[id])
+            } else {
+              s.jobs[id].stage = 'running'
+              s.jobs[id].noted = false
+              delete s.jobs[id].waitingFor
+            }
+          }
+        })
+        if (this.s.jobs[id].stage === 'running' && permitted(this.s, t, j.input))
+          await this.progress(this.s.jobs[id], t, '正在核对事项状态')
+        return
+      }
+      this.assert(j)
+      if (j.stage === 'queued' || j.stage === 'recovering') {
+        let prompt = j.replay?.text
+        let subject = j.replay?.subject
+        if (!prompt) {
+          if (t.chat) {
+            await this.bot.verify(t.bot, t.chat)
+            if (t.strategy === 'branch' && !t.cursor) {
+              requireThat(t.source && t.anchor, '缺少可核实的分支来源')
+              await this.bot.verifyBranch(t.bot, t.source, t.anchor, t.chat)
+            }
+          } else {
+            requireThat(
+              (await this.bot.bots()).some((b) => b.id === t.bot),
+              'Bot 已暂停，未读取资料'
+            )
+          }
+          if (!j.progress) await this.progress(j, t, '已接收')
+          j = this.s.jobs[id]
+          t = this.s.topics[j.topic]
+          const sender = await this.resolveSenderName(j.input)
+          const rulesInfo = this.rulesProvider()
+          const targetChatId = t.chat || ''
+          const syncedHash = targetChatId
+            ? this.s.chatRules?.[targetChatId] ||
+              (t.syncedChatId === targetChatId ? t.syncedRulesHash : undefined)
+            : undefined
+          const rulesSynced = Boolean(targetChatId && syncedHash === rulesInfo.hash)
+          const data = await context(
+            this.io,
+            t,
+            j,
+            this.s.rules.history,
+            () => {
+              this.assert(j)
+            },
+            {
+              rulesSynced,
+              rules: rulesInfo,
+              currentSpeaker: sender,
+              resolveSpeaker: (msg) => this.resolveMsgSpeaker(j.input, msg)
+            }
+          )
+          this.assert(j)
+          await this.db.edit((s) => {
+            const a = s.jobs[id]
+            a.stage = 'creating'
+            a.present = data.ids
+            a.latestMessageId = data.latestMessageId
+            a.latestAtMs = data.latestAtMs
+            a.rulesHash = data.rulesHash
+            a.before = data.before
+            a.sourceCount = data.ids.length - 1
+            a.partial = data.partial
+            if (data.previews) s.checks.preview = Date.now()
+            if (data.files) s.checks.files = Date.now()
+            if (a.sourceCount) s.checks.history = Date.now()
+          })
+          this.assert(j)
+          prompt = data.prompt
+          if (!t.chat && !subject) {
+            const summary = extractTaskSummary({
+              text: data.userText,
+              quotedText: data.quotedText,
+              files: data.userFiles
+            })
+            subject = formatSessionTitle(sender, j.start, summary)
+          }
+        }
+        if (!t.chat && !subject) {
+          const sender = await this.resolveSenderName(j.input)
+          const summary = extractTaskSummary({ text: j.input.text, files: j.input.files })
+          subject = formatSessionTitle(sender, j.start, summary)
+        }
+        let rec
+        try {
+          if (t.strategy === 'branch' && !t.cursor && !j.replay) {
+            requireThat(t.chat && t.source && t.anchor, '未核实分支')
+            await this.bot.verifyBranch(t.bot, t.source, t.anchor, t.chat)
+            this.assert(j)
+          }
+          rec = await this.bot.start(
+            t.bot,
+            t.chat,
+            prompt,
+            id,
+            () => {
+              this.assert(j)
+            },
+            j.replay,
+            subject
+          )
+        } catch (e) {
+          if (e instanceof LostReceipt && !j.replay) {
+            await this.db.edit((s) => {
+              const a = s.jobs[id]
+              a.replay = { key: e.key, terminal: e.terminal, text: prompt!, subject }
+              a.stage = 'recovering'
+              a.retry = Date.now() + 3000
+            })
+            return
+          }
+          throw e
+        }
+        await this.db.edit((s) => {
+          const a = s.jobs[id],
+            topic = s.topics[j.topic],
+            feat = s.rules.features.find((f) => f.key === topic.key && f.bot === topic.bot),
+            featureBind =
+              topic.strategy === 'bind' && feat?.policy.kind === 'bind' && feat.policy.chat === rec.chat
+          requireThat(
+            rec.chat &&
+              (!topic.chat || topic.chat === rec.chat) &&
+              !Object.values(s.topics).some(
+                (x) =>
+                  x.source === rec.chat ||
+                  (x !== topic &&
+                    x.chat === rec.chat &&
+                    !(
+                      topic.strategy === 'bind' &&
+                      x.strategy === 'bind' &&
+                      (featureBind || x.room === topic.room) &&
+                      x.key === topic.key &&
+                      x.bot === topic.bot
+                    ))
+              ),
+            '新会话归属冲突，停止投递'
+          )
+          topic.chat = rec.chat
+          const appliedRulesHash = a.rulesHash || this.rulesProvider().hash
+          topic.syncedRulesHash = appliedRulesHash
+          topic.syncedChatId = rec.chat
+          s.chatRules = { ...(s.chatRules || {}), [rec.chat]: appliedRulesHash }
+          a.request = rec.request
+          a.stage = 'verifying'
+          a.input.text = ''
+          a.input.files = []
+          delete a.policy
+          delete a.replay
+          delete a.retry
+        })
+        j = this.s.jobs[id]
+        t = this.s.topics[j.topic]
+      }
+      if (j.stage === 'verifying') {
+        await this.bot.verify(t.bot, t.chat!)
+        await this.db.edit((s) => {
+          s.jobs[id].stage = 'running'
+          s.checks.chat = Date.now()
+        })
+        return
+      }
+      if (j.stage === 'running') {
+        if (Date.now() - j.start > 24 * 60 * minute)
+          throw new Issue('超过一天未获可验证结果，请本机核对')
+        const result = await this.bot.poll(t, j)
+        if (result.history) {
+          const scope = result.history
+          const page = await historyPage(this.io, t, j, scope, () => {
+            this.assert(j)
+          })
+          this.assert(j)
+          await this.db.edit((s) => {
+            const a = s.jobs[id]
+            a.stage = 'creating'
+            a.pages = (a.pages || 0) + 1
+            a.before = { ...a.before, [scope]: page.before }
+            a.present = [...(a.present || []), ...page.ids]
+            a.sourceCount = (a.sourceCount || 0) + page.ids.length
+            if (page.ids.length) s.checks.page = Date.now()
+          })
+          try {
+            this.assert(j)
+            const rec = await this.bot.start(t.bot, t.chat, page.text, id, () => {
+              this.assert(j)
+            })
+            requireThat(rec.chat === t.chat && rec.request, '补读结果未能送达同一 Chat')
+            await this.db.edit((s) => {
+              const a = s.jobs[id]
+              a.request = rec.request
+              a.stage = 'running'
+            })
+          } catch (e) {
+            if (!(e instanceof LostReceipt)) throw e
+            await this.db.edit((s) => {
+              const a = s.jobs[id]
+              a.replay = { key: e.key, text: page.text }
+              a.stage = 'recovering'
+              a.retry = Date.now() + 3000
+            })
+          }
+          return
+        }
+        if (result.draft && j.stream && !j.stream.failed && safe(result.draft)) {
+          await this.streamText(j, result.draft, false)
+          return
+        }
+        if (result.question) {
+          const q = result.question
+          const alreadySent = cards(this.s, j).some(
+            (c) => c.q?.event === q.event && c.q?.version === q.version
+          )
+          if (result.answer && safe(result.answer) && j.interimHash !== hash(result.answer)) {
+            await this.deliverInterim(j, t, result.answer, result.activityAt, result.saidHash)
+            j = this.s.jobs[id]
+            t = this.s.topics[j.topic]
+          }
+          if (alreadySent) return
+          const waiting = hash(q.uid, q.event, q.version)
+          if (j.waitingFor !== waiting && !result.answer) {
+            await this.progress(j, t, '等待答复 · 请查看本话题确认卡')
+            await this.db.edit((s) => {
+              s.jobs[id].waitingFor = waiting
+              s.jobs[id].noted = false
+            })
+          }
+          this.assert(j)
+          const token = await this.db.edit((s) => {
+            s.jobs[id].stage = 'asking'
+            const topic = s.topics[j.topic]
+            if (topic) {
+              topic.handledQuestions = [...new Set([...(topic.handledQuestions || []), waiting])].slice(-50)
+              topic.lastActiveAt = Date.now()
+            }
+            return ticket(s, j, 'ask', q)
+          })
+          await this.sendCard(token)
+          return
+        }
+        if (!result.answer || j.interimHash === hash(result.answer)) {
+          if (j.waitingFor)
+            await this.db.edit((s) => {
+              delete s.jobs[id].waitingFor
+            })
+          if (
+            (!j.noted ||
+              (j.stream && !j.stream.failed && result.phase && j.stream.hash !== hash(result.phase))) &&
+            Date.now() - j.start > 5000
+          ) {
+            await this.progress(j, t, result.phase || '等待 Bot 响应')
+            await this.db.edit((s) => {
+              s.jobs[id].noted = true
+            })
+          }
+          return
+        }
+        requireThat(safe(result.answer), '回复需要在本机核对')
+        await this.db.edit((s) => {
+          const a = s.jobs[id],
+            topic = s.topics[j.topic]
+          a.reply = result.answer
+          a.activityAt = result.activityAt
+          a.saidHash = result.saidHash
+          a.stage = 'outbox'
+          a.outAt = Date.now()
+          a.attempt = 0
+          if (topic.cursor) s.checks.follow = Date.now()
+          const nextCursor = Math.max(topic.cursor, a.latestAtMs || a.input.time)
+          topic.cursor = nextCursor
+          topic.lastSeenAtMs = Math.max(topic.lastSeenAtMs || 0, nextCursor)
+          topic.lastSeenMessageId = a.latestMessageId || a.input.id
+          topic.seen = [...new Set([...topic.seen, ...(a.present || [])])].slice(-300)
+        })
+        await clean(id).catch(() => {})
+        j = this.s.jobs[id]
+      }
+      if (j.stage === 'outbox') await this.deliver(j, t)
+    } catch (e) {
+      if (this.closing) return
+      const stage = this.s.jobs[id]?.stage
+      const retry =
+        (stage === 'outbox' && Date.now() - (j.outAt || 0) < 4 * minute) ||
+        (stage === 'queued' && !(e instanceof Issue) && (j.attempt || 0) < 2) ||
+        (['running', 'verifying', 'answering', 'asking'].includes(stage) &&
+          !(e instanceof Issue) &&
+          (j.attempt || 0) < 5)
+      await this.issue(id, e, !retry)
+      if (!retry || stage === 'queued') await clean(id).catch(() => {})
+      if (!retry && j.progress && stage !== 'outbox') {
+        try {
+          const f = this.assert(j)
+          await this.io.patch(j.progress, statusCard(f, t, j, '已暂停，请在本机核对'))
+        } catch {}
+      }
+    }
+  }
+  private async resolveMsgSpeaker(m: Incoming, msg: Msg): Promise<string> {
+    if (msg.senderName && msg.senderName.trim() && msg.senderName !== '未命名') {
+      return msg.senderName.trim().slice(0, 24)
+    }
+    if (msg.senderType && msg.senderType !== 'user') {
+      if (msg.own || msg.senderId === this.s.identity.self || msg.senderId === this.s.identity.app) {
+        return this.s.identity.name || '机器人'
+      }
+      return '机器人'
+    }
+    const uidKey = msg.senderId
+    if (uidKey) {
+      const isOwner = uidKey === this.s.identity.owner
+      const known = this.s.directory?.people.find((p) => p.id === uidKey)?.name
+      if (known && known !== '未命名') return known
+      if (isOwner && this.s.identity.ownerName) return this.s.identity.ownerName
+      if (this.io.resolveName) {
+        const fetched = await this.io.resolveName(m.room, m.dm, uidKey).catch(() => undefined)
+        if (fetched && fetched.trim() && fetched !== '未命名') {
+          const cleanName = fetched.trim().slice(0, 24)
+          if (isOwner && this.s.identity.ownerName !== cleanName) {
+            await this.db
+              .edit((s) => {
+                s.identity.ownerName = cleanName
+              })
+              .catch(() => {})
+          }
+          return cleanName
+        }
+      }
+      if (isOwner) return '本人'
+    }
+    return '群成员'
+  }
+  private async resolveSenderName(m: Incoming): Promise<string> {
+    const isOwner = m.actor === this.s.identity.owner
+    const known = this.s.directory?.people.find((p) => p.id === m.actor)?.name
+    if (known && known !== '未命名') return known
+    if (isOwner && this.s.identity.ownerName) return this.s.identity.ownerName
+    if (this.io.senderName) {
+      const fetched = await this.io.senderName(m).catch(() => undefined)
+      if (fetched && fetched.trim() && fetched !== '未命名') {
+        const cleanName = fetched.trim().slice(0, 24)
+        if (isOwner && this.s.identity.ownerName !== cleanName) {
+          await this.db
+            .edit((s) => {
+              s.identity.ownerName = cleanName
+            })
+            .catch(() => {})
+        }
+        return cleanName
+      }
+    }
+    return isOwner ? '本人' : '飞书成员'
+  }
+  private async deliverInterim(
+    j: Job,
+    t: Topic,
+    answer: string,
+    activityAt?: number,
+    saidHash?: string
+  ) {
+    const f = this.assert(j)
+    const key = sendingKey(j, 'interim_' + hash(answer).slice(0, 8))
+    let delivery: Delivery | undefined
+    if (j.progress && j.stream && !j.stream.failed && !j.stream.closed) {
+      const ok = await this.streamText(j, answer, true)
+      if (!ok) delivery = await this.io.reply(j.input, answer, key)
+    } else if (f.mode === '简洁文本') {
+      delivery = await this.io.reply(j.input, answer, key)
+    } else if (j.progress) {
+      await this.io.patch(j.progress, statusCard(f, t, j, '等待确认', answer))
+    } else {
+      delivery = await this.io.reply(j.input, statusCard(f, t, j, '等待确认', answer), key)
+    }
+    await this.db.edit((s) => {
+      const a = s.jobs[j.id]
+      const topic = s.topics[j.topic]
+      if (delivery) alias(s, a, delivery)
+      const ansHash = hash(answer)
+      a.interimHash = ansHash
+      delete a.progress
+      delete a.stream
+      if (topic) {
+        const now = Date.now()
+        topic.lastDeliveredAt = now
+        topic.lastActiveAt = now
+        topic.lastDeliveredTextHash = ansHash
+        topic.lastDeliveredTurnId = activityAt ? String(activityAt) : hash(j.id, answer)
+        if (activityAt !== undefined)
+          topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, activityAt)
+        if (saidHash) topic.lastObservedSaidHash = saidHash
+        topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(-30)
+        topic.watchActive = true
+        delete topic.desktopInterruptedAt
+      }
+    })
+  }
+  private async streamText(j: Job, text: string, final: boolean) {
+    const api = this.io.cardkit
+    const stream = this.s.jobs[j.id]?.stream
+    if (!api || !stream || stream.failed || stream.closed) return false
+    requireThat(safe(text), '流式正文仅可在本机核对')
+    try {
+      if (stream.hash !== hash(text)) {
+        this.assert(j)
+        const seq = stream.seq + 1
+        await api.update(stream.card, seq, text)
+        await this.db.edit((s) => {
+          const x = s.jobs[j.id].stream!
+          x.seq = seq
+          x.hash = hash(text)
+          s.checks.stream = Date.now()
+        })
+      }
+      if (final) {
+        const next = this.s.jobs[j.id].stream!
+        this.assert(j)
+        await api.close(next.card, next.seq + 1, summaryFromMarkdown(text, 72))
+        await this.db.edit((s) => {
+          const x = s.jobs[j.id].stream!
+          x.seq++
+          x.closed = true
+        })
+      }
+      return true
+    } catch (e) {
+      if (!(e instanceof Issue) || !e.message.startsWith('飞书接口未通过')) throw e
+      await this.db.edit((s) => {
+        s.jobs[j.id].stream!.failed = true
+        log(s, '流式卡片更新受限，将尝试在原话题继续回复')
+      })
+      return false
+    }
+  }
+  private async progress(j: Job, t: Topic, status: string) {
+    const f = this.assert(j)
+    if (f.mode === '简洁文本') return
+    const card = statusCard(f, t, j, status)
+    try {
+      const kit = this.io.cardkit
+      if (
+        f.mode === '流式卡片' &&
+        kit &&
+        !j.stream?.failed &&
+        this.s.grants?.includes('cardkit:card:write')
+      ) {
+        if (!j.progress) {
+          let id = j.stream?.card
+          if (!id) {
+            try {
+              id = await kit.create(
+                f.name + ' · ' + t.label,
+                status + ' · ' + (t.dm ? '在原私聊话题回复' : '在原话题回复')
+              )
+              await this.db.edit((s) => {
+                s.jobs[j.id].stream = { card: id!, seq: 0 }
+              })
+            } catch {
+              await this.issue('', new Issue('CardKit 暂不可用，使用普通卡片'))
+            }
+          }
+          if (id) {
+            this.assert(j)
+            try {
+              const d = await kit.attach(j.input, id, sendingKey(j, status))
+              await this.db.edit((s) => {
+                alias(s, j, d)
+                s.jobs[j.id].progress = d.id
+              })
+              return
+            } catch (e) {
+              if (!(e instanceof Issue) || !e.message.startsWith('飞书接口未通过')) throw e
+              await this.db.edit((s) => {
+                s.jobs[j.id].stream!.failed = true
+                log(s, '流式卡未发送，改用普通卡片')
+              })
+            }
+          }
+        } else if (await this.streamText(j, status, false)) return
+      }
+      this.assert(j)
+      if (j.progress) await this.io.patch(j.progress, card)
+      else {
+        const d = await this.io.reply(j.input, card, sendingKey(j, status))
+        await this.db.edit((s) => {
+          alias(s, j, d)
+          s.jobs[j.id].progress = d.id
+        })
+      }
+    } catch {
+      await this.issue('', new Issue('过程卡未更新，将尝试原话题文本'))
+    }
+  }
+  private async deliver(j: Job, t: Topic) {
+    const f = this.assert(j),
+      answer = j.reply!
+    requireThat(!!answer && safe(answer), '结果已过期或不宜公开')
+    const parts = Array.from(answer).reduce<string[]>((a, v, n) => {
+      if (n % 3000 === 0) a.push('')
+      a[a.length - 1] += v
+      return a
+    }, [])
+    for (let i = j.parts || 0; i < parts.length; i++) {
+      this.assert(j)
+      const text = parts[i],
+        key = sendingKey(j, 'final' + i)
+      let delivery: Delivery | undefined
+      try {
+        if (
+          !i &&
+          j.progress &&
+          j.stream &&
+          (j.stream.closed || (await this.streamText(j, text, true)))
+        ) {
+          // The confirmed stream is the final answer on the original message.
+        } else if (f.mode === '简洁文本' || i > 0) delivery = await this.io.reply(j.input, text, key)
+        else if (j.progress)
+          await this.io.patch(j.progress, statusCard(f, t, j, '已完成', text))
+        else delivery = await this.io.reply(j.input, statusCard(f, t, j, '已完成', text), key)
+      } catch (e) {
+        if (
+          i ||
+          f.mode === '简洁文本' ||
+          !(e instanceof Issue) ||
+          !e.message.startsWith('飞书接口未通过')
+        )
+          throw e
+        this.assert(j)
+        delivery = await this.io.reply(j.input, text, key)
+      }
+      await this.db.edit((s) => {
+        if (delivery) alias(s, j, delivery)
+        s.jobs[j.id].parts = i + 1
+        if (i === parts.length - 1) {
+          const topic = s.topics[j.topic]
+          const actAt = s.jobs[j.id].activityAt
+          const sHash = s.jobs[j.id].saidHash
+          finish(s.jobs[j.id])
+          const now = Date.now()
+          s.checks.delivered = now
+          if (topic) {
+            const ansHash = hash(answer)
+            topic.lastDeliveredAt = now
+            topic.lastActiveAt = now
+            topic.lastDeliveredTextHash = ansHash
+            topic.lastDeliveredTurnId = actAt ? String(actAt) : hash(j.id, answer)
+            if (actAt !== undefined)
+              topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, actAt)
+            if (sHash) topic.lastObservedSaidHash = sHash
+            topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(-30)
+            topic.watchActive = true
+            delete topic.desktopInterruptedAt
+          }
+        }
+      })
+    }
+  }
+  async share(id: string, name: string, data: string) {
+    const job = this.s.jobs[id]
+    requireThat(
+      this.io.upload &&
+        job?.stage === 'done' &&
+        job.topic &&
+        job.parts &&
+        Date.now() - job.start < 24 * 60 * minute &&
+        !job.shared,
+      '仅支持已完成话题的一次手动回传'
+    )
+    this.assert(job)
+    requireThat(
+      typeof data === 'string' && data.length < 700000 && typeof name === 'string' && safe(name),
+      '附件名称或大小不安全'
+    )
+    const b = Buffer.from(data, 'base64'),
+      image = /\.(?:png|jpe?g|webp|gif)$/i.test(name)
+    requireThat(b.length <= 512 * 1024, '回传文件限制 512 KB')
+    const ext = fileType(b, { name, key: 'local', kind: image ? 'image' : 'file' })
+    await this.db.edit((s) => {
+      requireThat(!s.jobs[id].shared, '已提交，请勿重复发送')
+      s.jobs[id].shared = '上传中'
+    })
+    try {
+      this.assert(job)
+      const post = await this.io.upload(b, ext, image)
+      this.assert(job)
+      const d = await this.io.reply(job.input, post, sendingKey(job, 'attachment'))
+      await this.db.edit((s) => {
+        alias(s, job, d)
+        s.jobs[id].shared = '已回传'
+        s.checks.upload = Date.now()
+      })
+    } catch (e) {
+      await this.db.edit((s) => {
+        s.jobs[id].shared = '回传待核对'
+        log(s, '附件回传待核对，不重复上传')
+      })
+      throw e
+    }
+  }
+  private syncBusyChat(chatId: string): boolean {
+    for (const j of Object.values(this.s.jobs)) {
+      if (j.stage === 'done' || j.stage === 'review') continue
+      if (this.s.topics[j.topic]?.chat === chatId) return true
+    }
+    for (const id of [...this.running, ...this.committing]) {
+      const j = this.s.jobs[id]
+      if (j && this.s.topics[j.topic]?.chat === chatId) return true
+    }
+    return false
+  }
+  private syncBusyTopic(topicKey: string): boolean {
+    for (const j of Object.values(this.s.jobs)) {
+      if (j.stage === 'done' || j.stage === 'review') continue
+      if (j.topic === topicKey) return true
+    }
+    return false
+  }
+  private isActiveJobTag(tag?: string): boolean {
+    if (!tag) return false
+    return Object.values(this.s.jobs).some((j) => j.stage !== 'done' && marker(j.id) === tag)
+  }
+  private syntheticInput(t: Topic, now: number): Incoming {
+    return {
+      app: this.s.identity.app,
+      tenant: this.s.identity.tenant,
+      event: 'async-' + uid(),
+      room: t.room,
+      dm: t.dm,
+      actor: t.person,
+      id: t.lastInputId || t.root,
+      root: t.root,
+      thread: t.thread,
+      text: '',
+      time: now,
+      files: [],
+      at: !t.dm
+    }
+  }
+  private resolveAsyncTarget(
+    entries: { topicKey: string; t: Topic }[],
+    chatEntries: ChatEntry[],
+    chatInfo: { lastAsked?: string },
+    tag?: string
+  ): { target?: { topicKey: string; t: Topic }; desktopInterrupted?: boolean; isAsyncWake: boolean } {
+    if (entries.length === 1 && entries[0].t.strategy !== 'bind') {
+      return { target: entries[0], isAsyncWake: true }
+    }
+    let triggerIdx = -1
+    for (let i = chatEntries.length - 2; i >= 0; i--) {
+      if (chatEntries[i]?.kind === 'message' && chatEntries[i]?.role === 'user') {
+        triggerIdx = i
+        break
+      }
+    }
+    const triggerText = (triggerIdx >= 0 ? chatEntries[triggerIdx]?.text : undefined) || chatInfo.lastAsked || ''
+    const wake = isAsyncWakePrompt(triggerText)
+    if (tag) {
+      const hit = entries.find((e) => e.t.jobTags?.includes(tag))
+      return hit ? { target: hit, isAsyncWake: true } : { isAsyncWake: wake }
+    }
+    if (!wake) {
+      return { desktopInterrupted: true, isAsyncWake: false }
+    }
+    const allTags = entries.flatMap((e) => e.t.jobTags || [])
+    let originUser: ChatEntry | undefined
+    for (let i = triggerIdx - 1; i >= 0; i--) {
+      const e = chatEntries[i]
+      if (e?.kind !== 'message' || e.role !== 'user') continue
+      if (isAsyncWakePrompt(e.text || '')) continue
+      originUser = e
+      break
+    }
+    if (originUser) {
+      if (!isFeishuPrompt(originUser.text || '', allTags)) {
+        return { desktopInterrupted: true, isAsyncWake: false }
+      }
+      const matched =
+        entries.find((e) => (e.t.jobTags || []).some((tg) => (originUser!.text || '').includes(tg))) ||
+        entries[0]
+      return { target: matched, isAsyncWake: true }
+    }
+    if (
+      entries[0].t.desktopInterruptedAt &&
+      entries[0].t.desktopInterruptedAt >= (entries[0].t.lastDeliveredAt || 0)
+    ) {
+      return { desktopInterrupted: true, isAsyncWake: false }
+    }
+    return { target: entries[0], isAsyncWake: true }
+  }
+  private async recordObserved(
+    topicKeys: string[],
+    chatInfo: { lastActivityAt?: number; lastSaid?: string },
+    opts?: { desktopInterruptedAt?: number; skipHash?: string; logNote?: string }
+  ) {
+    await this.db.edit((s) => {
+      const saidHash = chatInfo.lastSaid ? hash(chatInfo.lastSaid) : undefined
+      for (const topicKey of topicKeys) {
+        const topic = s.topics[topicKey]
+        if (!topic) continue
+        if (chatInfo.lastActivityAt !== undefined)
+          topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, chatInfo.lastActivityAt)
+        if (saidHash) topic.lastObservedSaidHash = saidHash
+        if (opts?.desktopInterruptedAt !== undefined)
+          topic.desktopInterruptedAt = Math.max(topic.desktopInterruptedAt || 0, opts.desktopInterruptedAt)
+        if (opts?.skipHash) {
+          topic.lastDeliveredTextHash = opts.skipHash
+          topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), opts.skipHash])].slice(-30)
+        }
+      }
+      if (opts?.logNote) log(s, opts.logNote)
+    })
+  }
+  private async deliverAsyncReply(
+    topicKey: string,
+    answer: string,
+    chatInfo: { lastActivityAt?: number; lastSaid?: string },
+    now: number
+  ) {
+    const t = this.s.topics[topicKey]
+    if (!t || !t.chat || this.closing || this.syncBusyChat(t.chat)) return
+    const f = this.s.rules.features.find((x) => x.key === t.key && x.bot === t.bot)
+    if (!f || !permitted(this.s, t, { room: t.room, dm: t.dm, actor: t.person })) return
+    const cleanHash = hash(answer)
+    if (t.lastDeliveredTextHash === cleanHash) return
+    const input = this.syntheticInput(t, now)
+    const parts = Array.from(answer).reduce<string[]>((a, v, n) => {
+      if (n % 3000 === 0) a.push('')
+      a[a.length - 1] += v
+      return a
+    }, [])
+    for (let i = 0; i < parts.length; i++) {
+      if (this.closing || this.syncBusyChat(t.chat)) return
+      const text = parts[i]
+      const key = hash(t.chat, 'async', cleanHash, i).slice(0, 32)
+      let delivery: Delivery
+      if (f.mode === '简洁文本' || i > 0) {
+        delivery = await this.io.reply(input, text, key)
+      } else {
+        const cardJob: Job = { id: uid(), topic: topicKey, input, stage: 'outbox', start: now, sourceCount: 0 }
+        try {
+          delivery = await this.io.reply(input, statusCard(f, t, cardJob, '已完成', text), key)
+        } catch (e) {
+          if (!(e instanceof Issue) || !e.message.startsWith('飞书接口未通过')) throw e
+          if (this.closing || this.syncBusyChat(t.chat)) return
+          delivery = await this.io.reply(input, text, key)
+        }
+      }
+      await this.db.edit((s) => {
+        aliasTopic(s, topicKey, input, delivery)
+        if (i === parts.length - 1) {
+          const topic = s.topics[topicKey]
+          if (topic) {
+            topic.lastDeliveredAt = now
+            topic.lastActiveAt = now
+            topic.lastDeliveredTextHash = cleanHash
+            topic.lastDeliveredTurnId =
+              chatInfo.lastActivityAt !== undefined
+                ? String(chatInfo.lastActivityAt)
+                : hash('async', cleanHash, now)
+            if (chatInfo.lastActivityAt !== undefined)
+              topic.lastObservedActivityAt = Math.max(
+                topic.lastObservedActivityAt || 0,
+                chatInfo.lastActivityAt
+              )
+            if (chatInfo.lastSaid) topic.lastObservedSaidHash = hash(chatInfo.lastSaid)
+            topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), cleanHash])].slice(-30)
+            topic.watchActive = true
+            delete topic.desktopInterruptedAt
+          }
+          s.checks.delivered = now
+        }
+      })
+    }
+  }
+  private async pushAsyncNeedsYou(
+    topicKey: string,
+    q: Question,
+    chatInfo: { lastActivityAt?: number; lastSaid?: string },
+    now: number
+  ) {
+    const t = this.s.topics[topicKey]
+    if (!t || !t.chat || this.closing || this.syncBusyChat(t.chat)) return
+    if (!permitted(this.s, t, { room: t.room, dm: t.dm, actor: t.person })) return
+    const qKey = hash(q.uid, q.event, q.version)
+    if (t.handledQuestions?.includes(qKey)) return
+    const jobId = uid()
+    const input = this.syntheticInput(t, now)
+    const token = await this.db.edit((s) => {
+      const topic = s.topics[topicKey]
+      if (!topic || topic.handledQuestions?.includes(qKey)) return ''
+      const j: Job = {
+        id: jobId,
+        topic: topicKey,
+        input,
+        stage: 'asking',
+        start: now,
+        sourceCount: 0,
+        asyncFollowUp: true
+      }
+      s.jobs[jobId] = j
+      topic.handledQuestions = [...new Set([...(topic.handledQuestions || []), qKey])].slice(-50)
+      topic.jobTags = [...new Set([...(topic.jobTags || []), marker(jobId)])].slice(-20)
+      topic.lastActiveAt = now
+      if (chatInfo.lastActivityAt !== undefined)
+        topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, chatInfo.lastActivityAt)
+      if (chatInfo.lastSaid) topic.lastObservedSaidHash = hash(chatInfo.lastSaid)
+      return ticket(s, j, 'ask', q)
+    })
+    if (!token) return
+    try {
+      await this.sendCard(token)
+    } catch {
+      await this.db
+        .edit((s) => {
+          if (s.jobs[jobId] && s.jobs[jobId].stage !== 'done') finish(s.jobs[jobId])
+        })
+        .catch(() => {})
+    }
+  }
+  async watch(now = Date.now(), force = false) {
+    if (this.closing || this.watching) return
+    if (!this.bot.inspectChat && !this.bot.listNeedsYou) return
+    this.watching = true
+    try {
+      const expiredKeys: string[] = []
+      const byBot = new Map<string, { topicKey: string; t: Topic }[]>()
+      for (const [topicKey, t] of Object.entries(this.s.topics)) {
+        if (!t.chat || !t.watchActive) continue
+        const lastActive = t.lastActiveAt || t.lastDeliveredAt || 0
+        if (now - lastActive > WATCH_EXPIRE_MS) {
+          expiredKeys.push(topicKey)
+          continue
+        }
+        if (this.syncBusyTopic(topicKey) || this.syncBusyChat(t.chat)) continue
+        const f = this.s.rules.features.find((x) => x.key === t.key && x.bot === t.bot)
+        if (!f?.enabled || !permitted(this.s, t, { room: t.room, dm: t.dm, actor: t.person })) continue
+        const list = byBot.get(t.bot) || []
+        list.push({ topicKey, t })
+        byBot.set(t.bot, list)
+      }
+      if (expiredKeys.length) {
+        await this.db
+          .edit((s) => {
+            for (const k of expiredKeys) if (s.topics[k]) s.topics[k].watchActive = false
+          })
+          .catch(() => {})
+      }
+      for (const [botId, botTopics] of byBot) {
+        if (this.closing) return
+        const hasActiveTopic = botTopics.some(
+          ({ t }) => now - (t.lastActiveAt || t.lastDeliveredAt || 0) <= ACTIVE_WINDOW_MS
+        )
+        const isActive = hasActiveTopic || this.botHasPendingAsync.get(botId) === true
+        const interval = isActive ? ACTIVE_POLL_MS : QUIET_POLL_MS
+        if (!force && (this.botWatchNext.get(botId) || 0) > now) continue
+        this.botWatchNext.set(botId, now + interval)
+
+        let chats
+        try {
+          chats = await this.bot.chats(botId)
+        } catch {
+          continue
+        }
+        const needsBatch = this.bot.listNeedsYou
+          ? await this.bot.listNeedsYou(botId).catch(() => ({ items: [], inProgressCount: 0 }))
+          : { items: [], inProgressCount: 0 }
+        let botPending = (needsBatch.inProgressCount || 0) > 0
+
+        const byChat = new Map<string, { topicKey: string; t: Topic }[]>()
+        for (const entry of botTopics) {
+          const list = byChat.get(entry.t.chat!) || []
+          list.push(entry)
+          byChat.set(entry.t.chat!, list)
+        }
+
+        for (const [chatId, entries] of byChat) {
+          if (this.closing || this.syncBusyChat(chatId)) continue
+          entries.sort(
+            (a, b) =>
+              (b.t.lastActiveAt || b.t.lastDeliveredAt || 0) -
+              (a.t.lastActiveAt || a.t.lastDeliveredAt || 0)
+          )
+          const chatInfo = chats.find((c) => c.id === chatId && !c.closed)
+          if (!chatInfo) continue
+
+          const chatItems = needsBatch.items.filter((item: any) => {
+            if (item?.chat?.id !== chatId) return false
+            if (item.status !== 'needs_you' || item.closedAt) return false
+            const qEvent = item.question?.eventId
+            if (!qEvent || !item.uid || !Number.isSafeInteger(item.version)) return false
+            const qKey = hash(item.uid, qEvent, item.version)
+            if (entries.some(({ t }) => t.handledQuestions?.includes(qKey))) return false
+            if (
+              Object.values(this.s.cards).some(
+                (c) =>
+                  c.type === 'ask' &&
+                  c.q &&
+                  c.q.uid === item.uid &&
+                  c.q.event === qEvent &&
+                  c.q.version === item.version
+              )
+            )
+              return false
+            return true
+          })
+
+          const maxObservedAt = Math.max(0, ...entries.map(({ t }) => t.lastObservedActivityAt || 0))
+          const saidHash = chatInfo.lastSaid ? hash(chatInfo.lastSaid) : undefined
+          const activityAdvanced =
+            typeof chatInfo.lastActivityAt === 'number' && chatInfo.lastActivityAt > maxObservedAt
+          const saidAdvanced =
+            !!saidHash && entries.every(({ t }) => t.lastObservedSaidHash !== saidHash)
+          const hasPending = this.chatPending.has(chatId)
+          const shouldInspect =
+            activityAdvanced ||
+            (maxObservedAt === 0 && saidAdvanced) ||
+            (saidAdvanced && entries.some(({ t }) => !!t.lastObservedSaidHash)) ||
+            hasPending ||
+            chatItems.length > 0
+
+          if (!shouldInspect) continue
+
+          this.watchingChats.add(chatId)
+          try {
+            if (this.closing || this.syncBusyChat(chatId)) continue
+            const snap = this.bot.inspectChat
+              ? await this.bot.inspectChat(botId, chatId).catch(() => undefined)
+              : undefined
+            const finished = snap ? isFinishedChatState(snap.state) : false
+            if (snap && !finished) {
+              this.chatPending.add(chatId)
+              botPending = true
+            } else {
+              this.chatPending.delete(chatId)
+            }
+
+            let resolvedReplyTarget: { topicKey: string; t: Topic } | undefined
+            let resolvedDesktopInterrupted = false
+            let resolvedAsyncWake = false
+
+            if (snap && finished) {
+              const latest = snap.entries.at(-1)
+              if (
+                latest?.kind === 'message' &&
+                latest.role === 'assistant' &&
+                !latest.shortened &&
+                typeof latest.text === 'string'
+              ) {
+                const parsed = parseAssistantText(latest.text)
+                if (this.isActiveJobTag(parsed.tag)) continue
+                const resolved = this.resolveAsyncTarget(entries, snap.entries, chatInfo, parsed.tag)
+                resolvedReplyTarget = resolved.target
+                resolvedDesktopInterrupted = !!resolved.desktopInterrupted
+                resolvedAsyncWake = resolved.isAsyncWake
+                const isIgnoredText =
+                  !parsed.text ||
+                  /^NO_REPLY$/i.test(parsed.text) ||
+                  /^\[?FT-READ-/i.test(parsed.text)
+                if (isIgnoredText) {
+                  await this.recordObserved(
+                    entries.map((e) => e.topicKey),
+                    chatInfo
+                  )
+                } else if (resolved.desktopInterrupted) {
+                  await this.recordObserved(
+                    entries.map((e) => e.topicKey),
+                    chatInfo,
+                    { desktopInterruptedAt: chatInfo.lastActivityAt || now }
+                  )
+                } else if (resolved.target) {
+                  const cleanHash = hash(parsed.text)
+                  const targetTopic = this.s.topics[resolved.target.topicKey]
+                  const alreadyDelivered =
+                    targetTopic?.lastDeliveredTextHash === cleanHash ||
+                    (targetTopic?.deliveredHashes?.includes(cleanHash) &&
+                      (chatInfo.lastActivityAt === undefined ||
+                        chatInfo.lastActivityAt <= (targetTopic.lastObservedActivityAt || 0)))
+                  if (alreadyDelivered) {
+                    await this.recordObserved(
+                      entries.map((e) => e.topicKey),
+                      chatInfo
+                    )
+                  } else if (!safe(parsed.text)) {
+                    await this.recordObserved(
+                      [resolved.target.topicKey],
+                      chatInfo,
+                      { skipHash: cleanHash, logNote: '异步回复含敏感内容，仅在 Orca 核对' }
+                    )
+                  } else {
+                    await this.deliverAsyncReply(resolved.target.topicKey, parsed.text, chatInfo, now).catch(
+                      (e) => this.issue('', e, false)
+                    )
+                  }
+                } else {
+                  await this.recordObserved(
+                    entries.map((e) => e.topicKey),
+                    chatInfo
+                  )
+                }
+              }
+            }
+
+            if (
+              chatItems.length > 0 &&
+              this.bot.showItem &&
+              !this.closing &&
+              !this.syncBusyChat(chatId)
+            ) {
+              const earliestTopicTime = Math.min(
+                ...entries.map(({ t }) =>
+                  Math.min(
+                    t.cursor || Infinity,
+                    t.lastDeliveredAt || Infinity,
+                    t.lastActiveAt || Infinity
+                  )
+                )
+              )
+              for (const item of chatItems) {
+                const itemTs = parseTimestampMs(item.updatedAt ?? item.createdAt)
+                if (
+                  itemTs !== undefined &&
+                  Number.isFinite(earliestTopicTime) &&
+                  itemTs < earliestTopicTime - 60000
+                )
+                  continue
+                let qTarget: { topicKey: string; t: Topic } | undefined
+                if (entries.length === 1 && entries[0].t.strategy !== 'bind') {
+                  qTarget = entries[0]
+                } else {
+                  const qText = typeof item.question?.text === 'string' ? item.question.text : ''
+                  const tags: string[] = qText.match(/FT-[0-9a-f]{16,64}/gi) || []
+                  if (tags.length > 0) {
+                    qTarget = entries.find((e) =>
+                      tags.some((tg) => e.t.jobTags?.includes(tg))
+                    )
+                  } else if (!resolvedDesktopInterrupted) {
+                    const candidate = resolvedReplyTarget || entries[0]
+                    const notInterrupted =
+                      !candidate.t.desktopInterruptedAt ||
+                      candidate.t.desktopInterruptedAt < (candidate.t.lastDeliveredAt || 0)
+                    const wakeOk =
+                      resolvedAsyncWake ||
+                      !!resolvedReplyTarget ||
+                      isAsyncWakePrompt(chatInfo.lastAsked || '')
+                    if (notInterrupted && wakeOk) qTarget = candidate
+                  }
+                }
+                if (!qTarget) continue
+                try {
+                  const shown = await this.bot.showItem(item.number)
+                  const q = readQuestion(shown?.item, qTarget.t, undefined, {
+                    allowUntagged: true,
+                    events: shown?.events
+                  })
+                  if (q) {
+                    await this.pushAsyncNeedsYou(qTarget.topicKey, q, chatInfo, now)
+                    break
+                  }
+                } catch (e) {
+                  await this.issue('', e, false)
+                }
+              }
+            }
+          } finally {
+            this.watchingChats.delete(chatId)
+          }
+        }
+        this.botHasPendingAsync.set(botId, botPending)
+      }
+    } finally {
+      this.watching = false
+    }
+  }
+  async resolve(id: string, action: 'discard' | 'redeliver') {
+    await this.db.edit((s) => {
+      const j = s.jobs[id]
+      requireThat(j?.stage === 'review', '仅处理待核对记录')
+      if (action === 'redeliver') {
+        requireThat(j.reply, '没有可补投的结果')
+        j.stage = 'outbox'
+        j.outAt = Date.now()
+        delete j.retry
+      } else {
+        finish(j)
+        for (const c of cards(s, j)) c.state = 'closed'
+      }
+      log(s, action === 'discard' ? '已手动结束核对' : '已申请仅补投原结果')
+    })
+  }
+}
+function eventKey(m: Incoming) {
+  return m.dm ? 'dm' : m.at ? 'at' : 'event'
+}

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Feishu Hub</title>
+    <link rel="stylesheet" href="./panel.css" />
+  </head>
+  <body>
+    <div id="shell"><div id="app" aria-live="polite">正在读取本机设置…</div></div>
+    <div id="notice" role="status" hidden></div>
+    <dialog id="confirm">
+      <h2>请确认</h2>
+      <p></p>
+      <div class="line">
+        <button value="cancel">取消</button><button value="ok" class="primary">确认</button>
+      </div>
+    </dialog>
+    <script src="./panel.js"></script>
+  </body>
+</html>

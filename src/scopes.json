@@ -1,0 +1,19 @@
+{
+  "scopes": {
+    "tenant": [
+      "im:message.p2p_msg:readonly",
+      "im:message.group_at_msg:readonly",
+      "im:message:send_as_bot",
+      "im:message:readonly",
+      "im:chat:read",
+      "im:chat:readonly",
+      "im:chat.group_info:readonly",
+      "im:chat.members:read",
+      "im:message.group_msg",
+      "im:resource",
+      "cardkit:card:write",
+      "im:message.reactions:write_only"
+    ],
+    "user": []
+  }
+}

@@ -1,0 +1,1556 @@
+import type { Feature, Policy, Rules, Named } from './model'
+import {
+  scopeGroups,
+  defaultScopeGroupIds,
+  requiredScopeGroupIds,
+  normalizeScopeGroups,
+  buildScopeManifest
+} from './permissions'
+import QR from 'qrcode'
+
+const $ = <T extends HTMLElement = HTMLElement>(q: string) => document.querySelector<T>(q)!
+const app = $('#app')
+const escape = (v: any) =>
+  String(v ?? '').replace(
+    /[<>&"']/g,
+    (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' })[c]!
+  )
+const e = escape
+
+const SAFE_AVATAR_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/
+
+const REPLY_MODES = [
+  {
+    id: '流式卡片',
+    label: '流式卡片（推荐）',
+    desc: '在同一张飞书卡片内实时流式刷新进度与回复正文，体验最连贯。'
+  },
+  {
+    id: '简洁文本',
+    label: '简洁文本',
+    desc: '处理完成后在原话题发送支持 Markdown 排版的轻量气泡消息，无卡片外壳，适合快问快答。'
+  },
+  {
+    id: '分步折叠',
+    label: '分步折叠',
+    desc: '卡片顶部展示最终回复，并将耗时与参考资料收纳在可折叠面板中。'
+  }
+] as const
+
+const TOPIC_POLICIES = [
+  {
+    id: 'new',
+    label: '新建独立会话（默认）',
+    desc: '每个飞书新话题创建一个全新的 Orca 会话，互不干扰。'
+  },
+  {
+    id: 'bind',
+    label: '复用固定会话',
+    desc: '新话题直接续写指定的已有 Orca 会话（含 Home 当前主会话），持续共享上下文并命中 Prompt Cache。'
+  }
+] as const
+
+const date = (t: number) =>
+  new Date(t).toLocaleString('zh-CN', {
+    hour12: false,
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit'
+  })
+
+const svg = (paths: string, size = 16) =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">${paths}</svg>`
+
+const ICONS = {
+  plus: svg('<path d="M12 5v14M5 12h14"/>', 15),
+  back: svg('<path d="m15 18-6-6 6-6"/>', 16),
+  chevron: svg('<path d="m9 6 6 6-6 6"/>', 15),
+  refresh: svg('<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>', 15),
+  bot: svg(
+    '<path d="M12 7V3H9M6 7h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2ZM9 12v2m6-2v2M2 12v3m20-3v3"/>',
+    16
+  ),
+  shield: svg('<path d="M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6l-7-3Z"/>', 16),
+  key: svg('<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8m-3 3 2 2m-5-1 2 2"/>', 16),
+  message: svg('<path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/>', 16),
+  at: svg('<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/>', 16),
+  users: svg(
+    '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
+    16
+  ),
+  check: svg('<path d="M20 6 9 17l-5-5"/>', 15),
+  clock: svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', 16),
+  spark: svg('<path d="M12 3v4m0 10v4M3 12h4m10 0h4m-2.5-6.5-2.8 2.8m-7.4 7.4-2.8 2.8m0-13 2.8 2.8m7.4 7.4 2.8 2.8"/>', 16),
+  wrench: svg(
+    '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.5-.5-.5-2.5 2.3-2.3Z"/>',
+    15
+  ),
+  copy: svg(
+    '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    14
+  ),
+  link: svg(
+    '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+    16
+  ),
+  layers: svg('<path d="m12 2 9 5-9 5-9-5 9-5Zm0 10 9 5-9 5-9-5"/>', 24)
+}
+
+const button = (a: string, title: string, cls = '', value = '', extra = '') =>
+  `<button type="button" data-act="${a}" data-value="${e(value)}" class="${cls}" ${extra}>${title}</button>`
+
+const switchEl = (checked: boolean, attr: string, sm = false, label = '') =>
+  `<label class="switch${sm ? ' sm' : ''}"${label ? ` aria-label="${e(label)}"` : ''}><input class="switch-input" type="checkbox" ${attr} ${checked ? 'checked' : ''}><span class="switch-track"></span></label>`
+
+const option = (id: string, name: string, v: string) =>
+  `<option value="${e(id)}" ${v === id ? 'selected' : ''}>${e(name)}</option>`
+
+type AppChoice = {
+  online?: boolean
+  paired?: boolean
+  problem?: boolean
+  key: string
+  name: string
+  avatar?: string
+  connected: boolean
+  status: string
+}
+
+type Pending = { draft: Rules; revision: number; selected: string }
+const kept = new Map<string, Pending>()
+
+let state: any
+let draft: Rules
+let bots: (Named & { paused?: boolean })[] = []
+let selected = ''
+let dirty = false
+let revision = 0
+let room = ''
+let botGroupScopeMode: 'all' | 'selected' = 'all'
+let chats: Named[] = []
+let chatsBot = ''
+let wizard = false
+let setupTab: 'auth' | 'manual' = 'auth'
+let back = ''
+let rosterError = false
+let loading = true
+let qr: HTMLCanvasElement | undefined
+let selectedPermGroups = new Set<string>(defaultScopeGroupIds)
+let copiedTag = ''
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
+
+const current = () => draft?.features.find((f) => f.key === selected)
+const apps = (): AppChoice[] => state?.apps || []
+const appName = () => apps().find((a) => a.key === state?.scope)?.name || state?.app || ''
+const appAvatar = () => apps().find((a) => a.key === state?.scope)?.avatar || state?.avatar || ''
+
+const bridge = async (action: string, data: any = {}) => {
+  const r: any = await window.orca.plugin
+    .request('topics', JSON.parse(JSON.stringify({ action, data: { scope: state?.scope, ...data } })), {
+      timeoutMs: 60000
+    })
+    .catch(() => {
+      throw Error('请求未完成，请刷新后重试')
+    })
+  if (!r?.ok) throw Error(r?.error || '操作未完成，请重试')
+  return r.data
+}
+
+let hide: ReturnType<typeof setTimeout>
+function notice(text: string) {
+  const n = $('#notice')
+  n.hidden = false
+  n.textContent = text
+  clearTimeout(hide)
+  hide = setTimeout(() => (n.hidden = true), 3600)
+}
+
+function flashCopied(tag: string) {
+  copiedTag = tag
+  clearTimeout(copiedTimer)
+  render()
+  copiedTimer = setTimeout(() => {
+    if (copiedTag === tag) {
+      copiedTag = ''
+      render()
+    }
+  }, 2000)
+}
+
+function promptChoice(text: string, isDirty = false) {
+  const d = $<HTMLDialogElement>('#confirm')
+  d.querySelector('h2')!.textContent = isDirty ? '有未保存的修改' : '请确认'
+  d.querySelector('p')!.textContent = text
+  d.querySelector('.line')!.innerHTML =
+    `<button type="button" value="cancel">取消</button>${isDirty ? '<button type="button" value="discard" class="danger">放弃修改</button>' : ''}<button type="button" class="primary" value="ok">${isDirty ? '保留草稿' : '确认'}</button>`
+  d.returnValue = 'cancel'
+  d.showModal()
+  return new Promise<string>((resolve) => {
+    d.onclose = () => resolve(d.returnValue)
+    d.querySelectorAll('button').forEach((b) => (b.onclick = () => d.close(b.value)))
+  })
+}
+const confirmAction = async (text: string) => (await promptChoice(text)) === 'ok'
+
+function mark() {
+  dirty = true
+  const bar = $('#bar')
+  if (bar) bar.hidden = false
+  const hint = $('#dirty')
+  if (hint) hint.textContent = '有未保存的修改'
+}
+
+function update(s: any, reset = false) {
+  state = s
+  if (reset || (!dirty && revision !== s.revision)) {
+    draft = structuredClone(s.rules)
+    dirty = false
+    revision = s.revision
+    const active = current()
+    botGroupScopeMode = active?.groups.length ? 'selected' : 'all'
+  }
+  if (!s.auth) qr = undefined
+}
+
+function changeView(s: any) {
+  update(s, true)
+  const pending = kept.get(s.scope)
+  kept.delete(s.scope)
+  selected = pending?.selected || ''
+  if (pending) {
+    draft = pending.draft
+    revision = pending.revision
+    dirty = true
+  }
+  const active = current()
+  botGroupScopeMode = active?.groups.length ? 'selected' : 'all'
+  room = ''
+  chats = []
+  chatsBot = ''
+  wizard = !s.app
+  setupTab = 'auth'
+  qr = undefined
+}
+
+async function leave() {
+  if (!dirty) return true
+  const choice = await promptChoice(
+    '「' + appName() + '」的修改可保留到本面板关闭。保存时会一起提交这台机器人的修改。',
+    true
+  )
+  if (choice === 'cancel') return false
+  if (choice === 'discard') update(state, true)
+  return true
+}
+
+async function switchTo(key?: string) {
+  if (key && key === state.scope && !wizard) return
+  if (!(await leave())) return
+  if (state.auth && !(await confirmAction('离开将取消本次授权申请。继续吗？'))) return
+  if (state.auth) await bridge('cancel')
+  const s = key ? await bridge('selectApp', { scope: key }) : await bridge('addApp')
+  if (!state.app && state.scope) await bridge('abandon')
+  if (dirty && state.app) kept.set(state.scope, { draft, revision, selected })
+  if (!key) back = state.scope
+  changeView(s)
+  if (key && selected) await loadBotChats()
+  render(true)
+}
+
+function display(list: Named[], ids: string[], unit: string) {
+  if (!ids.length) return ''
+  const known = ids.map((id) => list.find((x) => x.id === id)?.name).filter(Boolean)
+  if (known.length < ids.length) known.push(ids.length - known.length + ' 个' + unit + '待读取')
+  return known.join('、')
+}
+
+function avatarHtml(name: string, avatar: string | undefined, idx: number, lg = false) {
+  const initial = e(Array.from(name || '机')[0] || '机')
+  const valid = avatar && SAFE_AVATAR_RE.test(avatar)
+  return `<span class="avatar tone${idx % 4}${lg ? ' lg' : ''}">${valid ? `<img src="${e(avatar)}" alt="" data-fallback="${initial}">` : initial}</span>`
+}
+
+function statusTone(s: string, problem?: boolean) {
+  if (s === '在线') return 'ok'
+  if (s === '连接失败' || s === '需要修复' || problem) return 'err'
+  if (s === '待验证主人' || s === '连接中' || s === '重连中') return 'warn'
+  return ''
+}
+
+function topBar() {
+  const entries = apps()
+  if (!entries.length) return ''
+  const onlineCount = entries.filter((a) => a.online).length
+  return `<header class="top-bar">
+    <div class="top-head">
+      <div class="top-title">
+        <span>Feishu Hub</span>
+        <small id="onlineCount">（${onlineCount} / ${entries.length} 在线）</small>
+      </div>
+      ${state.app ? button('addApp', ICONS.plus + '<span>添加机器人</span>', 'sm') : ''}
+    </div>
+    <div class="robot-strip">
+      ${entries
+        .map((a, idx) => {
+          const active = a.key === state.scope && !wizard
+          const tone = statusTone(a.status, a.problem)
+          const draftTag = kept.has(a.key) ? ' · 草稿' : ''
+          return `<div class="robot-tab${active ? ' active' : ''}" data-robot-card="${e(a.key)}">
+            <button type="button" class="robot-tab-main" data-act="switch" data-value="${e(a.key)}" aria-pressed="${active}">
+              ${avatarHtml(a.name, a.avatar, idx)}
+              <span class="robot-tab-meta">
+                <strong>${e(a.name)}</strong>
+                <small class="${tone}"><i class="dot"></i>${e(a.status)}${draftTag}</small>
+              </span>
+            </button>
+            ${switchEl(a.connected, `data-toggle-app="${e(a.key)}"`, true, '切换 ' + a.name + ' 连接状态')}
+          </div>`
+        })
+        .join('')}
+    </div>
+  </header>`
+}
+
+function pairingBanner() {
+  if (!state.app || state.paired) return ''
+  const p = state.pairing
+  const copyLabel = copiedTag === 'pair' ? ICONS.check + '已复制' : ICONS.copy + '复制配对码'
+  if (state.connected && p?.code) {
+    return `<section class="pair-card" id="pair-card">
+      <div class="between">
+        <div class="line">${ICONS.shield}<strong>验证本人身份</strong></div>
+        <span class="status-pill warn"><i class="dot"></i>待验证主人</span>
+      </div>
+      <div class="pair-code-box">
+        <code class="pair-code" id="pair-code">${e(p.code)}</code>
+        <div class="line">
+          ${button('copyPair', copyLabel, 'primary sm')}
+          ${button('refreshPair', ICONS.refresh + '刷新配对码', 'ghost sm')}
+        </div>
+      </div>
+      <p class="sub">打开飞书，私聊该机器人并发送上方配对码即可完成验证</p>
+    </section>`
+  }
+  if (state.connected) {
+    return `<section class="pair-card" id="pair-card">
+      <div class="between">
+        <div class="line">${ICONS.shield}<strong>验证本人身份</strong></div>
+        <span class="status-pill warn"><i class="dot"></i>${e(state.status)}</span>
+      </div>
+      <p class="sub">正在建立飞书长连接，连接成功后将自动显示配对码。</p>
+    </section>`
+  }
+  return `<section class="pair-card" id="pair-card">
+    <div class="between">
+      <div class="line">${ICONS.shield}<strong>验证本人身份</strong></div>
+      ${button('open', '连接并获取配对码', 'primary sm')}
+    </div>
+    <p class="sub">建立飞书连接后，私聊该机器人发送配对码即可自动转为正式在线状态。</p>
+  </section>`
+}
+
+function botSummary(f: Feature) {
+  const policyText = f.policy.kind === 'bind' ? '复用固定会话' : '新建独立会话'
+  const whoText = f.members.length
+    ? `本人 + ${f.members.length} 人` + (f.delegate ? ' · 可代答' : '')
+    : '仅本人'
+  const groupText = !f.groupAt
+    ? '群聊关闭'
+    : !f.groups.length
+      ? '全部群'
+      : `已选 ${f.groups.length} 群`
+  const dmText = f.dm ? '可私聊' : '禁私聊'
+  return [f.mode, policyText, whoText, groupText, dmText].join(' · ')
+}
+
+function connectionCard() {
+  const idx = Math.max(
+    0,
+    apps().findIndex((a) => a.key === state.scope)
+  )
+  const tone = statusTone(state.status, state.problem)
+  const missing = state.diff?.missing
+  const grantSummary =
+    missing === null
+      ? '可重新授权更新应用权限，或更新应用凭据'
+      : missing.length
+        ? `当前缺少 ${missing.length} 项可选或建议权限，可按需重新授权`
+        : '已授予全部推荐应用权限'
+
+  return `<section class="group">
+    <div class="group-head"><span class="group-title">飞书连接</span></div>
+    <div class="card">
+      <div class="setting-row">
+        <div class="setting-main">
+          <div class="setting-lead">
+            ${avatarHtml(appName(), appAvatar(), idx, true)}
+            <div class="setting-copy">
+              <div class="line">
+                <strong>${e(appName())}</strong>
+                <span class="status-pill ${tone}"><i class="dot"></i>${e(state.status)}</span>
+              </div>
+              <small>${state.paired ? (state.connected ? '长连接运行中，已在原话题监听消息' : '已验证本人，打开开关即可上线接收消息') : state.connected ? '已建立长连接，完成本人验证后将自动正式上线' : '尚未验证本人身份，打开开关以获取配对码'}</small>
+            </div>
+          </div>
+          <div class="setting-ctrl">
+            ${switchEl(state.connected, `data-toggle-app="${e(state.scope)}"`, false, '在线状态开关')}
+          </div>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-main">
+          <div class="setting-lead">
+            <span class="row-ico">${ICONS.refresh}</span>
+            <div class="setting-copy">
+              <strong>同步机器人信息</strong>
+              <small>从飞书同步最新的机器人头像与名称</small>
+            </div>
+          </div>
+          <div class="setting-ctrl">
+            ${button('refreshInfo', '刷新机器人信息', 'sm')}
+          </div>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-main">
+          <div class="setting-lead">
+            <span class="row-ico">${ICONS.key}</span>
+            <div class="setting-copy">
+              <strong>授权与移除</strong>
+              <small>${e(grantSummary)}</small>
+            </div>
+          </div>
+          <div class="setting-ctrl">
+            ${button('reauth', '重新授权', 'sm')}
+            ${button('remove', '移除机器人', 'danger sm', '', state.connected ? 'disabled title="请先断开连接再移除"' : '')}
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>`
+}
+
+function botsCard() {
+  const remaining = bots.filter((b) => !draft.features.some((f) => f.bot === b.id))
+  const boundRows = draft.features.length
+    ? draft.features
+        .map((f) => {
+          const b = bots.find((x) => x.id === f.bot)
+          const available = b && !b.paused
+          const statusBadge = !f.enabled
+            ? '<span class="tag muted">已暂停</span>'
+            : loading
+              ? ''
+              : rosterError
+                ? '<span class="tag warn">状态未知</span>'
+                : b?.paused
+                  ? '<span class="tag warn">本机已暂停</span>'
+                  : !available
+                    ? '<span class="tag warn">本机不可用</span>'
+                    : ''
+          return `<div class="bot-row">
+            <button type="button" class="bot-row-btn" data-act="edit" data-value="${e(f.key)}">
+              <span class="bot-badge">${ICONS.bot}</span>
+              <span class="bot-row-copy">
+                <span class="bot-row-title">
+                  <strong>${e(b?.name || f.name)}</strong>
+                  <span class="alias-pill">/${e(f.alias)}</span>
+                  ${draft.fallback === f.key ? '<span class="tag">默认</span>' : ''}
+                  ${statusBadge}
+                </span>
+                <small>${e(botSummary(f))}</small>
+              </span>
+            </button>
+            ${switchEl(f.enabled, `data-bot-enabled="${e(f.key)}"`, true, '启用 ' + f.name)}
+            <button type="button" class="ghost sm" data-act="edit" data-value="${e(f.key)}" aria-label="编辑 ${e(f.name)}">${ICONS.chevron}</button>
+          </div>`
+        })
+        .join('')
+    : `<div class="empty-row">暂未绑定本机 Bot，从下方点击「绑定」即可开始使用。</div>`
+
+  const unboundBlock = remaining.length
+    ? `<div class="sub-divider">未绑定的本机 Bot</div>${remaining
+        .map(
+          (b) => `<div class="bot-row">
+            <span class="bot-badge">${ICONS.bot}</span>
+            <div class="bot-row-copy">
+              <strong>${e(b.name)}</strong>
+              <small>${b.paused ? '当前在本机已暂停' : '可一键绑定到此飞书机器人'}</small>
+            </div>
+            ${b.paused ? '<span class="tag muted">本机已暂停</span>' : button('add', ICONS.plus + '绑定', 'sm', b.id)}
+          </div>`
+        )
+        .join('')}`
+    : !bots.length
+      ? `<div class="empty-row">${loading ? '正在读取本机 Bot…' : rosterError ? '未能读取本机列表，请点击右上角刷新。' : '请先在 Orca 中创建或启用 Bot。'}</div>`
+      : ''
+
+  return `<section class="group">
+    <div class="group-head">
+      <span class="group-title">绑定的 Orca Bot</span>
+      ${button('bots', ICONS.refresh + '刷新列表', 'ghost sm')}
+    </div>
+    <div class="card">
+      ${boundRows}
+      ${unboundBlock}
+    </div>
+  </section>`
+}
+
+function routingCard() {
+  const feats = draft.features.map((f) => ({
+    id: f.key,
+    name: f.name + ' /' + f.alias + (f.enabled ? '' : '（已暂停）')
+  }))
+
+  return `<section class="group">
+    <div class="group-head">
+      <span class="group-title">通用路由与上下文</span>
+    </div>
+    <div class="card">
+      <div class="setting-row">
+        <div class="setting-main">
+          <div class="setting-lead">
+            <span class="row-ico">${ICONS.spark}</span>
+            <div class="setting-copy">
+              <strong>默认 Orca Bot</strong>
+              <small>未输入 /别名 时优先路由到此 Bot，留空则在多 Bot 可用时弹出选择卡</small>
+            </div>
+          </div>
+          <div class="setting-ctrl">
+            <select data-r="fallback" aria-label="默认 Orca Bot">
+              ${option('', '未指定（弹出选择卡）', draft.fallback)}
+              ${feats.map((x) => option(x.id, x.name, draft.fallback)).join('')}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-main">
+          <div class="setting-lead">
+            <span class="row-ico">${ICONS.clock}</span>
+            <div class="setting-copy">
+              <strong>群聊上下文预取</strong>
+              <small>${draft.history ? `新话题首轮预拉取前 ${draft.history} 条群消息作为参考` : '已关闭群聊历史预取，仍可读取本轮引用与附件'}</small>
+            </div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="range" min="0" max="50" step="1" value="${draft.history}" data-r="history" aria-label="群聊上下文预取条数">
+            <small id="historyVal" style="min-width: 34px; text-align: right;">${draft.history} 条</small>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>`
+}
+
+function troubleshootSection() {
+  const logs: { time: number; note: string }[] = state.logs || []
+  const copyLogsLabel = copiedTag === 'logs' ? ICONS.check + '已复制' : ICONS.copy + '复制日志'
+  return `<details class="troubleshoot" id="troubleshoot">
+    <summary>
+      <span class="line">${ICONS.wrench}<span>排障与日志</span></span>
+      <span>${ICONS.chevron}</span>
+    </summary>
+    <div class="setting-row">
+      <div class="between">
+        <strong>最近错误日志</strong>
+        ${button('copyLogs', copyLogsLabel, 'sm', '', logs.length ? '' : 'disabled')}
+      </div>
+      <div class="log-box" id="log-box">
+        ${
+          logs.length
+            ? logs
+                .slice(0, 20)
+                .map(
+                  (x) =>
+                    `<div class="log-line"><time>${e(date(x.time))}</time><span>${e(x.note)}</span></div>`
+                )
+                .join('')
+            : '<span class="sub">暂无错误日志</span>'
+        }
+      </div>
+    </div>
+    <div class="setting-row">
+      <div class="setting-main">
+        <div class="setting-copy">
+          <strong>重置话题会话绑定</strong>
+          <small>清空当前机器人的飞书话题与 Orca 会话映射（不影响已有历史聊天）</small>
+        </div>
+        <div class="setting-ctrl">
+          ${button('resetTopics', '重置绑定', 'danger sm')}
+        </div>
+      </div>
+    </div>
+  </details>`
+}
+
+function replyPreview(mode: string, botLabel: string) {
+  const name = botLabel || '数据分析师'
+  if (mode === '简洁文本') {
+    return `<div class="preview-wrap" id="reply-preview">
+      <div class="preview-label"><span>飞书消息效果预览</span><span>轻量 Markdown 气泡</span></div>
+      <div class="feishu-msg">
+        <span class="feishu-avatar">${e(Array.from(name)[0] || '助')}</span>
+        <div class="feishu-bubble">
+          <div class="line" style="margin-bottom: 3px;"><strong>${e(name)}</strong><small>14:32</small></div>
+          <div>本周核心指标已核对完成：总成交环比 <strong>+12.4%</strong>，华东区增速最高，明细已整理完毕。</div>
+        </div>
+      </div>
+    </div>`
+  }
+  if (mode === '分步折叠') {
+    return `<div class="preview-wrap" id="reply-preview">
+      <div class="preview-label"><span>飞书卡片效果预览</span><span>结果置顶 · 过程折叠</span></div>
+      <div class="feishu-msg">
+        <span class="feishu-avatar">${e(Array.from(name)[0] || '助')}</span>
+        <div class="feishu-card">
+          <div class="feishu-card-head done"><span>${e(name)} · 话题 1 · 已完成</span><span>卡片</span></div>
+          <div class="feishu-card-body">
+            <div>本周核心指标已核对完成：总成交环比 +12.4%，华东区增速最高。</div>
+            <div class="feishu-fold"><span>▸ 查看处理记录</span><span>耗时 4 秒 · 补充资料 3 条</span></div>
+          </div>
+        </div>
+      </div>
+    </div>`
+  }
+  return `<div class="preview-wrap" id="reply-preview">
+    <div class="preview-label"><span>飞书卡片效果预览</span><span>单卡实时流式刷新</span></div>
+    <div class="feishu-msg">
+      <span class="feishu-avatar">${e(Array.from(name)[0] || '助')}</span>
+      <div class="feishu-card">
+        <div class="feishu-card-head"><span>${e(name)} · 话题 1</span><span>实时生成中</span></div>
+        <div class="feishu-card-body">
+          <div>已完成本周指标对比，华东区环比增长 <strong>+12.4%</strong>，正在汇总分渠道明细…<span class="feishu-cursor"></span></div>
+          <small>在同一张卡片内平滑刷新，无需多次刷屏</small>
+        </div>
+      </div>
+    </div>
+  </div>`
+}
+
+function editorView(f: Feature) {
+  const bot = bots.find((b) => b.id === f.bot)
+  const modeInfo = REPLY_MODES.find((m) => m.id === f.mode) || REPLY_MODES[0]
+  const policyKind = f.policy.kind === 'bind' ? 'bind' : 'new'
+  const policyInfo = TOPIC_POLICIES.find((p) => p.id === policyKind) || TOPIC_POLICIES[0]
+  const boundChat = f.policy.kind === 'bind' ? f.policy.chat : ''
+
+  const allGroups: Named[] = [
+    ...state.groups,
+    ...f.groups
+      .filter((id) => !state.groups.some((g: Named) => g.id === id))
+      .map((id, i) => ({ id, name: '已选群 · 名称待读取 ' + (i + 1) }))
+  ]
+  const allPeople: Named[] = [
+    ...state.people,
+    ...f.members
+      .filter((id) => !state.people.some((p: Named) => p.id === id))
+      .map((id, i) => ({ id, name: '已选成员 · 名称待读取 ' + (i + 1) }))
+  ]
+  const peopleDesc = f.members.length
+    ? `本人及 ${f.members.length} 位额外成员（提问与审批共用白名单）`
+    : '默认仅本人（提问与审批共用白名单）'
+  const groupsDesc =
+    botGroupScopeMode === 'all' && !f.groups.length
+      ? '全部已加入群'
+      : f.groups.length
+        ? `已限定 ${f.groups.length} 个群 · ${display(state.groups, f.groups, '群')}`
+        : '请选择至少一个允许的群'
+
+  return `<div class="stack">
+    <div class="between">
+      ${button('back', ICONS.back + '<span>返回</span>', 'ghost sm')}
+      <small>所属飞书机器人：${e(appName())}</small>
+    </div>
+
+    <section class="group">
+      <div class="group-head"><span class="group-title">基础设置</span></div>
+      <div class="card">
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-lead">
+              <span class="bot-badge">${ICONS.bot}</span>
+              <div class="setting-copy">
+                <strong>${e(bot?.name || f.name)}</strong>
+                <small>关闭开关将暂停此 Orca Bot 在飞书中的响应</small>
+              </div>
+            </div>
+            <div class="setting-ctrl">
+              ${switchEl(f.enabled, 'data-f="enabled"', false, '启用此 Bot')}
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="fields">
+            <label class="field">飞书展示名<input type="text" data-f="name" maxlength="24" value="${e(f.name)}"></label>
+            <label class="field">别名（不含 /）<input type="text" data-f="alias" maxlength="24" value="${e(f.alias)}"></label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-copy">
+              <strong>设为默认 Bot</strong>
+              <small>未输入 /别名 时默认使用此 Bot 回复</small>
+            </div>
+            <div class="setting-ctrl">${switchEl(draft.fallback === selected, 'id="fallback"', false, '设为默认 Bot')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-copy">
+              <strong>在选择卡中显示</strong>
+              <small>多个 Bot 可用且未指定默认 Bot 时，允许发起人点击卡片选择</small>
+            </div>
+            <div class="setting-ctrl">${switchEl(f.public, 'data-f="public"', false, '在选择卡中显示')}</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-head"><span class="group-title">回复样式</span></div>
+      <div class="card">
+        <div class="setting-row">
+          <div class="segment" role="group" aria-label="回复样式">
+            ${REPLY_MODES.map(
+              (m) =>
+                `<button type="button" data-act="setMode" data-value="${e(m.id)}" aria-pressed="${f.mode === m.id}">${e(m.label)}</button>`
+            ).join('')}
+          </div>
+          <p class="sub" id="mode-desc">${e(modeInfo.desc)}</p>
+          ${replyPreview(f.mode, f.name)}
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-head"><span class="group-title">新话题</span></div>
+      <div class="card">
+        <div class="setting-row">
+          <div class="segment" role="group" aria-label="新话题会话方式">
+            ${TOPIC_POLICIES.map(
+              (p) =>
+                `<button type="button" data-act="setPolicy" data-value="${e(p.id)}" aria-pressed="${policyKind === p.id}">${e(p.label)}</button>`
+            ).join('')}
+          </div>
+          <p class="sub" id="policy-desc">${e(policyInfo.desc)}</p>
+          ${
+            policyKind === 'bind'
+              ? `<div class="stack" style="gap: 8px; margin-top: 2px;">
+                  <div class="line nowrap">
+                    <select data-f="bindChat" id="bindChat" class="grow" aria-label="选择要复用的已有 Orca 会话">
+                      ${option('', chats.length ? '请选择该 Bot 下的已有会话…' : '暂无可用会话，请刷新或先在 Orca 创建', boundChat)}
+                      ${boundChat && !chats.some((c) => c.id === boundChat) ? option(boundChat, '已选会话（点击刷新核对）', boundChat) : ''}
+                      ${chats.map((c) => option(c.id, c.name, boundChat)).join('')}
+                    </select>
+                    ${button('refreshChats', ICONS.refresh + '刷新会话', 'sm')}
+                  </div>
+                  <small>仅展示当前 Orca Bot 下可用且未关闭的已有会话（含 Home 当前主会话），不支持跨 Bot 选择。</small>
+                </div>`
+              : ''
+          }
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-head">
+        <span class="group-title">访问与安全</span>
+        ${button('groups', ICONS.refresh + '读取群聊', 'ghost sm')}
+      </div>
+      <div class="card">
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-lead">
+              <span class="row-ico">${ICONS.message}</span>
+              <div class="setting-copy">
+                <strong>允许私聊</strong>
+                <small>允许白名单内成员在飞书私聊直接提问，结果回复在原私聊话题</small>
+              </div>
+            </div>
+            <div class="setting-ctrl">${switchEl(f.dm, 'data-f="dm"', false, '允许私聊')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-lead">
+              <span class="row-ico">${ICONS.at}</span>
+              <div class="setting-copy">
+                <strong>群内 @ 机器人</strong>
+                <small>在允许的群中 @ 机器人发起新话题，回复保留在原话题内</small>
+              </div>
+            </div>
+            <div class="setting-ctrl">${switchEl(f.groupAt, 'data-f="groupAt"', false, '群内 @ 机器人')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-lead">
+              <span class="row-ico">${ICONS.users}</span>
+              <div class="setting-copy">
+                <strong>允许的群范围</strong>
+                <small>${e(groupsDesc)}</small>
+              </div>
+            </div>
+            <div class="setting-ctrl">
+              <select id="botGroupScopeMode" aria-label="允许的群范围">
+                ${option('all', '全部已加入群', botGroupScopeMode)}
+                ${option('selected', '仅限指定群', botGroupScopeMode)}
+              </select>
+            </div>
+          </div>
+          ${
+            botGroupScopeMode === 'selected'
+              ? `<div class="setting-sub">
+                  ${
+                    allGroups.length
+                      ? `<div class="check-grid">${allGroups
+                          .map(
+                            (g) =>
+                              `<label class="check-item"><input type="checkbox" data-list="featureGroups" data-id="${e(g.id)}" ${f.groups.includes(g.id) ? 'checked' : ''}><span>${e(g.name)}</span></label>`
+                          )
+                          .join('')}</div>`
+                      : `<small>尚未读取到已加入群，请点击上方「读取群聊」。</small>`
+                  }
+                </div>`
+              : ''
+          }
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-lead">
+              <span class="row-ico">${ICONS.shield}</span>
+              <div class="setting-copy">
+                <strong>人员白名单与飞书代答</strong>
+                <small>${e(peopleDesc)}</small>
+              </div>
+            </div>
+            <div class="setting-ctrl">
+              ${switchEl(f.delegate, 'data-f="delegate"', false, '允许同群白名单成员飞书代答')}
+            </div>
+          </div>
+          <div class="setting-sub">
+            <small>开启右侧开关后，同群白名单成员可在飞书卡片中代答待确认事项；关闭时仅发起人与本人可答复。</small>
+            <div class="line nowrap">
+              <select id="room" class="grow" aria-label="选择群聊以读取成员">
+                ${option('', '选择群聊读取成员…', room)}
+                ${state.groups.map((g: Named) => option(g.id, g.name, room)).join('')}
+              </select>
+              ${button('members', '读取成员', 'sm')}
+            </div>
+            ${
+              allPeople.length
+                ? `<div class="check-grid">${allPeople
+                    .map(
+                      (p) =>
+                        `<label class="check-item"><input type="checkbox" data-list="members" data-id="${e(p.id)}" ${f.members.includes(p.id) ? 'checked' : ''}><span>${e(p.name)}</span></label>`
+                    )
+                    .join('')}</div>`
+                : `<small>当前仅本人可用。读取群成员后可勾选额外允许的成员。</small>`
+            }
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>`
+}
+
+function setupView() {
+  if (!state.scope) {
+    return `<section class="welcome">
+      <div class="welcome-mark">${ICONS.layers}</div>
+      <h1>Feishu Hub</h1>
+      <p class="sub">添加飞书机器人，自动建立长连接，在原话题内与本机 Orca Bot 对话。</p>
+      ${button('addApp', ICONS.plus + '<span>添加飞书机器人</span>', 'primary')}
+    </section>`
+  }
+  const isReauth = !!state.app
+  const a = state.auth
+  const required = scopeGroups.filter((g) => g.required)
+  const optional = scopeGroups.filter((g) => !g.required)
+  const copyScopeLabel =
+    copiedTag === 'scope' ? ICONS.check + '已复制权限 JSON' : ICONS.copy + '复制权限 JSON'
+  const copyLinkLabel = copiedTag === 'auth' ? ICONS.check + '已复制链接' : ICONS.copy + '复制链接'
+
+  return `<div class="stack">
+    <div class="between">
+      ${button('exit', ICONS.back + (apps().length ? '<span>返回机器人</span>' : '<span>返回</span>'), 'ghost sm')}
+      <h1>${isReauth ? '重新授权 · ' + e(appName()) : '添加飞书机器人'}</h1>
+      <span style="width: 60px;"></span>
+    </div>
+
+    <div class="segment" role="tablist" aria-label="添加方式">
+      <button type="button" data-act="setupTab" data-value="auth" aria-pressed="${setupTab === 'auth'}">${isReauth ? '一键重新授权' : '一键授权创建'}</button>
+      <button type="button" data-act="setupTab" data-value="manual" aria-pressed="${setupTab === 'manual'}">绑定已有应用</button>
+    </div>
+
+    ${
+      setupTab === 'auth'
+        ? `<section class="group">
+            <div class="group-head">
+              <span class="group-title">应用权限范围</span>
+              <small>${normalizeScopeGroups([...selectedPermGroups]).length} / ${scopeGroups.length} 组已选</small>
+            </div>
+            <div class="card">
+              <div class="perm-group-title">必选权限（核心收发必需，不可取消）</div>
+              ${required
+                .map(
+                  (g) => `<label class="perm-row locked">
+                    <input type="checkbox" checked disabled data-perm="${e(g.id)}">
+                    <span class="perm-copy">
+                      <strong>${e(g.title)} <span class="tag muted">必选</span></strong>
+                      <small>${e(g.description)}</small>
+                    </span>
+                  </label>`
+                )
+                .join('')}
+              <div class="perm-group-title">可选权限（默认勾选，可按需取消）</div>
+              ${optional
+                .map(
+                  (g) => `<label class="perm-row">
+                    <input type="checkbox" data-perm="${e(g.id)}" ${selectedPermGroups.has(g.id) ? 'checked' : ''}>
+                    <span class="perm-copy">
+                      <strong>${e(g.title)}</strong>
+                      <small>${e(g.description)}</small>
+                    </span>
+                  </label>`
+                )
+                .join('')}
+              <details class="subtle-fold" id="scope-details">
+                <summary>查看对应 Scope 名称</summary>
+                <div class="stack" style="gap: 8px;">
+                  ${scopeGroups
+                    .filter((g) => g.required || selectedPermGroups.has(g.id))
+                    .map(
+                      (g) => `<div>
+                        <small><strong>${e(g.title)}</strong></small>
+                        <div class="scope-code-list">${g.scopes.map((sc) => `<code>${e(sc)}</code>`).join('')}</div>
+                      </div>`
+                    )
+                    .join('')}
+                </div>
+              </details>
+            </div>
+            <small>最终生效权限以飞书授权确认页展示为准。仅申请机器人所需应用权限，不申请个人身份权限。</small>
+          </section>
+
+          <section class="group">
+            <div class="group-head"><span class="group-title">飞书授权</span></div>
+            <div class="card">
+              <div class="setting-row">
+                ${
+                  a
+                    ? `<div class="line">
+                        ${button('external', ICONS.link + '在浏览器打开飞书授权', 'accent')}
+                        ${button('copy', copyLinkLabel)}
+                        ${button('qr', '手机扫码')}
+                      </div>
+                      <div id="qr"></div>
+                      <div class="between">
+                        <small id="ttl"></small>
+                        <div class="line">
+                          ${button('copyScope', copyScopeLabel, 'ghost sm')}
+                          ${button('cancel', '取消申请', 'ghost sm')}
+                        </div>
+                      </div>`
+                    : `<div class="line">
+                        ${button('authorize', '生成授权链接 / 二维码', 'primary')}
+                        ${button('copyScope', copyScopeLabel)}
+                      </div>
+                      <small>授权完成后将自动建立飞书长连接并同步机器人头像与名称。</small>`
+                }
+              </div>
+            </div>
+          </section>`
+        : `<section class="group">
+            <div class="group-head"><span class="group-title">输入已有飞书应用凭据</span></div>
+            <div class="card">
+              <div class="setting-row">
+                <label class="field">App ID
+                  <input type="text" id="appId" autocomplete="off" placeholder="输入飞书开发者后台中的 App ID">
+                </label>
+                <label class="field">App Secret
+                  <input type="password" id="secret" autocomplete="off" placeholder="输入 App Secret（通过系统钥匙串加密保存）">
+                </label>
+                <div class="line">
+                  ${button('manual', '保存并自动连接', 'primary')}
+                  ${button('copyScope', copyScopeLabel)}
+                  ${button('developer', '打开开发者后台', 'ghost sm')}
+                </div>
+                <small>保存后将自动建立飞书长连接；若尚未验证主人，将直接展示私聊配对码。</small>
+              </div>
+            </div>
+          </section>`
+    }
+  </div>`
+}
+
+function render(reset = false) {
+  const y = window.scrollY
+  const focused = document.activeElement as HTMLInputElement | null
+  const fields = () => [
+    ...app.querySelectorAll<HTMLInputElement>('input,select,textarea,button,summary')
+  ]
+  const index = focused ? fields().indexOf(focused) : -1
+  const from = focused?.selectionStart
+  const to = focused?.selectionEnd
+  const openDetails = reset
+    ? []
+    : [...app.querySelectorAll('details[open]')].map((el) => el.id).filter(Boolean)
+  const inputs = reset
+    ? []
+    : fields()
+        .filter((el) => el.id && ['appId', 'secret'].includes(el.id))
+        .map((el) => [el.id, el.value] as const)
+
+  const showMain = !wizard && !!state.app
+  const editing = showMain && current()
+
+  app.innerHTML =
+    (state.app || apps().length ? topBar() : '') +
+    `<main>
+      ${state.problem ? `<div class="banner warn">${e(state.problem)}</div>` : ''}
+      ${
+        wizard || !state.app
+          ? setupView()
+          : editing
+            ? editorView(editing)
+            : pairingBanner() + connectionCard() + botsCard() + routingCard() + troubleshootSection()
+      }
+      ${
+        showMain
+          ? `<div class="bar" id="bar" ${dirty ? '' : 'hidden'}>
+              <small id="dirty">${revision !== state.revision ? '设置已变更，请还原后重试' : '有未保存的修改'}</small>
+              <div class="line">${button('reset', '还原', 'ghost sm') + button('save', '保存修改', 'primary sm')}</div>
+            </div>`
+          : ''
+      }
+    </main>`
+
+  for (const id of openDetails) {
+    const el = document.getElementById(id)
+    if (el instanceof HTMLDetailsElement) el.open = true
+  }
+  for (const [id, value] of inputs) {
+    const el = document.getElementById(id)
+    if (el instanceof HTMLInputElement) el.value = value
+  }
+  app.querySelectorAll<HTMLImageElement>('img[data-fallback]').forEach((img) => {
+    img.onerror = () => {
+      const parent = img.parentElement
+      if (parent) parent.textContent = img.dataset.fallback || '机'
+    }
+  })
+  if (qr && state.auth && $('#qr')) {
+    const wrap = document.createElement('div')
+    wrap.className = 'qr-box'
+    wrap.append(qr)
+    $('#qr').replaceChildren(wrap)
+  }
+  const after = fields()[index]
+  if (
+    !reset &&
+    index >= 0 &&
+    after?.id === focused?.id &&
+    after?.tagName === focused?.tagName &&
+    JSON.stringify(after?.dataset) === JSON.stringify(focused?.dataset)
+  ) {
+    after.focus({ preventScroll: true })
+    if (from != null && to != null && ['INPUT', 'TEXTAREA'].includes(after.tagName)) {
+      try {
+        after.setSelectionRange(from, to)
+      } catch {}
+    }
+  }
+  window.scrollTo(0, reset ? 0 : y)
+  countdown()
+}
+
+function countdown() {
+  if (!state?.auth || !$('#ttl')) return
+  const sec = Math.ceil((state.auth.expires - Date.now()) / 1000)
+  if (sec <= 0) {
+    state.auth = null
+    render()
+    return
+  }
+  $('#ttl').textContent = '本次授权链接剩余 ' + sec + ' 秒'
+}
+
+async function loadBotChats() {
+  const f = current()
+  if (!f || f.policy.kind !== 'bind') return
+  const targetBot = f.bot
+  const rows = await bridge('chats', { bot: targetBot })
+  if (current()?.bot !== targetBot) return
+  chats = rows
+  chatsBot = targetBot
+}
+
+async function change(el: HTMLInputElement) {
+  if (el.dataset.toggleApp) {
+    const targetScope = el.dataset.toggleApp
+    const targetApp = apps().find((a) => a.key === targetScope)
+    if (!targetApp) return
+    const wantOpen = el.checked
+    const next = await bridge(wantOpen ? 'open' : 'close', { scope: targetScope })
+    if (targetScope === state.scope) update(next)
+    else update(await bridge('snapshot'))
+    render()
+    return
+  }
+  if (el.dataset.botEnabled) {
+    const key = el.dataset.botEnabled
+    const f = draft.features.find((x) => x.key === key)
+    if (!f) return
+    f.enabled = el.checked
+    mark()
+    render()
+    return
+  }
+  if (el.dataset.perm) {
+    const id = el.dataset.perm
+    if (requiredScopeGroupIds.includes(id)) {
+      el.checked = true
+      return
+    }
+    if (el.checked) selectedPermGroups.add(id)
+    else selectedPermGroups.delete(id)
+    if (state.auth) {
+      await bridge('cancel')
+      state.auth = null
+      qr = undefined
+    }
+    render()
+    return
+  }
+
+  const { r, f, list, id } = el.dataset
+  const v: any = el.type === 'checkbox' ? el.checked : el.type === 'range' ? Number(el.value) : el.value
+  const feat = current()
+
+  if (r) {
+    ;(draft as any)[r] = v
+    mark()
+    if (r === 'history') {
+      const hv = $('#historyVal')
+      if (hv) hv.textContent = v + ' 条'
+      return
+    }
+  }
+  if (f && feat) {
+    if (f === 'bindChat') {
+      feat.policy = v ? { kind: 'bind', chat: v, consent: true } : { kind: 'bind', chat: '', consent: true }
+    } else {
+      ;(feat as any)[f] = v
+    }
+    mark()
+  }
+  if (list && id) {
+    const arr: string[] =
+      list === 'featureGroups' ? feat!.groups : list === 'members' ? feat!.members : (draft as any)[list]
+    if (v && !arr.includes(id)) arr.push(id)
+    if (!v && arr.includes(id)) arr.splice(arr.indexOf(id), 1)
+    mark()
+  }
+
+  switch (el.id) {
+    case 'room':
+      room = v
+      return
+    case 'botGroupScopeMode':
+      botGroupScopeMode = v === 'selected' ? 'selected' : 'all'
+      if (botGroupScopeMode === 'all' && feat?.groups.length) {
+        feat.groups = []
+        mark()
+      }
+      render()
+      return
+    case 'fallback':
+      draft.fallback = v ? selected : ''
+      mark()
+      break
+    default:
+      if (!r && !f && !list) return
+  }
+  if (el.tagName === 'TEXTAREA' || el.type === 'text') return
+  render()
+}
+
+const typing = (el: HTMLInputElement) =>
+  el.type === 'text' || el.type === 'range' || el.tagName === 'TEXTAREA'
+for (const event of ['change', 'input'])
+  app.addEventListener(event, (ev) => {
+    const el = ev.target as HTMLInputElement
+    if (el.type === 'range' && event === 'change') {
+      void change(el).then(() => render()).catch((err) => notice(err instanceof Error ? err.message : '操作失败'))
+      return
+    }
+    if ((event === 'input') !== typing(el)) return
+    void change(el).catch((err) => {
+      notice(err instanceof Error ? err.message : '操作失败')
+      render()
+    })
+  })
+
+async function copy(text: string, tag?: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    const node = document.createElement('textarea')
+    node.value = text
+    document.body.append(node)
+    node.select()
+    const ok = document.execCommand('copy')
+    node.remove()
+    if (!ok) throw Error('当前面板禁止复制，请手动选择复制')
+  }
+  notice('已复制')
+  if (tag) flashCopied(tag)
+}
+
+async function enrolled(s: any) {
+  const target = await bridge('selectApp', { scope: s.scope })
+  changeView(target)
+  wizard = false
+  if (loading) await roster()
+  notice(target.paired ? '机器人已接入并自动上线' : '已建立连接，请在飞书私聊发送配对码')
+  render(true)
+}
+
+async function roster() {
+  try {
+    bots = await bridge('bots')
+    rosterError = false
+  } catch {
+    rosterError = true
+    bots = []
+    notice('未能读取本机 Bot，请刷新列表重试')
+  } finally {
+    loading = false
+  }
+}
+
+async function save() {
+  for (const f of draft.features) {
+    if (f.policy.kind === 'bind' && !f.policy.chat) {
+      notice('请为「' + f.name + '」选择要复用的已有 Orca 会话')
+      return
+    }
+  }
+  const active = current()
+  if (active && botGroupScopeMode === 'selected' && !active.groups.length) {
+    notice('请为「' + active.name + '」至少选择一个允许的群，或切换为「全部已加入群」')
+    return
+  }
+  const botExpand = draft.features.some(
+    (f) => !f.groups.length && state.rules.features.find((b: Feature) => b.key === f.key)?.groups.length
+  )
+  if (
+    botExpand &&
+    !(await confirmAction('放开为全部已加入群后，所有已加入的群均可触发该 Bot，确认保存？'))
+  )
+    return
+  update(await bridge('save', { revision, rules: draft, expand: botExpand }), true)
+  notice('已保存「' + appName() + '」的修改')
+}
+
+async function act(a: string, v: string) {
+  switch (a) {
+    case 'switch':
+      return switchTo(v)
+    case 'addApp':
+      return switchTo()
+    case 'reauth':
+      if (!(await leave())) return
+      wizard = true
+      setupTab = 'auth'
+      render(true)
+      return
+    case 'setupTab':
+      setupTab = v === 'manual' ? 'manual' : 'auth'
+      render()
+      return
+    case 'exit':
+      if (!state.app && apps().length) return switchTo(back || apps()[0].key)
+      if (state.auth) {
+        if (!(await confirmAction('返回将取消本次授权。继续吗？'))) return
+        await bridge('cancel')
+        state.auth = null
+      }
+      if (!state.app) {
+        await bridge('abandon')
+        changeView(await bridge('snapshot', { scope: '' }))
+      } else wizard = false
+      render(true)
+      return
+    case 'back':
+      selected = ''
+      chats = []
+      chatsBot = ''
+      render(true)
+      return
+    case 'edit':
+      selected = v
+      botGroupScopeMode = current()?.groups.length ? 'selected' : 'all'
+      chats = []
+      chatsBot = ''
+      render(true)
+      if (current()?.policy.kind === 'bind') {
+        await loadBotChats()
+        render()
+      }
+      return
+    case 'add': {
+      const b = bots.find((x) => x.id === v)
+      if (!b || b.paused || draft.features.some((f) => f.bot === v)) return
+      const name =
+        b.name
+          .replace(/[^\p{L}\p{N}_· -]/gu, '')
+          .trim()
+          .slice(0, 24) || '新 Bot'
+      const prefix = name.replace(/\s+/g, '').slice(0, 20)
+      let alias = prefix
+      for (let i = 2; draft.features.some((f) => f.alias.toLowerCase() === alias.toLowerCase()); i++)
+        alias = prefix + i
+      selected = Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) =>
+        x.toString(16).padStart(2, '0')
+      ).join('')
+      draft.features.push({
+        bot: v,
+        key: selected,
+        name,
+        alias,
+        enabled: true,
+        public: true,
+        dm: true,
+        groupAt: true,
+        delegate: false,
+        mode: '流式卡片',
+        policy: { kind: 'new' },
+        members: [],
+        groups: []
+      })
+      botGroupScopeMode = 'all'
+      mark()
+      render(true)
+      return
+    }
+    case 'setMode': {
+      const f = current()
+      if (!f || !REPLY_MODES.some((m) => m.id === v)) return
+      f.mode = v as Feature['mode']
+      mark()
+      render()
+      return
+    }
+    case 'setPolicy': {
+      const f = current()
+      if (!f) return
+      if (v === 'bind') {
+        const existing = f.policy.kind === 'bind' ? f.policy.chat : ''
+        f.policy = { kind: 'bind', chat: existing, consent: true } as Policy
+        mark()
+        render()
+        if (chatsBot !== f.bot) {
+          await loadBotChats()
+          render()
+        }
+      } else {
+        f.policy = { kind: 'new' }
+        mark()
+        render()
+      }
+      return
+    }
+    case 'refreshChats':
+      await loadBotChats()
+      notice('已刷新会话列表')
+      render()
+      return
+    case 'bots':
+      await roster()
+      break
+    case 'reset':
+      if (!(await confirmAction('放弃这台机器人全部未保存的修改？'))) return
+      update(await bridge('snapshot'), true)
+      break
+    case 'save':
+      await save()
+      break
+    case 'authorize':
+      state.auth = await bridge('authorize', { scopeGroups: [...selectedPermGroups] })
+      break
+    case 'cancel':
+      await bridge('cancel')
+      state.auth = null
+      qr = undefined
+      break
+    case 'external':
+    case 'developer': {
+      const link = a === 'developer' ? 'https://open.feishu.cn/app' : state.auth.url
+      if (!(await window.orca.shell?.openExternal(link))?.opened) notice('浏览器未打开')
+      return
+    }
+    case 'copy':
+      return copy(state.auth.url, 'auth')
+    case 'copyScope':
+      return copy(JSON.stringify(buildScopeManifest([...selectedPermGroups]), null, 2), 'scope')
+    case 'copyPair':
+      if (state.pairing?.code) return copy(state.pairing.code, 'pair')
+      return
+    case 'copyLogs': {
+      const text = (state.logs || []).map((x: any) => date(x.time) + '  ' + x.note).join('\n')
+      if (text) return copy(text, 'logs')
+      return
+    }
+    case 'qr': {
+      const canvas = document.createElement('canvas')
+      await QR.toCanvas(canvas, state.auth.url, { width: 220, margin: 3 })
+      qr = canvas
+      const wrap = document.createElement('div')
+      wrap.className = 'qr-box'
+      wrap.append(canvas)
+      $('#qr')?.replaceChildren(wrap)
+      return
+    }
+    case 'manual': {
+      const appInput = $<HTMLInputElement>('#appId')
+      const secretInput = $<HTMLInputElement>('#secret')
+      const appId = appInput.value.trim()
+      const secret = secretInput.value
+      secretInput.value = ''
+      await enrolled(await bridge('manual', { app: appId, secret }))
+      return
+    }
+    case 'open':
+    case 'close':
+    case 'groups':
+    case 'members':
+    case 'refreshPair':
+    case 'refreshInfo':
+      update(await bridge(a, { room }))
+      if (a === 'refreshInfo') notice('已同步机器人头像与名称')
+      if (a === 'refreshPair') notice('已刷新配对码')
+      break
+    case 'resetTopics':
+      if (
+        !(await confirmAction('重置当前机器人的全部话题会话映射？新消息将重新分配 Orca 会话，不影响已有历史聊天。'))
+      )
+        return
+      update(await bridge('resetTopics', { confirm: true }), true)
+      notice('已重置话题会话绑定')
+      break
+    case 'remove': {
+      if (
+        !(await confirmAction(
+          '从本机移除「' + appName() + '」？将删除它的凭据、设置和话题绑定，其他机器人继续运行。'
+        ))
+      )
+        return
+      const r = await bridge('remove', { confirm: true })
+      kept.delete(state.scope)
+      changeView(r.view)
+      render(true)
+      notice(r.cleaned ? '已移除机器人' : '已移除，请核实本机凭据清理情况')
+      return
+    }
+  }
+  render()
+}
+
+let busy = false
+let refreshing = false
+let again = false
+
+async function refresh() {
+  if (busy || refreshing) {
+    again = true
+    return
+  }
+  refreshing = true
+  try {
+    const scope = state.scope
+    const s = await bridge('snapshot')
+    if (busy || scope !== state.scope) {
+      again = true
+      return
+    }
+    if (!state.app && s.app) {
+      busy = true
+      app.inert = true
+      try {
+        await enrolled(s)
+      } finally {
+        app.inert = false
+        busy = false
+      }
+      return
+    }
+    const key = (x: any) =>
+      JSON.stringify([
+        x.apps,
+        x.problem,
+        x.auth,
+        x.paired,
+        x.pairing,
+        x.avatar,
+        x.app,
+        x.status,
+        x.connected,
+        x.revision
+      ])
+    const changed = key(s) !== key(state)
+    update(s)
+    if (changed) render()
+  } catch {
+    notice('刷新失败，请重新打开面板')
+  } finally {
+    refreshing = false
+    if (again && !busy) {
+      again = false
+      void refresh()
+    }
+  }
+}
+
+app.onclick = async (ev) => {
+  const b = (ev.target as Element).closest<HTMLButtonElement>('button[data-act]')
+  if (!b || b.disabled || busy) return
+  busy = true
+  try {
+    const p = act(b.dataset.act!, b.dataset.value || '')
+    app.inert = true
+    await p
+  } catch (err) {
+    notice(err instanceof Error ? err.message : '操作失败')
+  } finally {
+    app.inert = false
+    busy = false
+    if (again) {
+      again = false
+      void refresh()
+    }
+  }
+}
+
+async function boot() {
+  changeView(await bridge('snapshot'))
+  render()
+  window.orca.plugin.on('update', () => void refresh())
+  if (state.app) {
+    await roster()
+    render()
+  }
+  setInterval(countdown, 1000)
+}
+void boot().catch(() => (app.textContent = '无法读取设置，请核对插件权限和系统钥匙串。'))

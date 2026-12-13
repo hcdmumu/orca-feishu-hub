@@ -1,0 +1,25 @@
+# Dependencies & runtime state
+node_modules/
+.work/
+plugin/.orca/
+
+# Build, package & verification outputs
+release/
+evidence/
+plugin/worker.mjs
+plugin/panel.js
+plugin/panel.css
+plugin/panel.html
+plugin/scopes.json
+plugin/THIRD-PARTY-NOTICES.txt
+
+# Local secrets & environment files
+.env
+.env.*
+*.local
+*.pem
+*.key
+
+# OS & logs
+.DS_Store
+*.log

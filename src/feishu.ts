@@ -1,0 +1,800 @@
+import { WSClient, EventDispatcher, registerApp, defaultHttpInstance } from '@larksuiteoapi/node-sdk'
+import {
+  buildAddons,
+  callbackName,
+  eventName,
+  requireThat,
+  Issue,
+  type Resource,
+  type Incoming,
+  type Click,
+  type Msg,
+  type Named
+} from './model'
+import { summaryFromMarkdown, type Card } from './cards'
+
+export class FeishuApiError extends Issue {
+  constructor(
+    readonly code: number,
+    readonly apiMsg = ''
+  ) {
+    super('飞书接口未通过 · ' + code)
+  }
+}
+
+export function isThreadUnsupportedError(error: unknown): boolean {
+  if (!(error instanceof FeishuApiError)) return false
+  if (error.code === 230072) return true
+  return /(?:not support.*thread|thread.*not support|reply_in_thread)/i.test(error.apiMsg)
+}
+const api = 'https://open.feishu.cn/open-apis/'
+const enc = (x: string) => {
+  requireThat(/^[\w-]+$/.test(x), '无效飞书资源')
+  return encodeURIComponent(x)
+}
+export const maxBytes = 12 * 1024 * 1024
+export const maxAvatarBytes = 192 * 1024
+const avatarHosts =
+  /(^|\.)(?:feishucdn\.com|larksuitecdn\.com|feishu\.cn|larkoffice\.com|byteimg\.com|pstatp\.com)$/i
+
+function detectImageMime(buf: Buffer): string | undefined {
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  )
+    return 'image/png'
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  )
+    return 'image/webp'
+  if (
+    buf.length >= 6 &&
+    ['GIF87a', 'GIF89a'].includes(buf.subarray(0, 6).toString('ascii'))
+  )
+    return 'image/gif'
+  return undefined
+}
+
+export async function fetchAvatar(
+  rawUrl: unknown,
+  fetcher: typeof fetch = fetch
+): Promise<string | undefined> {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return undefined
+  let url: URL
+  try {
+    url = new URL(rawUrl.trim())
+  } catch {
+    return undefined
+  }
+  if (
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    (url.port && url.port !== '443') ||
+    !avatarHosts.test(url.hostname) ||
+    /^\d+\.\d+\.\d+\.\d+$/.test(url.hostname)
+  )
+    return undefined
+  try {
+    const res = await fetcher(url.toString(), {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(8000)
+    })
+    if (!res.ok || !res.body) return undefined
+    const ct = (res.headers.get('content-type') || '').toLowerCase()
+    if (ct && /svg|html|xml|javascript|text\//.test(ct)) return undefined
+    const declared = Number(res.headers.get('content-length') || 0)
+    if (declared > maxAvatarBytes) return undefined
+    const reader = res.body.getReader()
+    const chunks: Buffer[] = []
+    let total = 0
+    try {
+      while (true) {
+        const step = await reader.read()
+        if (step.done) break
+        total += step.value.length
+        if (total > maxAvatarBytes) return undefined
+        chunks.push(Buffer.from(step.value))
+      }
+    } finally {
+      await reader.cancel().catch(() => {})
+    }
+    const buf = Buffer.concat(chunks)
+    const mime = detectImageMime(buf)
+    if (!mime) return undefined
+    return 'data:' + mime + ';base64,' + buf.toString('base64')
+  } catch {
+    return undefined
+  }
+}
+export type Attachment = {
+  type: 'image' | 'file'
+  content: { image_key: string } | { file_key: string }
+}
+export type CardKit = {
+  create: (title: string, status: string) => Promise<string>
+  attach: (m: Incoming, id: string, key: string) => Promise<Delivery>
+  update: (id: string, seq: number, text: string) => Promise<void>
+  close: (id: string, seq: number, summary?: string) => Promise<void>
+}
+export type Delivery = { id: string; thread?: string }
+export interface Transport {
+  cardkit?: CardKit
+  hydrate?(m: Incoming): Promise<Incoming>
+  senderName?(m: Incoming): Promise<string | undefined>
+  resolveName?(room: string, dm: boolean, userId: string): Promise<string | undefined>
+  react(m: Incoming, emoji: string): Promise<void>
+  reply(m: Incoming, body: Card | string | Attachment, key: string): Promise<Delivery>
+  upload?(b: Buffer, ext: string, image: boolean): Promise<Attachment>
+  patch(id: string, body: Card): Promise<void>
+  history(m: Incoming, thread: boolean, after: number, limit: number, guard?: () => void): Promise<Msg[]>
+  read(m: Incoming, id: string): Promise<Msg[]>
+  file(id: string, r: Resource): Promise<Buffer>
+}
+export function parseMessage(raw: any, self: string, app: string): Msg {
+  const type = raw.msg_type ?? raw.message_type
+  let data: any = {}
+  try {
+    data = JSON.parse(raw.content ?? raw.body?.content ?? '{}')
+  } catch {}
+  const files: Resource[] = [],
+    parts: string[] = []
+  const seen = new Set<string>()
+  let mediaWarning = false
+  // The official post has two independent sets of structured media. Never interpret
+  // markdown or <file> strings from the user as download authority.
+  const add = (kind: Resource['kind'], o: any) => {
+    const key = kind === 'image' ? o?.image_key : o?.file_key
+    if (
+      o?.is_folder ||
+      Number(o?.file_size ?? o?.size ?? 0) > maxBytes ||
+      typeof key !== 'string' ||
+      !/^[a-zA-Z0-9_-]{1,160}$/.test(key)
+    ) {
+      mediaWarning = true
+      return
+    }
+    if (seen.has(key)) {
+      const original = files.find((r) => r.key === key && r.kind === 'file' && r.name === '附件')
+      if (original && typeof o.file_name === 'string' && o.file_name) original.name = o.file_name
+      return
+    }
+    seen.add(key)
+    if (files.length >= 8) {
+      mediaWarning = true
+      return
+    }
+    files.push({
+      kind,
+      key,
+      name:
+        kind === 'image' ? '图片' : typeof o.file_name === 'string' && o.file_name ? o.file_name : '附件'
+    })
+  }
+  if (type === 'post') {
+    const post = data.zh_cn || data.en_us || data
+    if (post.title) parts.push(post.title)
+    const rows = Array.isArray(post.content) ? post.content : []
+    for (const row of rows)
+      for (const o of Array.isArray(row) ? row : []) {
+        if (!o || typeof o !== 'object') continue
+        if (o.tag === 'text' || o.tag === 'a')
+          parts.push(String(o.text || '') + (o.href ? ' ' + o.href : ''))
+        if (o.tag === 'img') add('image', o)
+        if (o.tag === 'file' || o.tag === 'media') add('file', o)
+      }
+    for (const zone of post === data ? [data.files] : [post.files, data.files]) {
+      if (Array.isArray(zone)) for (const ref of zone) add('file', ref)
+      else if (zone != null) mediaWarning = true
+    }
+  } else if (type === 'text') parts.push(data.text || '')
+  else if (['image', 'file', 'media', 'audio'].includes(type))
+    add(type === 'image' ? 'image' : 'file', data)
+  let text = parts.join('\n')
+  for (const mention of raw.mentions ?? []) {
+    if (!mention?.key) continue
+    if (mention.id?.open_id === self || mention.id === self) {
+      text = text.replaceAll(mention.key, '')
+    } else if (typeof mention.name === 'string' && mention.name.trim()) {
+      text = text.replaceAll(mention.key, '@' + mention.name.trim())
+    }
+  }
+  const senderId =
+    typeof raw.sender?.id === 'string' && raw.sender.id.trim() ? raw.sender.id.trim() : undefined
+  const senderName =
+    typeof raw.sender?.name === 'string' && raw.sender.name.trim() ? raw.sender.name.trim() : undefined
+  const senderType =
+    typeof raw.sender?.sender_type === 'string' && raw.sender.sender_type.trim()
+      ? raw.sender.sender_type.trim()
+      : 'user'
+  return {
+    id: raw.message_id,
+    root: raw.root_id || undefined,
+    parent: raw.parent_id || undefined,
+    thread: raw.thread_id || undefined,
+    time: Number(raw.create_time),
+    text: text.trim().slice(0, 14000),
+    files,
+    mediaWarning,
+    removed: !!raw.deleted,
+    own: raw.sender?.id === self || raw.sender?.id === app || raw.sender?.sender_type === 'app',
+    forward: type === 'merge_forward',
+    ...(senderId ? { senderId } : {}),
+    ...(senderName ? { senderName } : {}),
+    senderType
+  }
+}
+function hasAttachmentZone(content: string) {
+  try {
+    const data = JSON.parse(content)
+    return (
+      Array.isArray(data?.files) ||
+      Array.isArray(data?.zh_cn?.files) ||
+      Array.isArray(data?.en_us?.files)
+    )
+  } catch {
+    return false
+  }
+}
+export function message(e: any, self: string): Incoming | undefined {
+  const a = e.sender,
+    m = e.message
+  if (
+    !a ||
+    !m ||
+    a.sender_type !== 'user' ||
+    !a.sender_id?.open_id ||
+    !m.message_id ||
+    !m.chat_id ||
+    !['group', 'p2p'].includes(m.chat_type) ||
+    !e.tenant_key ||
+    !e.event_id ||
+    (a.tenant_key && a.tenant_key !== e.tenant_key)
+  )
+    return
+  const dm = m.chat_type === 'p2p'
+  const at = !!m.mentions?.some((x: any) => {
+    if (x.id?.open_id !== self || !x.key) return false
+    if (m.message_type === 'text') {
+      const text = JSON.parse(m.content).text
+      return (
+        typeof text === 'string' &&
+        text
+          .split(x.key)
+          .slice(1)
+          .some((rest) => !/^\d/.test(rest))
+      )
+    }
+    if (m.message_type === 'post') {
+      const data = JSON.parse(m.content),
+        body = data.zh_cn || data.en_us || data
+      return body.content?.some(
+        (row: any) =>
+          Array.isArray(row) && row.some((o) => o.tag === 'at' && [x.key, self].includes(o.user_id))
+      )
+    }
+    return true
+  })
+  // A different explicit mention must not look like a plain continuation.
+  if (!dm && m.mentions?.length && !at) return
+  return {
+    ...parseMessage(m, self, e.app_id),
+    hydrate: m.message_type === 'post' && !hasAttachmentZone(m.content),
+    room: m.chat_id,
+    actor: a.sender_id.open_id,
+    app: e.app_id,
+    tenant: e.tenant_key,
+    event: e.event_id,
+    dm,
+    at
+  }
+}
+export function click(e: any, dm: boolean): Click | undefined {
+  const c = e.context,
+    a = e.action,
+    v = a?.value,
+    u = e.operator
+  if (
+    !e.event_id ||
+    !u?.open_id ||
+    !e.tenant_key ||
+    (u.tenant_key && u.tenant_key !== e.tenant_key) ||
+    !c?.open_message_id ||
+    !c.open_chat_id ||
+    typeof v?.token !== 'string' ||
+    !/^[-\da-f]{36}$/i.test(v.token)
+  )
+    return
+  return {
+    dm,
+    app: e.app_id,
+    tenant: e.tenant_key,
+    event: e.event_id,
+    actor: u.open_id,
+    room: c.open_chat_id,
+    card: c.open_message_id,
+    thread: c.thread_id,
+    token: v.token,
+    pick: v.pick,
+    form: a.form_value || {}
+  }
+}
+const silent = { fatal() {}, error() {}, warn() {}, info() {}, debug() {}, trace() {} }
+export function dispatcher(onMsg: (e: any) => Promise<void>, onClick: (e: any) => Promise<boolean>) {
+  return new EventDispatcher({ logger: silent }).register({
+    [eventName]: onMsg,
+    [callbackName]: async (e: any) => {
+      const yes = await onClick(e).catch(() => false)
+      return {
+        toast: {
+          type: yes ? 'info' : 'warning',
+          content: yes ? '已接收，结果以原卡为准' : '无法提交，请检查权限和卡片状态'
+        }
+      }
+    }
+  })
+}
+export function connect(
+  appId: string,
+  appSecret: string,
+  events: EventDispatcher,
+  changed: (s: string) => void
+) {
+  requireThat(/^cli_[a-f\d]{16}$/i.test(appId), '应用标识不符合飞书长连接格式，请核实凭据')
+  // The SDK cancels reconnect timers on close, but an in-flight endpoint
+  // lookup can still dial a new socket. Cancel just this client's lookup.
+  const discovery = new AbortController()
+  const httpInstance = Object.assign(Object.create(defaultHttpInstance), {
+    request: async (options: Parameters<typeof defaultHttpInstance.request>[0]) => {
+      const response = await defaultHttpInstance.request({ ...options, signal: discovery.signal })
+      discovery.signal.throwIfAborted()
+      return response
+    }
+  })
+  const ws = new WSClient({
+    httpInstance,
+    appId,
+    appSecret,
+    logger: silent,
+    autoReconnect: true,
+    handshakeTimeoutMs: 15000,
+    wsConfig: { pingTimeout: 30 },
+    onReady: () => changed('在线'),
+    onError: () => changed('连接失败'),
+    onReconnecting: () => changed('重连中'),
+    onReconnected: () => changed('在线')
+  })
+  void ws.start({ eventDispatcher: events }).catch(() => changed('连接失败'))
+  return () => {
+    ws.close({ force: true })
+    discovery.abort()
+  }
+}
+export function register(
+  signal: AbortSignal,
+  ready: (url: string, expires: number) => void,
+  appId?: string,
+  scopeGroups?: string[]
+) {
+  return registerApp({
+    signal,
+    appId,
+    createOnly: !appId,
+    addons: buildAddons(scopeGroups),
+    source: 'feishu-topics',
+    onQRCodeReady: (info) => {
+      const url = new URL(info.url)
+      requireThat(
+        url.protocol === 'https:' &&
+          /(^|\.)feishu\.cn$/.test(url.hostname) &&
+          !url.username &&
+          !url.password,
+        '授权域名异常'
+      )
+      ready(info.url, Date.now() + info.expireIn * 1000)
+    }
+  })
+}
+export class Feishu implements Transport {
+  private self = ''
+  private cooldown = 0
+  private logger?: (note: string) => void
+  private memberCache = new Map<string, { at: number; names: Map<string, string> }>()
+  private userCache = new Map<string, { at: number; name: string }>()
+  scopeTo(self: string) {
+    this.self = self
+  }
+  onLog(fn: (note: string) => void) {
+    this.logger = fn
+  }
+  cacheMembers(room: string, members: Named[]) {
+    const names = new Map<string, string>()
+    for (const m of members) {
+      if (m.id && m.name && m.name !== '未命名') names.set(m.id, m.name)
+    }
+    this.memberCache.set(room, { at: Date.now(), names })
+  }
+  async resolveName(room: string, dm: boolean, userId: string): Promise<string | undefined> {
+    if (!userId) return undefined
+    const now = Date.now()
+    const ttl = 10 * 60 * 1000
+    if (!dm && room) {
+      const cached = this.memberCache.get(room)
+      if (cached && now - cached.at < ttl) {
+        const hit = cached.names.get(userId)
+        if (hit) return hit
+      } else {
+        try {
+          const rows = await this.list(room)
+          this.cacheMembers(room, rows)
+          const hit = this.memberCache.get(room)?.names.get(userId)
+          if (hit) return hit
+        } catch {}
+      }
+    }
+    for (const entry of this.memberCache.values()) {
+      const hit = entry.names.get(userId)
+      if (hit) return hit
+    }
+    const u = this.userCache.get(userId)
+    if (u && now - u.at < ttl) return u.name || undefined
+    try {
+      const res = await this.request('contact/v3/users/' + enc(userId) + '?user_id_type=open_id')
+      const name = String(res?.data?.user?.name || '').trim()
+      this.userCache.set(userId, { at: now, name })
+      return name || undefined
+    } catch {
+      this.userCache.set(userId, { at: now, name: '' })
+      return undefined
+    }
+  }
+  async senderName(m: Incoming): Promise<string | undefined> {
+    return this.resolveName(m.room, m.dm, m.actor)
+  }
+  private inScope(raw: any, m: Incoming) {
+    return (
+      (!raw.app_id || raw.app_id === this.app) &&
+      (!raw.sender?.tenant_key || raw.sender.tenant_key === m.tenant) &&
+      (!raw.mentions?.length ||
+        raw.mentions.some((x: any) => this.self && (x.id?.open_id || x.id) === this.self))
+    )
+  }
+  private auth?: { key: string; until: number }
+  private pending?: Promise<string>
+  constructor(
+    readonly app: string,
+    private secret: string,
+    private fetcher = fetch
+  ) {}
+  private async json(path: string, method = 'GET', data?: any, key?: string) {
+    // A rate-limited tenant only backs off its own client. The outbox
+    // owns retries, so this layer never repeats a non-idempotent request.
+    if (this.cooldown > Date.now()) throw Error('rate limited')
+    const res = await this.fetcher(api + path, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(key ? { Authorization: 'Bearer ' + key } : {})
+      },
+      body: data ? JSON.stringify(data) : undefined,
+      redirect: 'error',
+      signal: AbortSignal.timeout(12000)
+    })
+    if (res.status === 429) {
+      this.cooldown =
+        Date.now() + Math.min(60, Math.max(1, Number(res.headers.get('retry-after')) || 2)) * 1000
+      throw Error('rate limited')
+    }
+    const b: any = await res.json()
+    if (!res.ok || b.code !== 0)
+      throw new FeishuApiError(Number(b.code ?? res.status), String(b.msg || ''))
+    return b
+  }
+  private async token() {
+    if (this.auth && this.auth.until > Date.now()) return this.auth.key
+    if (!this.pending)
+      this.pending = this.json('auth/v3/tenant_access_token/internal', 'POST', {
+        app_id: this.app,
+        app_secret: this.secret
+      })
+        .then((b) => {
+          requireThat(b.tenant_access_token, '账号验证失败')
+          this.auth = { key: b.tenant_access_token, until: Date.now() + (b.expire - 120) * 1000 }
+          return this.auth.key
+        })
+        .finally(() => {
+          this.pending = undefined
+        })
+    return this.pending
+  }
+  protected async request(path: string, method?: string, data?: any) {
+    return this.json(path, method, data, await this.token())
+  }
+  async identify() {
+    const { bot } = await this.request('bot/v3/info')
+    requireThat(
+      bot?.open_id && bot?.app_name && (!bot.app_id || bot.app_id === this.app),
+      '请先启用应用机器人'
+    )
+    const [tenant, avatar] = await Promise.all([
+      this.request('tenant/v2/tenant/query')
+        .then((b) => b.data?.tenant?.tenant_key || '')
+        .catch(() => ''),
+      fetchAvatar(bot.avatar_url, this.fetcher)
+    ])
+    return {
+      self: bot.open_id,
+      name: bot.app_name,
+      tenant,
+      app: this.app,
+      ...(avatar ? { avatar } : {})
+    }
+  }
+  async grants(): Promise<string[] | null> {
+    try {
+      const b = await this.request('application/v6/scopes')
+      if (!Array.isArray(b.data?.scopes)) return null
+      return b.data.scopes
+        .filter((x: any) => x.grant_status === 1 && x.scope_type !== 'user')
+        .map((x: any) => x.scope_name)
+    } catch {
+      return null
+    }
+  }
+  async list(room?: string): Promise<Named[]> {
+    const path = room
+      ? 'im/v1/chats/' + enc(room) + '/members?member_id_type=open_id'
+      : 'im/v1/chats?user_id_type=open_id'
+    const rows: Named[] = []
+    let page = ''
+    do {
+      const { data } = await this.request(path + '&page_size=100' + page)
+      for (const x of data.items || []) {
+        const id = room ? x.member_id : x.chat_id
+        if (id && (!room || x.member_id_type !== 'app')) rows.push({ id, name: x.name || '未命名' })
+      }
+      page = data.has_more && data.page_token ? '&page_token=' + encodeURIComponent(data.page_token) : ''
+    } while (page && rows.length < 2000)
+    return rows
+  }
+  async react(m: Incoming, emoji: string) {
+    await this.request('im/v1/messages/' + enc(m.id) + '/reactions', 'POST', {
+      reaction_type: { emoji_type: emoji }
+    })
+  }
+  async upload(b: Buffer, ext: string, image: boolean): Promise<Attachment> {
+    const form = new FormData()
+    const file = new Blob([new Uint8Array(b)])
+    if (image) {
+      form.append('image_type', 'message')
+      form.append('image', file, 'image' + ext)
+    } else {
+      form.append('file_type', 'stream')
+      form.append('file_name', 'attachment' + ext)
+      form.append('file', file, 'attachment' + ext)
+    }
+    const res = await this.fetcher(api + 'im/v1/' + (image ? 'images' : 'files'), {
+      method: 'POST',
+      body: form,
+      headers: { Authorization: 'Bearer ' + (await this.token()) },
+      redirect: 'error',
+      signal: AbortSignal.timeout(20000)
+    })
+    const r: any = await res.json()
+    requireThat(
+      res.ok && r.code === 0 && (image ? r.data?.image_key : r.data?.file_key),
+      '附件上传未获确认'
+    )
+    return image
+      ? { type: 'image', content: { image_key: r.data.image_key } }
+      : { type: 'file', content: { file_key: r.data.file_key } }
+  }
+  cardkit: CardKit = {
+    create: async (title, status) => {
+      const spec = {
+        schema: '2.0',
+        config: {
+          update_multi: true,
+          streaming_mode: true,
+          enable_forward: false,
+          summary: { content: '处理中…' }
+        },
+        header: { title: { tag: 'plain_text', content: title }, template: 'blue' },
+        body: { elements: [{ tag: 'markdown', element_id: 'body', content: status }] }
+      }
+      const { data } = await this.request('cardkit/v1/cards', 'POST', {
+        type: 'card_json',
+        data: JSON.stringify(spec)
+      })
+      requireThat(data?.card_id, 'CardKit 未返回卡片标识')
+      return enc(data.card_id)
+    },
+    attach: async (m, id, key) =>
+      this.reply(m, { type: 'interactive', content: { type: 'card', data: { card_id: enc(id) } } }, key),
+    update: async (id, seq, text) => {
+      await this.request('cardkit/v1/cards/' + enc(id) + '/elements/body/content', 'PUT', {
+        content: text,
+        sequence: seq,
+        uuid: 'c_' + id + '_' + seq
+      })
+    },
+    close: async (id, seq, summary) => {
+      const summaryText = summary ? summaryFromMarkdown(summary, 72) : '查看回复'
+      await this.request('cardkit/v1/cards/' + enc(id) + '/settings', 'PATCH', {
+        settings: JSON.stringify({
+          config: { streaming_mode: false, summary: { content: summaryText || '查看回复' } }
+        }),
+        sequence: seq,
+        uuid: 's_' + id + '_' + seq
+      })
+    }
+  }
+  async reply(
+    m: Incoming,
+    body:
+      | Card
+      | string
+      | Attachment
+      | { type: 'interactive'; content: { type: 'card'; data: { card_id: string } } },
+    key: string
+  ) {
+    requireThat(m.app === this.app, '消息不属于此应用')
+    const attached = typeof body === 'object' && 'type' in body ? body : null
+    const sendOnce = async (msgType: string, contentObj: unknown, inThread: boolean, reqKey: string) =>
+      this.request('im/v1/messages/' + enc(m.id) + '/reply', 'POST', {
+        msg_type: msgType,
+        content: JSON.stringify(contentObj),
+        reply_in_thread: inThread,
+        uuid: reqKey
+      })
+    const sendWithThread = async (msgType: string, contentObj: unknown, reqKey: string) => {
+      try {
+        return await sendOnce(msgType, contentObj, true, reqKey)
+      } catch (error) {
+        if (isThreadUnsupportedError(error)) {
+          this.logger?.('当前会话不支持话题回复，已自动改用直接引用回复')
+          return await sendOnce(msgType, contentObj, false, reqKey.slice(0, 44) + '_nt')
+        }
+        throw error
+      }
+    }
+    let res: any
+    if (typeof body === 'string') {
+      const postBody = { zh_cn: { title: '', content: [[{ tag: 'md', text: body }]] } }
+      try {
+        res = await sendWithThread('post', postBody, key)
+      } catch (error) {
+        if (error instanceof FeishuApiError) {
+          this.logger?.('飞书富文本消息未通过，已改用纯文本回复')
+          res = await sendWithThread('text', { text: body }, key.slice(0, 44) + '_tx')
+        } else {
+          throw error
+        }
+      }
+    } else {
+      res = await sendWithThread(attached?.type || 'interactive', attached?.content || body, key)
+    }
+    const { data } = res
+    requireThat(
+      data?.message_id &&
+        (!data.chat_id || data.chat_id === m.room) &&
+        (!m.thread || !data.thread_id || m.thread === data.thread_id),
+      '原话题无法核验，已停止发送'
+    )
+    return { id: data.message_id, thread: data.thread_id || undefined }
+  }
+  async patch(id: string, body: Card) {
+    await this.request('im/v1/messages/' + enc(id), 'PATCH', { content: JSON.stringify(body) })
+  }
+  async hydrate(m: Incoming): Promise<Incoming> {
+    requireThat(m.app === this.app && !!m.actor && !!m.room, '消息不属于此应用')
+    const rows = (await this.request('im/v1/messages/' + enc(m.id))).data?.items
+    const raw = rows?.[0]
+    requireThat(
+      Array.isArray(rows) &&
+        rows.length === 1 &&
+        raw?.message_id === m.id &&
+        raw.chat_id === m.room &&
+        raw.sender?.id === m.actor &&
+        (!raw.sender?.sender_type || raw.sender.sender_type === 'user') &&
+        (!raw.sender?.tenant_key || raw.sender.tenant_key === m.tenant) &&
+        (!m.thread || raw.thread_id === m.thread) &&
+        (!m.root || raw.root_id === m.root) &&
+        (!m.parent || raw.parent_id === m.parent) &&
+        !raw.deleted,
+      '消息来源不一致或已撤回'
+    )
+    requireThat(this.inScope(raw, m), '消息所属机器人不一致')
+    const full = parseMessage(raw, this.self, this.app)
+    return {
+      ...m,
+      text: full.text,
+      files: full.files,
+      mediaWarning: full.mediaWarning,
+      forward: full.forward,
+      hydrate: false
+    }
+  }
+  async read(m: Incoming, id: string) {
+    requireThat(m.app === this.app, '引用不属于此应用')
+    const { data } = await this.request('im/v1/messages/' + enc(id))
+    const raw = data.items || []
+    requireThat(raw.length && raw[0].message_id === id && raw[0].chat_id === m.room, '引用不在当前会话')
+    return raw
+      .filter((x: any) => this.inScope(x, m) && x.chat_id === m.room && Number(x.create_time) <= m.time)
+      .slice(0, 40)
+      .map((x: any) => parseMessage(x, this.self, this.app))
+  }
+  async history(m: Incoming, thread: boolean, after: number, limit: number, guard = () => {}) {
+    requireThat(m.app === this.app, '历史不属于此应用')
+    requireThat(!thread || m.thread, '缺少话题标识')
+    const q = new URLSearchParams({
+      container_id_type: thread ? 'thread' : 'chat',
+      container_id: thread ? m.thread! : m.room,
+      sort_type: 'ByCreateTimeDesc',
+      page_size: '50',
+      end_time: String(Math.floor(m.time / 1000) + 1)
+    })
+    if (after) q.set('start_time', String(Math.floor(after / 1000)))
+    const rows: Msg[] = []
+    for (let p = 0; p < 10; p++) {
+      guard()
+      const { data } = await this.request('im/v1/messages?' + q)
+      for (const x of data.items || []) {
+        if (
+          !this.inScope(x, m) ||
+          x.chat_id !== m.room ||
+          (thread && x.thread_id !== m.thread) ||
+          (!thread && x.thread_id && x.root_id)
+        )
+          continue
+        const msg = parseMessage(x, this.self, this.app)
+        if (!msg.own && !msg.removed && msg.id !== m.id && msg.time < m.time && msg.time >= after)
+          rows.push(msg)
+      }
+      if (rows.length >= limit || !data.has_more || !data.page_token) break
+      q.set('page_token', data.page_token)
+    }
+    return rows.slice(0, limit)
+  }
+  async file(id: string, r: Resource) {
+    const res = await this.fetcher(
+      api + 'im/v1/messages/' + enc(id) + '/resources/' + enc(r.key) + '?type=' + r.kind,
+      {
+        headers: { Authorization: 'Bearer ' + (await this.token()) },
+        redirect: 'error',
+        signal: AbortSignal.timeout(20000)
+      }
+    )
+    requireThat(
+      res.ok && res.body && Number(res.headers.get('content-length') || 0) <= maxBytes,
+      '附件不可用或超过 12 MB'
+    )
+    const reader = res.body.getReader(),
+      parts: Buffer[] = []
+    let size = 0
+    try {
+      while (true) {
+        const chunk = await reader.read()
+        if (chunk.done) break
+        size += chunk.value.length
+        requireThat(size <= maxBytes, '附件超过 12 MB')
+        parts.push(Buffer.from(chunk.value))
+      }
+    } finally {
+      await reader.cancel().catch(() => {})
+    }
+    return Buffer.concat(parts)
+  }
+}

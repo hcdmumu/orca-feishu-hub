@@ -1,0 +1,227 @@
+import { requireThat, safe, type Ticket, type Feature, type Topic, type Job, type Click } from './model'
+
+const plain = (content: string) => ({ tag: 'plain_text', content })
+const md = (content: string) => ({ tag: 'markdown', content })
+const action = (
+  text: string,
+  token: string,
+  pick?: number,
+  type: 'primary' | 'default' = 'primary'
+) => ({
+  tag: 'button',
+  text: plain(text),
+  type,
+  behaviors: [{ type: 'callback', value: { token, ...(pick === undefined ? {} : { pick }) } }]
+})
+
+export function summaryFromMarkdown(text: string, maxLen = 72): string {
+  const cleaned = String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/```[^\n]*\n?/g, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .split('\n')
+    .filter((line) => !/^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-*:?\s*\|?\s*$/.test(line))
+    .filter((line) => !/^\s*[-*_]{3,}\s*$/.test(line))
+    .map((line) =>
+      line
+        .replace(/^\s{0,3}#{1,6}\s+/, '')
+        .replace(/^\s*>\s?/, '')
+        .replace(/^\s*(?:[-*+]|\d+\.)\s+/, '')
+        .replace(/\|/g, ' ')
+    )
+    .join(' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/(\*\*|__|~~)(.*?)\1/g, '$2')
+    .replace(/(^|[\s(（【「『])[*_]([^*_\n]+?)[*_](?=[\s)）】」』，。！？；：、.,!?;:]|$)/g, '$1$2')
+    .replace(/[`*_~]+/g, (m) => (m.length >= 2 ? '' : m))
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return ''
+  const chars = Array.from(cleaned)
+  if (chars.length <= maxLen) return cleaned
+  return chars.slice(0, Math.max(1, maxLen - 1)).join('') + '…'
+}
+
+export type Card = ReturnType<typeof frame>
+
+function frame(title: string, elements: unknown[], tone = 'blue', summary?: string) {
+  const summaryText = summaryFromMarkdown(summary || title, 72) || '查看卡片'
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      enable_forward: false,
+      summary: { content: summaryText }
+    },
+    header: { template: tone, title: plain(title) },
+    body: { elements }
+  }
+}
+
+export function ticketCard(c: Ticket, title: string, labels: string[] = []) {
+  if (c.receipt) return frame(title, [md(c.receipt)], 'green', c.receipt)
+  if (c.type === 'probe')
+    return frame(
+      '按钮验证',
+      [md('请本人点击一次，收到回调后此卡会更新。'), action('验证回传', c.token)],
+      'blue',
+      '按钮回传验证'
+    )
+  if (c.type === 'choose')
+    return frame(
+      '选择 Orca Bot · 仅发起人可选',
+      [
+        md('原问题和附件保留 10 分钟。选定后在本话题回复。'),
+        ...labels.map((l, i) => action(l, c.token, i))
+      ],
+      'blue',
+      '请选择 Orca Bot'
+    )
+
+  const q = c.q!
+  const cardTitle = q.title ? '待确认 · ' + q.title : title
+  const summarySource = q.decisions[0]?.prompt || q.body || q.title || title
+  const bodyElements: unknown[] = []
+  if (q.body && q.body.trim() && q.body.trim() !== q.decisions[0]?.prompt?.trim()) {
+    bodyElements.push(md(q.body.trim()))
+  }
+
+  if (q.decisions.length === 1 && !q.decisions[0].multi && q.decisions[0].options.length > 0) {
+    const d = q.decisions[0]
+    bodyElements.push(md('**' + d.prompt + '**'))
+    for (const [n, opt] of d.options.entries()) {
+      const isPrimary = d.recommended === n || (d.recommended === undefined && n === 0)
+      bodyElements.push(action(opt, c.token, n, isPrimary ? 'primary' : 'default'))
+    }
+    bodyElements.push({
+      tag: 'form',
+      name: 'answer',
+      elements: [
+        {
+          tag: 'input',
+          name: 'custom0',
+          placeholder: plain('或输入自定义答复'),
+          max_length: 500
+        },
+        {
+          ...action('提交自定义答复', c.token, undefined, 'default'),
+          name: 'submit',
+          form_action_type: 'submit'
+        }
+      ]
+    })
+  } else {
+    const elements: unknown[] = []
+    for (const [i, d] of q.decisions.entries()) {
+      elements.push(md('**' + d.prompt + (d.multi ? '（可多选）' : '') + '**'))
+      if (d.options.length)
+        elements.push({
+          tag: d.multi ? 'multi_select_static' : 'select_static',
+          name: 'pick' + i,
+          placeholder: plain('选择答案'),
+          options: d.options.map((v, n) => ({ text: plain(v), value: String(n) }))
+        })
+      elements.push({
+        tag: 'input',
+        name: 'custom' + i,
+        placeholder: plain('或输入自定义答案'),
+        max_length: 500
+      })
+    }
+    elements.push({ ...action('提交答复', c.token), name: 'submit', form_action_type: 'submit' })
+    bodyElements.push({ tag: 'form', name: 'answer', elements })
+  }
+
+  bodyElements.push(md('提问和代答共用当前 Bot 白名单。也可直接引用此卡逐行作答。'))
+  return frame(cardTitle, bodyElements, 'orange', summarySource)
+}
+
+export function decode(c: Ticket, x: Click) {
+  const decisions = c.q!.decisions
+  if (!x.quote && x.pick !== undefined && decisions.length === 1 && !decisions[0].multi) {
+    const d = decisions[0]
+    requireThat(
+      Number.isInteger(x.pick) && x.pick >= 0 && x.pick < d.options.length && !!d.options[x.pick],
+      '无效选项'
+    )
+    const value = d.options[x.pick]
+    requireThat(safe(value), '答复含敏感信息')
+    return '1. ' + value
+  }
+  const lines = x.quote?.trim().split('\n')
+  requireThat(!lines || lines.length === decisions.length, '请按问题顺序逐行回答')
+  return decisions
+    .map((d, i) => {
+      const custom = lines?.[i] ?? x.form['custom' + i] ?? ''
+      requireThat(typeof custom === 'string' && custom.length <= 500, '自定义答案过长')
+      const pick = x.form['pick' + i]
+      let values = Array.isArray(pick)
+        ? pick
+        : pick === undefined || pick === null || pick === ''
+          ? []
+          : [pick]
+      if (lines && d.options.length && /^\d+(?:[,，]\d+)*$/.test(custom))
+        values = custom.split(/[,，]/).map((v) => String(Number(v) - 1))
+      const text = lines && values.length ? '' : custom.trim()
+      requireThat(
+        !(text && values.length) &&
+          !!(text || values.length) &&
+          new Set(values).size === values.length &&
+          (d.multi || values.length <= 1),
+        '请按单选或多选要求作答'
+      )
+      const value =
+        text ||
+        values
+          .map((v) => {
+            requireThat(typeof v === 'string' && /^[0-7]$/.test(v) && d.options[+v], '无效选项')
+            return d.options[+v]
+          })
+          .join('、')
+      requireThat(safe(value), '答复含敏感信息')
+      return i + 1 + '. ' + value
+    })
+    .join('\n')
+}
+
+export function statusCard(f: Feature, t: Topic, j: Job, status: string, answer?: string) {
+  const title = [f.name, t.label, status].join(' · ')
+  const elapsed = Math.max(0, Math.floor((Date.now() - j.start) / 1000))
+  const summaryText = answer ? summaryFromMarkdown(answer, 72) : status
+  if (f.mode === '分步折叠') {
+    const facts = [
+      '已接收 · ' + (t.dm ? '原私聊话题' : '原群话题') + '　耗时 ' + elapsed + ' 秒',
+      '补充资料 ' + (j.sourceCount ?? 0) + ' 条' + (j.partial ? ' · ' + j.partial : ''),
+      'Bot · ' + status
+    ].join('\n')
+    return frame(
+      title,
+      [
+        md(answer || status),
+        {
+          tag: 'collapsible_panel',
+          expanded: false,
+          border: { color: 'grey', corner_radius: '5px' },
+          padding: '8px 12px',
+          header: {
+            title: md('**查看处理记录**'),
+            vertical_align: 'center',
+            icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+            icon_position: 'right',
+            icon_expanded_angle: -180
+          },
+          elements: [md(facts)]
+        }
+      ],
+      answer ? 'green' : 'blue',
+      summaryText
+    )
+  }
+  return frame(
+    title,
+    [md(answer || status + ' · ' + (t.dm ? '在原私聊话题回复' : '在原话题回复'))],
+    answer ? 'green' : 'blue',
+    summaryText
+  )
+}

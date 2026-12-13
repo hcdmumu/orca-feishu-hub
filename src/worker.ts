@@ -1,0 +1,943 @@
+import type { OrcaWorkerApi } from 'orca/worker'
+import { randomBytes } from 'node:crypto'
+import { NativeBots } from './orca'
+import { Engine } from './engine'
+import { Store, Serial, credentialKey, selectionKey } from './store'
+import { Accounts, emptyApp, reserved } from './accounts'
+import { click, message, connect, dispatcher, Feishu, register } from './feishu'
+import {
+  diagnostic,
+  log,
+  hash,
+  Issue,
+  normalizeScopeGroups,
+  requireThat,
+  reason,
+  scopeDiff,
+  validate,
+  uid,
+  type State,
+  type Named,
+  type Incoming
+} from './model'
+
+export type Auth = { url: string; expires: number; scopeGroups: string[] }
+type Platform = {
+  connect: typeof connect
+  register: typeof register
+  create: (app: string, secret: string) => Feishu
+}
+
+const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const PAIR_TTL_MS = 30 * 60 * 1000
+
+export function makePairingCode(): string {
+  const bytes = randomBytes(6)
+  let suffix = ''
+  for (let i = 0; i < 6; i++) suffix += PAIR_ALPHABET[bytes[i] % PAIR_ALPHABET.length]
+  return 'ORCA-' + suffix
+}
+
+export class Controller {
+  readonly accounts: Accounts
+  private catalog = new Serial()
+  private indicators = new Serial()
+  private stopped = false
+  private entries = new Map<string, Robot>()
+  private last = ''
+  private bots: NativeBots
+  constructor(
+    private host: OrcaWorkerApi,
+    bots: NativeBots | undefined = undefined,
+    private platform: Platform = {
+      connect,
+      register,
+      create: (app, secret) => new Feishu(app, secret)
+    }
+  ) {
+    this.bots = bots || new NativeBots()
+    this.accounts = new Accounts(host)
+  }
+  private make(key: string, s: State) {
+    const entry = new Robot(this, key, s, this.host, this.bots, this.platform)
+    this.entries.set(key, entry)
+    return entry
+  }
+  contains(entry: Robot) {
+    return this.entries.get(entry.key) === entry
+  }
+  private selected() {
+    return this.entries.get(this.last) || [...this.entries.values()].find((r) => r.s.identity.app)
+  }
+  get s() {
+    return this.selected()!.s
+  }
+  async init() {
+    for (const [key, s] of await this.accounts.read()) this.make(key, s)
+    if (this.entries.size) {
+      const last = await this.host.storage.get(selectionKey)
+      if (typeof last === 'string' && this.entries.has(last)) this.last = last
+    }
+    await Promise.all([...this.entries.values()].map((entry) => entry.init()))
+    this.status()
+  }
+  list() {
+    const all = [...this.entries.values()].filter((v) => v.s.identity.app)
+    return all.map((entry) => {
+      const name = entry.s.identity.name
+      const duplicates = all.filter((v) => v.s.identity.name === name)
+      return {
+        key: entry.key,
+        name: duplicates.length > 1 ? name + ' · ' + (duplicates.indexOf(entry) + 1) : name,
+        avatar: entry.s.identity.avatar || '',
+        ...entry.summary()
+      }
+    })
+  }
+  status() {
+    void this.indicators
+      .run(async () => {
+        const list = this.list()
+        const count = list.filter((a) => a.online).length
+        const details = list.map((a) => a.name + ' · ' + a.status).join('，')
+        await this.host.host.call('statusBar.update', {
+          id: 'connection',
+          text: 'Feishu Hub ' + count + '/' + list.length,
+          icon: 'plug',
+          tooltip: (details || 'Feishu Hub · 未添加飞书机器人').slice(0, 450),
+          tone: list.some((a) => a.problem) ? 'warning' : count ? 'success' : 'neutral'
+        })
+      })
+      .catch(() => {})
+    this.host.panels.post('update', {})
+  }
+  async remove(entry: Robot) {
+    return this.catalog.run(async () => {
+      requireThat(this.contains(entry), '配置已更新，请刷新')
+      const cleaned = await this.accounts.remove(entry.key)
+      this.entries.delete(entry.key)
+      if (this.last === entry.key) {
+        this.last = ''
+        await this.host.storage.delete(selectionKey).catch(() => {})
+      }
+      this.status()
+      return { cleaned, view: await this.handle('snapshot') }
+    })
+  }
+  async handle(action: string, x: any = {}): Promise<any> {
+    requireThat(!this.stopped || action === 'snapshot', '插件正在关闭')
+    const key = x.scope
+    if (action === 'snapshot' && !key) {
+      const active = this.selected()
+      return active
+        ? active.snapshot()
+        : {
+            scope: '',
+            apps: [],
+            app: '',
+            avatar: '',
+            auth: null,
+            pairing: null,
+            connected: false,
+            paired: false,
+            status: '未接入',
+            rules: emptyApp().rules,
+            revision: 0
+          }
+    }
+    if (action === 'addApp')
+      return this.catalog.run(async () => {
+        requireThat(!key || this.entries.get(key)?.s.identity.app, '请先选择已保存的机器人')
+        return this.make(uid(), emptyApp()).snapshot()
+      })
+    const entry = this.entries.get(key)
+    requireThat(entry, '请选择飞书机器人后重试')
+    if (action === 'abandon')
+      return entry.queue.run(async () => {
+        requireThat(!entry.s.identity.app, '接入已完成，请重新选择机器人')
+        entry.cancel()
+        this.entries.delete(key)
+        return null
+      })
+    if (!entry.s.identity.app) {
+      requireThat(['snapshot', 'manual', 'authorize', 'cancel'].includes(action), '请先完成授权')
+    }
+    if (action === 'selectApp')
+      return this.catalog.run(async () => {
+        requireThat(this.contains(entry) && entry.s.identity.app, '请先完成接入')
+        await this.host.storage.set(selectionKey, key)
+        this.last = key
+        return entry.snapshot()
+      })
+    return entry.handle(action, x)
+  }
+  async shutdown() {
+    this.stopped = true
+    await Promise.allSettled([...this.entries.values()].map((e) => e.shutdown()))
+    await this.indicators.run(async () => {})
+  }
+}
+
+class Robot {
+  readonly queue = new Serial()
+  private stopped = false
+  private pending = new Set<Promise<unknown>>()
+  private track<T>(task: Promise<T>) {
+    this.pending.add(task)
+    return task.finally(() => this.pending.delete(task))
+  }
+  private db: Store
+  private engine?: Engine
+  private io?: Feishu
+  private teardown?: () => void
+  private timer?: ReturnType<typeof setInterval>
+  private registration?: AbortController
+  private auth?: Auth
+  private problem = ''
+  private status = '未接入'
+  private pairing?: { code: string; expires: number }
+  private groups: Named[] = []
+  private people: Named[] = []
+  private count = 0
+  private previous = 0
+  private syncedAt = 0
+  constructor(
+    private owner: Controller,
+    readonly key: string,
+    state: State,
+    private host: OrcaWorkerApi,
+    private bots: NativeBots,
+    private platform: Platform
+  ) {
+    this.db = new Store(
+      state,
+      (s) => owner.accounts.save(key, s),
+      () => this.notify()
+    )
+    this.groups = state.directory?.groups || []
+    this.people = state.directory?.people || []
+  }
+  get paired() {
+    return !!this.s.identity.owner && !!this.s.identity.tenant
+  }
+  summary() {
+    return {
+      status: this.status,
+      online: this.status === '在线',
+      paired: this.paired,
+      problem: !!this.problem || ['连接失败', '需要修复'].includes(this.status),
+      connected: !!this.teardown || !!this.engine
+    }
+  }
+  get s() {
+    return this.db.state
+  }
+  private notify() {
+    if (Date.now() - this.previous < 500) return
+    this.previous = Date.now()
+    this.host.panels.post('update', {})
+  }
+  private change(status: string) {
+    this.status = status
+    this.owner.status()
+  }
+  private ensurePairing() {
+    if (this.paired || (!this.teardown && !this.engine)) {
+      this.pairing = undefined
+      return null
+    }
+    if (!this.pairing || this.pairing.expires <= Date.now() + 60000) {
+      this.pairing = { code: makePairingCode(), expires: Date.now() + PAIR_TTL_MS }
+    }
+    return this.pairing
+  }
+  private startTick(engine: Engine) {
+    if (this.timer || this.engine !== engine) return
+    this.timer = setInterval(() => {
+      if (this.engine !== engine) return
+      if (
+        !this.paired ||
+        this.status === '重连中' ||
+        this.status === '连接失败' ||
+        this.status === '连接中'
+      )
+        return
+      void this.track(engine.tick()).catch(() => {
+        if (this.engine !== engine) return
+        this.problem = '后台任务暂停，请检查存储或权限'
+        this.notify()
+      })
+      void this.track(engine.watch()).catch(() => {})
+      if (++this.count % 30 === 0) void this.track(engine.maintain()).catch(() => {})
+    }, 2500)
+  }
+  private async syncInfo(expectedEngine?: Engine) {
+    if (!this.io || typeof this.io.identify !== 'function' || this.stopped) return
+    const who = await this.io.identify()
+    if (expectedEngine && this.engine !== expectedEngine) return
+    const current = this.s.identity
+    if (!who?.app || who.app !== current.app || (current.self && who.self !== current.self)) return
+    const nextAvatar = who.avatar ?? current.avatar
+    const nextName = who.name || current.name
+    const nextTenant = current.tenant || who.tenant
+    this.syncedAt = Date.now()
+    if (
+      nextName !== current.name ||
+      nextAvatar !== current.avatar ||
+      nextTenant !== current.tenant
+    ) {
+      await this.db.edit((s) => {
+        s.identity = {
+          ...s.identity,
+          name: nextName,
+          tenant: nextTenant,
+          ...(nextAvatar ? { avatar: nextAvatar } : {})
+        }
+      })
+      this.owner.status()
+    }
+  }
+  async init() {
+    const state = this.s
+    if (!state.identity.app) return
+    this.change('已断开')
+    try {
+      const secret = await this.host.secrets.get(credentialKey(this.key))
+      requireThat(secret, '未找到应用凭据')
+      this.io = this.platform.create(state.identity.app, secret)
+      if (state.online) {
+        if (await this.host.storage.get('robots.v1.stopped.' + this.key))
+          await this.db.edit((s) => {
+            s.online = false
+          })
+        else await this.open()
+      }
+    } catch (e) {
+      this.problem = reason(e)
+      if (this.s.online && !this.teardown)
+        await this.db
+          .edit((s) => {
+            s.online = false
+          })
+          .catch(() => {
+            this.problem = '无法保存离线状态，请检查本机存储'
+          })
+      this.change('需要修复')
+    }
+  }
+  private async secure() {
+    const r = await this.host.host.call('secrets.protection')
+    requireThat(r.status === 'os-keyring', '系统钥匙串不可用，未保存凭据')
+  }
+  private async bind(app: string, secret: string, owner = '', signal?: AbortSignal) {
+    if (this.teardown) await this.close()
+    requireThat(/^cli_[0-9a-zA-Z]{6,64}$/.test(app) && /^[^\s]{8,256}$/.test(secret), '请核对应用凭据')
+    this.owner.accounts.unique(this.key, app)
+    requireThat(
+      !this.s.identity.app || app === this.s.identity.app,
+      '当前机器人与应用不匹配，请使用添加机器人'
+    )
+    await this.secure()
+    const io = this.platform.create(app, secret),
+      who = await io.identify(),
+      grants = await io.grants()
+    requireThat(!signal?.aborted && !this.teardown, '申请失效或应用已连接')
+    requireThat(who.app === app && who.self && who.name, '无法确认飞书机器人身份')
+    const current = this.s.identity
+    requireThat(
+      (!current.self || current.self === who.self) &&
+        (!owner || !current.owner || current.owner === owner) &&
+        (!current.tenant || !who.tenant || current.tenant === who.tenant),
+      '应用、租户或授权人不一致'
+    )
+    const prior = current.app ? await this.host.secrets.get(credentialKey(this.key)) : undefined
+    await this.host.secrets.set(credentialKey(this.key), secret)
+    const avatar = who.avatar ?? current.avatar
+    await this.db
+      .edit((s) => {
+        s.identity = {
+          app: who.app,
+          self: who.self,
+          name: who.name,
+          owner: current.owner || owner,
+          tenant: current.tenant || who.tenant,
+          ...(avatar ? { avatar } : {})
+        }
+        s.grants = grants
+        s.online = false
+        s.revision++
+      })
+      .catch(async (error) => {
+        if (prior) await this.host.secrets.set(credentialKey(this.key), prior)
+        else await this.host.secrets.delete(credentialKey(this.key))
+        throw error
+      })
+    this.io = io
+    this.syncedAt = Date.now()
+    this.problem = ''
+    this.change('已断开')
+    if (!this.stopped) {
+      try {
+        await this.open()
+      } catch (error) {
+        this.problem = reason(error)
+        this.change('已断开')
+      }
+    }
+  }
+  cancel() {
+    this.registration?.abort()
+    this.registration = undefined
+    this.auth = undefined
+  }
+  private async begin(rawScopeGroups?: string[]) {
+    const scopeGroups = normalizeScopeGroups(rawScopeGroups)
+    if (
+      this.auth &&
+      this.auth.expires > Date.now() &&
+      JSON.stringify(this.auth.scopeGroups) === JSON.stringify(scopeGroups)
+    )
+      return this.auth
+    await this.secure()
+    this.cancel()
+    this.problem = ''
+    const ac = (this.registration = new AbortController())
+    const app = this.s.identity.app || undefined
+    return new Promise<Auth>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        ac.abort()
+        reject(new Issue('未收到授权链接，请重新申请'))
+      }, 20000)
+      ac.signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timeout)
+          reject(new Issue('授权已取消'))
+        },
+        { once: true }
+      )
+      this.platform
+        .register(
+          ac.signal,
+          (url, expires) => {
+            clearTimeout(timeout)
+            if (ac.signal.aborted) return
+            this.auth = { url, expires, scopeGroups }
+            resolve(this.auth)
+          },
+          app,
+          scopeGroups
+        )
+        .then((result) =>
+          this.queue.run(async () => {
+            if (ac.signal.aborted || this.registration !== ac) return
+            requireThat(
+              this.auth &&
+                this.auth.expires > Date.now() &&
+                result.user_info?.open_id &&
+                result.user_info.tenant_brand !== 'lark' &&
+                (!app || app === result.client_id),
+              '授权人或应用无法确认'
+            )
+            this.auth = undefined
+            await this.bind(result.client_id, result.client_secret, result.user_info.open_id, ac.signal)
+          })
+        )
+        .catch((error) => {
+          clearTimeout(timeout)
+          if (!ac.signal.aborted) {
+            this.problem =
+              error instanceof Issue ? reason(error) : '授权未完成，请检查身份、审批或重新申请'
+            this.auth = undefined
+            this.host.panels.post('update', {})
+          }
+          reject(new Issue('未取得飞书授权链接'))
+        })
+    })
+  }
+  private async close() {
+    this.engine?.stop()
+    this.engine = undefined
+    const stop = this.teardown
+    this.teardown = undefined
+    try {
+      stop?.()
+    } catch {
+      this.problem = '请核实此应用的连接是否已退出'
+    }
+    clearInterval(this.timer)
+    this.timer = undefined
+    this.pairing = undefined
+    this.change(this.io ? '已断开' : '未接入')
+    await Promise.allSettled([...this.pending])
+  }
+  async shutdown() {
+    this.stopped = true
+    this.cancel()
+    await this.close()
+    await this.queue.run(async () => {
+      if (this.engine || this.teardown) await this.close()
+    })
+  }
+  private async disconnect() {
+    const closing = this.close()
+    try {
+      if (this.s.online) {
+        await this.host.storage.set('robots.v1.stopped.' + this.key, true).catch(() => {})
+        await this.db.edit((s) => {
+          s.online = false
+        })
+      }
+    } catch {
+      this.problem = '连接已停止，但离线状态未保存。请检查存储并再次断开。'
+      this.change('需要修复')
+      throw new Issue(this.problem)
+    } finally {
+      await closing
+    }
+  }
+  private async open() {
+    requireThat(
+      !this.stopped && this.io && !this.teardown && !this.engine,
+      '此应用已连接或正在连接'
+    )
+    this.problem = ''
+    if (this.io instanceof Feishu) {
+      this.io.scopeTo(this.s.identity.self)
+      this.io.onLog((note) => {
+        void this.db.edit((s) => log(s, note)).catch(() => {})
+      })
+    }
+    const secret = await this.host.secrets.get(credentialKey(this.key))
+    requireThat(secret, '请重新绑定凭据')
+    const app = this.s.identity.app
+    const initiallyPaired = this.paired
+    const engine = new Engine(this.db, this.bots, this.io)
+    if (initiallyPaired) await engine.recover()
+    requireThat(!this.stopped, '插件正在关闭')
+
+    const receive = async (e: any) => {
+      try {
+        if (this.engine !== engine || e.app_id !== app) return
+        const m: Incoming | undefined = message(e, this.s.identity.self)
+        if (!m || m.app !== app) return
+        if (!this.paired) {
+          const pair = this.ensurePairing()
+          if (
+            pair &&
+            m.dm &&
+            m.text.trim().toUpperCase() === pair.code &&
+            Math.abs(Date.now() - m.time) < 300000
+          ) {
+            this.pairing = undefined
+            await this.db.edit((s) => {
+              requireThat(
+                this.engine === engine &&
+                  (!s.identity.owner || s.identity.owner === m.actor) &&
+                  (!s.identity.tenant || s.identity.tenant === m.tenant),
+                '配对身份不一致'
+              )
+              s.identity.owner = m.actor
+              s.identity.tenant = m.tenant
+              s.online = true
+              s.checks.event = Date.now()
+            })
+            await this.host.storage.delete('robots.v1.stopped.' + this.key).catch(() => {})
+            await engine.recover()
+            if (this.engine === engine && !this.stopped) {
+              this.startTick(engine)
+              this.change('在线')
+            }
+          }
+          return
+        }
+        if (/^(?:ORCA-[A-Z0-9]{6}|配对-)/i.test(m.text.trim())) return
+        await engine.receive(m)
+      } catch (e) {
+        await this.db.edit((s) => log(s, reason(e))).catch(() => {})
+      }
+    }
+
+    const callback = async (e: any) => {
+      if (this.engine !== engine || e.app_id !== app || !this.paired) return false
+      const c = this.s.cards[e.action?.value?.token]
+      const job = c && this.s.jobs[c.job]
+      if (!job || job.input.app !== app) return false
+      const x = click(e, job.input.dm)
+      if (!x || !engine.check(c, x) || c.state !== 'open') return false
+      void this.track(engine.submit(x)).catch(() => {})
+      return true
+    }
+
+    if (initiallyPaired) {
+      await this.db.edit((s) => {
+        s.online = true
+      })
+      requireThat(!this.stopped, '插件正在关闭')
+      await this.host.storage.delete('robots.v1.stopped.' + this.key)
+      requireThat(!this.stopped, '插件正在关闭')
+    } else {
+      this.pairing = { code: makePairingCode(), expires: Date.now() + PAIR_TTL_MS }
+    }
+
+    this.engine = engine
+    this.cancel()
+    this.change('连接中')
+    const stateChange = (s: string) => {
+      if (this.engine !== engine || this.stopped) return
+      const mapped = s === '在线' && !this.paired ? '待验证主人' : s
+      this.change(mapped)
+      if (s === '在线' && Date.now() - this.syncedAt > 5000) {
+        void this.track(this.syncInfo(engine).catch(() => {}))
+      }
+      if (s === '连接失败' || s === '消息连接已断开') {
+        void this.queue
+          .run(async () => {
+            if (this.engine !== engine) return
+            await this.disconnect()
+            this.problem = s + '，请检查此应用的授权和网络后重试'
+            this.change('连接失败')
+          })
+          .catch(() => {})
+      }
+    }
+    try {
+      this.teardown = this.platform.connect(
+        app,
+        secret,
+        dispatcher((e) => this.track(receive(e)), callback),
+        stateChange
+      )
+    } catch (error) {
+      await this.disconnect()
+      throw error
+    }
+    if (this.paired) this.startTick(engine)
+  }
+  private async save(input: any) {
+    const r = validate(input.rules)
+    requireThat(input.revision === this.s.revision, '设置已更新，请刷新后再保存')
+    const expanded =
+      (this.s.rules.groups.length > 0 && !r.groups.length) ||
+      r.features.some((f) => {
+        const old = this.s.rules.features.find((v) => v.key === f.key)
+        return !!old?.groups.length && !f.groups.length
+      })
+    requireThat(!expanded || input.expand === true, '删除最后一个群将扩大到所有已加入群，请确认')
+    const unavailable = this.owner.accounts.unavailable(this.key)
+    for (const id of reserved(r)) requireThat(!unavailable.has(id), '此会话已用于其他飞书机器人')
+    const bots = await this.bots.bots()
+    for (const f of r.features) {
+      const old = this.s.rules.features.find((v) => v.key === f.key)
+      requireThat(
+        (!old || old.bot === f.bot) &&
+          !Object.values(this.s.topics).some((t) => t.key === f.key && t.bot !== f.bot),
+        '不可更换已绑定的 Bot，请单独添加'
+      )
+      requireThat(
+        old ||
+          (!this.s.rules.features.some((v) => v.bot === f.bot) &&
+            r.features.filter((v) => v.bot === f.bot).length === 1),
+        '此 Bot 已绑定'
+      )
+      requireThat(
+        !f.enabled || bots.some((b) => b.id === f.bot),
+        '请在本机启用「' + f.name + '」或暂停此绑定'
+      )
+      if (f.enabled && f.policy.kind === 'bind') {
+        const chat = f.policy.chat
+        await this.bots.verify(f.bot, chat)
+        requireThat(
+          !Object.values(this.s.topics).some(
+            (t) =>
+              t.source === chat ||
+              (t.chat === chat && (t.bot !== f.bot || t.key !== f.key || t.strategy !== 'bind'))
+          ),
+          '此会话已由其他 Bot 或话题使用'
+        )
+      }
+    }
+    for (const o of r.overrides)
+      for (const { key, policy: p } of o.policies) {
+        const f = r.features.find((f) => f.key === key)!
+        if (!f.enabled) continue
+        if (p.kind === 'branch') {
+          const anchors = await this.bots.anchors(f.bot, p.source)
+          requireThat(
+            anchors.some(
+              (x: { anchor: string; preview: string }) =>
+                x.anchor === p.anchor && x.preview === p.preview
+            ),
+            '源回复无法核对，请重新选择'
+          )
+        }
+        for (const chat of p.kind === 'bind' ? [p.chat] : p.kind === 'branch' ? p.branches : []) {
+          await this.bots.verify(f.bot, chat)
+          if (p.kind === 'branch') {
+            const existing = Object.values(this.s.topics).find((t) => t.chat === chat)
+            if (existing)
+              requireThat(
+                existing.source === p.source && existing.anchor === p.anchor,
+                '分支已被其他起点占用'
+              )
+            else await this.bots.verifyBranch(f.bot, p.source, p.anchor, chat)
+          }
+          requireThat(
+            !Object.values(this.s.topics).some(
+              (t) =>
+                t.source === chat ||
+                (t.chat === chat &&
+                  (t.dm ||
+                    t.room !== o.group ||
+                    t.bot !== f.bot ||
+                    t.key !== f.key ||
+                    t.strategy !== p.kind))
+            ),
+            '此会话已由其他群或私聊使用'
+          )
+        }
+      }
+    await this.db.edit((s) => {
+      s.rules = r
+      const groupIds = new Set([
+        ...r.groups,
+        ...r.features.flatMap((f) => f.groups),
+        ...r.overrides.map((o) => o.group)
+      ])
+      const memberIds = new Set([...r.people, ...r.features.flatMap((f) => f.members)])
+      s.directory = {
+        groups: this.groups.filter((g) => groupIds.has(g.id)),
+        people: this.people.filter((p) => memberIds.has(p.id))
+      }
+      s.revision++
+      for (const c of Object.values(s.cards)) {
+        if (c.state !== 'open') continue
+        const j = s.jobs[c.job],
+          t = s.topics[j.topic]
+        const f = t && r.features.find((f) => f.key === t.key)
+        if (
+          c.type === 'ask' &&
+          (!f?.enabled ||
+            (j.input.dm
+              ? !f.dm
+              : !f.groupAt || (f.groups.length && !f.groups.includes(j.input.room))))
+        ) {
+          c.state = 'closed'
+          j.stage = 'running'
+        }
+      }
+    })
+  }
+  snapshot() {
+    const s = this.s,
+      i = s.identity
+    return {
+      scope: this.key,
+      apps: this.owner.list(),
+      sender: 'plugin:feishu-topics',
+      connected: !!this.teardown,
+      status: this.status,
+      app: i.name,
+      avatar: i.avatar || '',
+      paired: this.paired,
+      registered: !!i.owner,
+      pairing: this.ensurePairing(),
+      problem: this.problem,
+      revision: s.revision,
+      rules: s.rules,
+      groups: this.groups,
+      people: this.people,
+      checks: s.checks,
+      logs: s.logs.map((x) => ({ ...x, note: diagnostic(x.note) })),
+      diff: scopeDiff(s.grants, s.checks),
+      auth: this.auth && this.auth.expires > Date.now() ? this.auth : null,
+      jobs: Object.values(s.jobs)
+        .slice(-60)
+        .reverse()
+        .map((j) => ({
+          id: j.id,
+          label: s.topics[j.topic]?.label || '选择与核验',
+          feature: s.rules.features.find((f) => f.key === s.topics[j.topic]?.key)?.name || '—',
+          time: j.start,
+          stage: j.stage,
+          error: diagnostic(j.error),
+          shared: j.shared,
+          canRetry: !!j.reply
+        })),
+      topics: Object.values(s.topics)
+        .slice(-100)
+        .reverse()
+        .map((t) => ({
+          label: t.label,
+          room: t.dm ? '独立私聊' : this.groups.find((g) => g.id === t.room)?.name || '原群话题',
+          chat: t.chat ? hash(t.chat).slice(0, 8) : '待核验',
+          strategy: t.strategy,
+          version: t.version,
+          feature: s.rules.features.find((f) => f.key === t.key)?.name || '已暂停'
+        }))
+    }
+  }
+  async handle(action: string, x: any = {}): Promise<any> {
+    if (action === 'snapshot') return this.snapshot()
+    if (action === 'bots') return this.bots.roster ? this.bots.roster() : this.bots.bots()
+    if (action === 'chats') {
+      const blocked = this.owner.accounts.unavailable(this.key)
+      return (await this.bots.chats(x.bot)).filter((c) => !c.closed && !blocked.has(c.id))
+    }
+    if (action === 'anchors') {
+      const blocked = this.owner.accounts.unavailable(this.key)
+      requireThat(!blocked.has(x.chat), '会话已用于其他飞书机器人')
+      return this.bots.anchors(x.bot, x.chat)
+    }
+    if (action === 'cancel') {
+      this.cancel()
+      return null
+    }
+    return this.queue.run(async () => {
+      requireThat(!this.stopped && this.owner.contains(this), '接入申请已取消，请重新添加')
+      switch (action) {
+        case 'authorize':
+          return this.begin(Array.isArray(x.scopeGroups) ? x.scopeGroups : undefined)
+        case 'manual':
+          this.cancel()
+          await this.bind(x.app, x.secret)
+          break
+        case 'open':
+          requireThat(!this.teardown && !this.engine, '此应用已连接或正在连接')
+          try {
+            await this.open()
+          } catch (error) {
+            this.problem = reason(error)
+            this.change('需要修复')
+            throw error
+          }
+          break
+        case 'close':
+          await this.disconnect()
+          break
+        case 'remove':
+          requireThat(
+            x.confirm === true && !this.teardown && !this.engine && !this.s.online,
+            '请先断开此应用并确认移除'
+          )
+          requireThat(
+            Object.values(this.s.jobs).every((j) => j.stage === 'done'),
+            '有未完成的消息，请先处理'
+          )
+          this.cancel()
+          return this.owner.remove(this)
+        case 'refreshPair':
+          requireThat(this.teardown && !this.paired, '当前无需刷新配对码')
+          this.pairing = { code: makePairingCode(), expires: Date.now() + PAIR_TTL_MS }
+          break
+        case 'refreshInfo': {
+          requireThat(this.io, '请先绑定应用')
+          const who = await this.io.identify()
+          requireThat(
+            who.app === this.s.identity.app && who.self === this.s.identity.self && who.name,
+            '无法确认飞书机器人身份'
+          )
+          const grants = await this.io.grants()
+          await this.db.edit((s) => {
+            s.identity = {
+              ...s.identity,
+              name: who.name,
+              tenant: s.identity.tenant || who.tenant,
+              ...(who.avatar ? { avatar: who.avatar } : s.identity.avatar ? { avatar: s.identity.avatar } : {})
+            }
+            s.grants = grants
+          })
+          this.syncedAt = Date.now()
+          this.owner.status()
+          break
+        }
+        case 'groups':
+          requireThat(this.io, '请先绑定应用')
+          this.groups = await this.io.list()
+          break
+        case 'members': {
+          requireThat(this.io && this.groups.some((v) => v.id === x.room), '请先选择群')
+          const members = await this.io.list(x.room)
+          if (this.io instanceof Feishu) this.io.cacheMembers(x.room, members)
+          const ownerEntry = this.s.identity.owner
+            ? members.find((v) => v.id === this.s.identity.owner && v.name && v.name !== '未命名')
+            : undefined
+          if (ownerEntry && ownerEntry.name !== this.s.identity.ownerName) {
+            await this.db.edit((s) => {
+              s.identity.ownerName = ownerEntry.name
+            })
+          }
+          this.people = [...new Map([...this.people, ...members].map((v) => [v.id, v])).values()].filter(
+            (v) => v.id !== this.s.identity.owner && v.id !== this.s.identity.self
+          )
+          break
+        }
+        case 'grants': {
+          requireThat(this.io, '请先绑定应用')
+          const grants = await this.io.grants()
+          await this.db.edit((s) => {
+            s.grants = grants
+          })
+          break
+        }
+        case 'save':
+          await this.save(x)
+          break
+        case 'resetTopics': {
+          requireThat(x.confirm === true, '请确认重置话题会话绑定')
+          requireThat(
+            Object.values(this.s.jobs).every((j) => j.stage === 'done' || j.stage === 'review'),
+            '有进行中的消息，请稍后再重置'
+          )
+          await this.db.edit((s) => {
+            s.topics = {}
+            s.refs = {}
+            s.chatRules = {}
+            for (const j of Object.values(s.jobs)) {
+              if (j.stage === 'review') j.stage = 'done'
+            }
+            for (const c of Object.values(s.cards)) {
+              if (c.state === 'open') c.state = 'closed'
+            }
+            s.revision++
+            log(s, '已重置话题会话绑定')
+          })
+          break
+        }
+        case 'resolve':
+          requireThat(
+            this.engine &&
+              this.s.online &&
+              x.confirm === true &&
+              ['discard', 'redeliver'].includes(x.mode),
+            '请确认操作并启动连接'
+          )
+          await this.engine.resolve(x.id, x.mode)
+          break
+        default:
+          throw new Issue('未知操作')
+      }
+      return this.snapshot()
+    })
+  }
+}
+
+let worker: Controller | undefined
+export default async function activate(host: OrcaWorkerApi) {
+  const instance = (worker = new Controller(host))
+  await instance.init()
+  host.panels.handle('topics', async (input: any) => {
+    try {
+      return JSON.parse(
+        JSON.stringify({ ok: true, data: await instance.handle(input?.action, input?.data) })
+      )
+    } catch (e) {
+      return { ok: false, error: reason(e) }
+    }
+  })
+}
+export async function deactivate() {
+  const active = worker
+  worker = undefined
+  await active?.shutdown()
+}

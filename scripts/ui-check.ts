@@ -1,0 +1,267 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import assert from 'node:assert/strict'
+import { mkdir, copyFile } from 'node:fs/promises'
+import { ready, stopUI } from './ui'
+
+const cli = process.env.ORCA_CLI_COMMAND || 'orca'
+let page = ''
+
+const command = async (...args: string[]) => {
+  const result = await promisify(execFile)(cli, [...args, ...(page ? ['--page', page] : []), '--json'], {
+    maxBuffer: 8e6,
+    timeout: 30000
+  })
+  const json = JSON.parse(result.stdout)
+  assert.equal(json.ok, true)
+  return json.result
+}
+
+const evaluate = async (expression: string) => {
+  const value = (await command('eval', '--expression', expression)).result
+  return value === 'true' ? true : value === 'false' ? false : value
+}
+
+const click = async (selector: string) => {
+  const code =
+    '(()=>{const el=document.querySelector(' +
+    JSON.stringify(selector) +
+    '); if(!el||el.disabled||!el.getClientRects().length) return false; el.click();return true})()'
+  assert.equal(await evaluate(code), true, selector)
+}
+
+const select = (selector: string, value: string) =>
+  command('select', '--selector', selector, '--value', value)
+const size = (width: number, height: number) =>
+  command('viewport', '--width', String(width), '--height', String(height))
+const wait = (v: string) => command('wait', '--text', v)
+const field = (id: string, v: string) => command('fill', '--selector', id, '--value', v)
+const act = (a: string) => click('[data-act="' + a + '"]')
+const theme = (value: string) => evaluate('document.documentElement.className=' + JSON.stringify(value))
+
+const clean = async () => {
+  const text = await evaluate('document.body.innerText')
+  assert(
+    !/特性|应用到草稿|临时连接|在线 · 临时|使用本机命名配置|开始配对|5 分钟后自动断开|配对位置|生成一次性配对码|带摘要的独立会话|(?:cli_|oc_|ou_|om_|FT-|orca_session_id:)[a-z0-9-]+|总线|终端|Worker/i.test(
+      text
+    ),
+    'Forbidden UI copy found: ' + text
+  )
+  assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'), true, 'Horizontal overflow!')
+}
+
+const shot = async (name: string, expected: string, allowCanvas = false) => {
+  await wait(expected)
+  await evaluate('window.scrollTo(0,0)')
+  await clean()
+  assert(
+    await evaluate(
+      'document.body.innerText.includes("本地测试数据") && !document.querySelector("input[type=password]")?.value' +
+        (allowCanvas ? '' : ' && !document.querySelector("canvas")')
+    ),
+    'Pre-shot check failed for ' + name
+  )
+  const image = await command(
+    (await evaluate('document.documentElement.scrollHeight<=innerHeight'))
+      ? 'screenshot'
+      : 'full-screenshot'
+  )
+  await copyFile(image.path, 'evidence/2.5.0-rc.4/' + name + '.png')
+  console.log('PASS', name, expected, await evaluate('innerWidth'))
+}
+
+const goto = async (path: string) => {
+  await command('goto', '--url', (await ready) + path)
+  await command('wait', '--selector', '[data-act]')
+}
+
+try {
+  await mkdir('evidence/2.5.0-rc.4', { recursive: true })
+  const url = await ready
+  page = (await command('tab', 'create', '--url', url + '/')).browserPageId
+  assert(page)
+  await wait('Feishu Hub')
+  await wait('通用路由与上下文')
+
+  // Verify main page does NOT have the old global 访问与安全 card
+  assert.equal(
+    await evaluate('!document.body.innerText.includes("访问与安全") && document.body.innerText.includes("通用路由与上下文")'),
+    true,
+    'Main page must move 访问与安全 into Orca Bot editor and only keep 通用路由与上下文'
+  )
+
+  // 1. Main page: dark & light at 582px and 1080px (Feishu Hub header, cleaner main page)
+  assert.equal(
+    await evaluate('!!document.querySelector(".avatar img[src^=\\"data:image/png;base64,\\"]")'),
+    true,
+    'Synced avatar image must render via data URI'
+  )
+  await size(582, 860)
+  await theme('dark')
+  await shot('01-main-582-dark', 'Feishu Hub')
+  await theme('light')
+  await shot('02-main-582-light', '通用路由与上下文')
+  await size(1080, 900)
+  await theme('dark')
+  await shot('03-main-1080-dark', '通用路由与上下文')
+  await theme('light')
+  await shot('04-main-1080-light', 'Feishu Hub')
+
+  // Expand bottom troubleshoot section
+  await size(582, 860)
+  await theme('dark')
+  await click('#troubleshoot summary')
+  await shot('05-troubleshoot-582-dark', '重置话题会话绑定')
+  await click('#troubleshoot summary')
+
+  // Switch between robots & inline quick-toggle connection
+  await click('[data-robot-card]:nth-child(2) .robot-tab-main')
+  await wait('青禾助手')
+  await wait('任务清单')
+  await click('[data-robot-card]:nth-child(2) .switch-input')
+  await wait('1 / 2 在线')
+  await click('[data-robot-card]:nth-child(2) .switch-input')
+  await wait('2 / 2 在线')
+  await click('[data-robot-card]:nth-child(1) .robot-tab-main')
+  await wait('数据分析师')
+  console.log('PASS 多机器人切换与快捷在线开关')
+
+  // 2. Orca Bot Editor: all 3 reply styles + live preview + 2 new-topic modes (with Home 主会话 & disambiguated old Home) + independent 访问与安全 card
+  await click('[data-act="edit"][data-value="portrait"]')
+  await wait('回复样式')
+  await wait('访问与安全')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#mode-desc").textContent.includes("流式刷新") && !document.querySelector("#mode-desc").textContent.includes("新话题")'
+    ),
+    true
+  )
+  await size(582, 860)
+  await theme('dark')
+  await shot('06-editor-stream-582-dark', '访问与安全')
+  await theme('light')
+  await shot('07-editor-stream-582-light', '访问与安全')
+  await size(1080, 900)
+  await theme('dark')
+  await shot('08-editor-stream-1080-dark', '人员白名单与飞书代答')
+
+  // Switch reply style -> 简洁文本
+  await size(582, 860)
+  await theme('dark')
+  await click('[data-act="setMode"][data-value="简洁文本"]')
+  await shot('09-editor-text-582-dark', '轻量 Markdown 气泡')
+
+  // Switch reply style -> 分步折叠 AND new topic -> 复用固定会话 (clean 2-option selector, NO Fork option) -> select Home（当前主会话）
+  await click('[data-act="setMode"][data-value="分步折叠"]')
+  assert.equal(
+    await evaluate(
+      'document.querySelectorAll("[data-act=setPolicy]").length === 2 && !document.body.innerText.includes("Fork") && !document.querySelector("[data-act=setPolicy][data-value=fork]")'
+    ),
+    true,
+    'New topic selector must be clean 2-option (新建独立会话 / 复用固定会话) with zero Fork copy'
+  )
+  await click('[data-act="setPolicy"][data-value="bind"]')
+  await command('wait', '--selector', '#bindChat:has(option[value=chat-home])')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#policy-desc").textContent.includes("Prompt Cache") && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（当前主会话）")) && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（历史会话 · 12-12 18:10）"))'
+    ),
+    true,
+    'Fixed session dropdown must explain Prompt Cache, include Home（当前主会话） and disambiguated historical Home'
+  )
+  await select('#bindChat', 'chat-home')
+  await shot('10-editor-fold-bind-582-dark', 'Home（当前主会话）')
+  await theme('light')
+  await shot('11-editor-fold-bind-582-light', 'Home（当前主会话）')
+  await size(1080, 900)
+  await theme('light')
+  await shot('12-editor-fold-bind-1080-light', '复用固定会话')
+
+  // Save editor changes & verify persistence across reload
+  await act('save')
+  await wait('已保存「云帆助手」')
+  await command('reload')
+  await wait('复用固定会话')
+  console.log('PASS Bot 编辑页 3 种回复样式预览 + 2 种原生新话题模式（含 Home 当前主会话）保存与重载')
+
+  // 3. Add Robot & Permission Checkboxes + Auth Link & QR Code
+  await size(582, 860)
+  await theme('dark')
+  await act('addApp')
+  await wait('必选权限')
+  // Verify required checkboxes are checked & disabled, optional are checked & enabled
+  assert.equal(
+    await evaluate(
+      'document.querySelectorAll("input[data-perm][disabled][checked]").length===2 && document.querySelectorAll("input[data-perm]:not([disabled])").length===5'
+    ),
+    true,
+    'Permission checkboxes must have 2 locked required + 5 toggleable optional'
+  )
+  // Uncheck one optional permission and open scope names fold
+  await click('input[data-perm="emoji_reaction"]')
+  await click('#scope-details summary')
+  await act('authorize')
+  await wait('在浏览器打开飞书授权')
+  await act('qr')
+  await command('wait', '--selector', '#qr canvas')
+  await shot('13-add-perms-qr-582-dark', '最终生效权限以飞书授权确认页展示为准', true)
+  await theme('light')
+  await shot('14-add-perms-qr-582-light', '最终生效权限以飞书授权确认页展示为准', true)
+  await size(1080, 900)
+  await theme('dark')
+  await shot('15-add-perms-qr-1080-dark', '在浏览器打开飞书授权', true)
+  await act('cancel')
+  await wait('生成授权链接 / 二维码')
+
+  // Switch to Bind Existing App tab
+  await size(582, 860)
+  await theme('dark')
+  await click('[data-act="setupTab"][data-value="manual"]')
+  await shot('16-add-manual-582-dark', '保存并自动连接')
+
+  // 4. Bind existing app -> auto-connect -> Simplified Pairing Card (pure alphanumeric code + copy + single guidance)
+  await field('#appId', 'cli_newbot0000000003')
+  await field('#secret', 'test-only-secret-3')
+  await act('manual')
+  await wait('验证本人身份')
+  const code = await evaluate('document.querySelector("#pair-code").textContent')
+  assert.match(String(code), /^ORCA-[A-Z0-9]{6}$/, 'Pairing code must be pure alphanumeric: ' + code)
+  await size(582, 860)
+  await theme('dark')
+  await shot('17-pairing-582-dark', '打开飞书，私聊该机器人并发送上方配对码即可完成验证')
+  await theme('light')
+  await shot('18-pairing-582-light', '复制配对码')
+  await size(1080, 900)
+  await theme('dark')
+  await shot('19-pairing-1080-dark', '刷新配对码')
+  // Test refresh pairing code produces new pure alphanumeric code
+  await act('refreshPair')
+  const nextCode = await evaluate('document.querySelector("#pair-code").textContent')
+  assert.match(String(nextCode), /^ORCA-[A-Z0-9]{6}$/)
+  assert.notEqual(nextCode, code)
+  console.log('PASS 简化配对卡片、纯字母数字配对码与刷新验证')
+
+  // 5. Narrow 390px responsive & empty welcome state
+  await size(390, 820)
+  await theme('dark')
+  await shot('20-narrow-390-dark', '飞书连接')
+  await goto('/blank/')
+  await size(582, 720)
+  await theme('dark')
+  await shot('21-empty-582-dark', '添加飞书机器人')
+  await theme('light')
+  await shot('22-empty-582-light', '添加飞书机器人')
+  console.log('PASS 全部 22 张亮暗色多尺寸视觉验收截图完成')
+} catch (err) {
+  if (page) {
+    console.error(
+      await command('snapshot', '--interactive')
+        .then((r) => r.snapshot.slice(-1600))
+        .catch(() => '')
+    )
+  }
+  throw err
+} finally {
+  if (page) await command('tab', 'close').catch(() => {})
+  await stopUI()
+}
