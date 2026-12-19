@@ -1317,7 +1317,34 @@ export class Engine {
             active?.enabled &&
             permitted(this.s, t, { ...j.input, actor: t.dm ? t.person : this.s.identity.owner })
           )
-          if (permValid && (await this.bot.current(t, c.q!))) return
+          if (permValid && (await this.bot.current(t, c.q!))) {
+            if (!j.asyncFollowUp && t.chat && permitted(this.s, t, j.input)) {
+              const result = await this.bot.poll(t, j).catch(() => undefined)
+              if (result?.answer) {
+                const outInterim = sanitizeOutbound(result.answer)
+                if (outInterim.ok && j.interimHash !== hash(outInterim.text)) {
+                  const redactedTags = [
+                    ...new Set([...(result.redacted || []), ...outInterim.redacted])
+                  ]
+                  if (redactedTags.length) {
+                    const redactNote = await this.formatIssueNote(
+                      '回复已自动脱敏发送（命中：' + redactedTags.join('、') + '）',
+                      id
+                    ).catch(() => '回复已自动脱敏发送')
+                    await this.db.edit((s) => log(s, redactNote)).catch(() => {})
+                  }
+                  await this.deliverInterim(
+                    j,
+                    t,
+                    outInterim.text,
+                    result.activityAt,
+                    result.saidHash
+                  )
+                }
+              }
+            }
+            return
+          }
         }
         await this.db.edit((s) => {
           if (c && s.cards[c.token].state !== 'open') return
@@ -1583,7 +1610,12 @@ export class Engine {
           await this.sendCard(token)
           return
         }
-        if (!result.answer || j.interimHash === hash(result.answer)) {
+        const out = result.answer ? sanitizeOutbound(result.answer) : undefined
+        if (
+          !result.answer ||
+          j.interimHash === hash(result.answer) ||
+          (out?.ok && j.interimHash === hash(out.text))
+        ) {
           if (j.waitingFor)
             await this.db.edit((s) => {
               delete s.jobs[id].waitingFor
@@ -1600,10 +1632,9 @@ export class Engine {
           }
           return
         }
-        const out = sanitizeOutbound(result.answer)
         requireThat(
-          out.ok,
-          '回复含受限内部标记（' + (out.blocked || '未通过校验') + '），仅在 Orca 核对'
+          out?.ok,
+          '回复含受限内部标记（' + (out?.blocked || '未通过校验') + '），仅在 Orca 核对'
         )
         const redactedTags = [...new Set([...(result.redacted || []), ...out.redacted])]
         const redactNote = redactedTags.length
@@ -1762,40 +1793,111 @@ export class Engine {
     saidHash?: string
   ) {
     const f = this.assert(j)
-    const key = sendingKey(j, 'interim_' + hash(answer).slice(0, 8))
-    let delivery: Delivery | undefined
-    if (j.progress && j.stream && !j.stream.failed && !j.stream.closed) {
-      const ok = await this.streamText(j, answer, true)
-      if (!ok) delivery = await this.io.reply(j.input, answer, key)
-    } else if (f.mode === '简洁文本') {
-      delivery = await this.io.reply(j.input, answer, key)
-    } else if (j.progress) {
-      await this.io.patch(j.progress, statusCard(f, t, j, '等待确认', answer))
-    } else {
-      delivery = await this.io.reply(j.input, statusCard(f, t, j, '等待确认', answer), key)
-    }
-    await this.db.edit((s) => {
-      const a = s.jobs[j.id]
-      const topic = s.topics[j.topic]
-      if (delivery) alias(s, a, delivery)
-      const ansHash = hash(answer)
-      a.interimHash = ansHash
-      delete a.progress
-      delete a.stream
-      if (topic) {
-        const now = Date.now()
-        topic.lastDeliveredAt = now
-        topic.lastActiveAt = now
-        topic.lastDeliveredTextHash = ansHash
-        topic.lastDeliveredTurnId = activityAt ? String(activityAt) : hash(j.id, answer)
-        if (activityAt !== undefined)
-          topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, activityAt)
-        if (saidHash) topic.lastObservedSaidHash = saidHash
-        topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(-30)
-        topic.watchActive = true
-        delete topic.desktopInterruptedAt
+    const out = sanitizeOutbound(answer)
+    requireThat(
+      out.ok,
+      '结果含受限内部标记（' + (out.blocked || '未通过校验') + '），仅在 Orca 核对'
+    )
+    const cleanAnswer = out.text
+    const ansHash = hash(cleanAnswer)
+    const reactionEmoji = isLowNoiseAllowed(this.s, t)
+      ? parseLowNoiseReaction(cleanAnswer)
+      : undefined
+    if (reactionEmoji) {
+      this.assert(j)
+      if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only')) {
+        await this.io.react(j.input, reactionEmoji)
       }
-    })
+      await this.db.edit((s) => {
+        const a = s.jobs[j.id]
+        const topic = s.topics[j.topic]
+        a.interimHash = ansHash
+        delete a.progress
+        delete a.stream
+        const now = this.clock()
+        s.checks.delivered = now
+        if (topic) {
+          topic.lastDeliveredAt = now
+          topic.lastActiveAt = now
+          topic.lastDeliveredTextHash = ansHash
+          topic.lastDeliveredTurnId = activityAt ? String(activityAt) : hash(j.id, cleanAnswer)
+          if (activityAt !== undefined)
+            topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, activityAt)
+          if (saidHash) topic.lastObservedSaidHash = saidHash
+          topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(
+            -30
+          )
+          topic.watchActive = true
+          delete topic.desktopInterruptedAt
+        }
+        log(s, '低扰表情反馈：' + reactionEmoji)
+      })
+      return
+    }
+    const parts = Array.from(cleanAnswer).reduce<string[]>((a, v, n) => {
+      if (n % 3000 === 0) a.push('')
+      a[a.length - 1] += v
+      return a
+    }, [])
+    const cardStatus = shouldRedirectNeedsYouToOwnerDm(this.s, t) ? '已完成' : '等待确认'
+    const baseKey = 'interim_' + ansHash.slice(0, 8)
+    for (let i = 0; i < parts.length; i++) {
+      this.assert(j)
+      const text = parts[i]
+      const key = sendingKey(j, i === 0 ? baseKey : `${baseKey}_${i}`)
+      let delivery: Delivery | undefined
+      try {
+        if (!i && j.progress && j.stream && !j.stream.failed && !j.stream.closed) {
+          const ok = await this.streamText(j, text, true)
+          if (!ok) delivery = await this.io.reply(j.input, text, key)
+        } else if (f.mode === '简洁文本' || i > 0) {
+          delivery = await this.io.reply(j.input, text, key)
+        } else if (j.progress) {
+          await this.io.patch(j.progress, statusCard(f, t, j, cardStatus, text))
+        } else {
+          delivery = await this.io.reply(j.input, statusCard(f, t, j, cardStatus, text), key)
+        }
+      } catch (e) {
+        if (
+          i ||
+          f.mode === '简洁文本' ||
+          !(e instanceof Issue) ||
+          !e.message.startsWith('飞书接口未通过')
+        )
+          throw e
+        this.assert(j)
+        delivery = await this.io.reply(j.input, text, key)
+      }
+      await this.db.edit((s) => {
+        const a = s.jobs[j.id]
+        if (delivery) alias(s, a, delivery)
+        if (i === parts.length - 1) {
+          const topic = s.topics[j.topic]
+          a.interimHash = ansHash
+          delete a.progress
+          delete a.stream
+          const now = this.clock()
+          s.checks.delivered = now
+          if (topic) {
+            topic.lastDeliveredAt = now
+            topic.lastActiveAt = now
+            topic.lastDeliveredTextHash = ansHash
+            topic.lastDeliveredTurnId = activityAt ? String(activityAt) : hash(j.id, cleanAnswer)
+            if (activityAt !== undefined)
+              topic.lastObservedActivityAt = Math.max(
+                topic.lastObservedActivityAt || 0,
+                activityAt
+              )
+            if (saidHash) topic.lastObservedSaidHash = saidHash
+            topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(
+              -30
+            )
+            topic.watchActive = true
+            delete topic.desktopInterruptedAt
+          }
+        }
+      })
+    }
   }
   private async streamText(j: Job, text: string, final: boolean) {
     const api = this.io.cardkit

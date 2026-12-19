@@ -1,4 +1,4 @@
-# Feishu Hub 2.6.0-rc.6
+# Feishu Hub 2.6.0-rc.7
 
 **多飞书应用同时在线，Orca Bot 独立访问与安全管控（允许人员范围三选一、群内待确认卡片三选一），泛化群消息监听（免@监听 + 防风暴 + 群/成员/外部机器人复选框勾选）、群内低扰标记协议，以及原生 Markdown 渲染与私聊自动开话题。** 底层插件标识保持 `local.feishu-topics` 不变，升级安装自动继承已有凭据、头像、配置与会话映射。
 
@@ -37,7 +37,7 @@
    - 0-Token 防风暴三件套：剥离时间戳、UUID/TraceID/ReqID、URL 查询参数、级别标签与波动数值生成稳定指纹；支持防抖合并（默认 `30s`）、同指纹冷却期（默认 `20m`）静默累加与可选升级词破冷却、单群并发上限（默认 `2`）及每小时触发上限（默认 `60`），并支持可选场景附加提示词 `instructionPrompt`。
 8. **群内低扰输出协议 & 群内待确认卡片定向私发主人**：
    - 群消息监听触发默认以 `reply_in_thread: true` 回复原消息话题；开启低扰协议后不发多余进度卡，且当 Bot 回复仅含 `[FEISHU_REACT:<emoji_type>]` 时仅对原消息贴表情并跳过发送长消息卡片。
-   - 在「群内待确认卡片」选择 `仅私发给主人 · 不发到公开群`（或在群消息监听规则中开启「群内待确认卡片仅私发给主人」，监听规则默认开启）后：群会话对应的 Orca Item 进入 `needs_you`（含多轮 `needs_you` → `in_progress` → 新一轮 `needs_you`）时不再发往公开群，而是定向私发给已配对主人，顶部展示来源群名与原群消息跳转链接、完整动态渲染所有 `--option` 按钮；主人点击后回写 Orca Item、旧卡更新为绿色回执，同时保留原群话题绑定供按需补发进展。
+   - 在「群内待确认卡片」选择 `仅私发给主人 · 不发到公开群`（或在群消息监听规则中开启「群内待确认卡片仅私发给主人」，监听规则默认开启）后：群会话对应的 Orca Item 进入 `needs_you`（含多轮 `needs_you` → `in_progress` → 新一轮 `needs_you`）时不再发往公开群，而是定向私发给已配对主人，顶部展示来源群名与原群消息跳转链接、完整提取 `ask.context` 多行排障简报（自动脱敏并按段落边界限长；长文首屏展示核心摘要并通过 Card 2.0 折叠面板收纳完整正文，避免决策按钮被挤出首屏）、完整动态渲染所有 `--option` 按钮；若 Bot 先设 `needs_you` 进入等待确认后再输出本轮群结论，原群仍会第一时间收到该轮回复（同步支持低扰表情、超长分段与卡片受限时自动改发纯文本，且原群卡片状态文案为「已完成」），主人点击私聊卡片后回写 Orca Item、旧卡更新为绿色回执，同时保留原群话题绑定供按需补发进展。
 
 ## 数据与权限
 
@@ -47,12 +47,12 @@
 
 ## 本地安装
 
-1. 需要 macOS 和 Orca 1.4.306 或更高版本。解压安装包，核对 `shasum -a 256 -c feishu-topics-2.6.0-rc.6.zip.sha256` 与 `orca plugin inspect ./feishu-topics-2.6.0-rc.6 --json`。
-2. 本机安装入口为 `orca plugin install ./feishu-topics-2.6.0-rc.6 --json`。请勿转发密钥、配对码、授权链接或二维码。
+1. 需要 macOS 和 Orca 1.4.306 或更高版本。解压安装包，核对 `shasum -a 256 -c feishu-topics-2.6.0-rc.7.zip.sha256` 与 `orca plugin inspect ./feishu-topics-2.6.0-rc.7 --json`。
+2. 本机安装入口为 `orca plugin install ./feishu-topics-2.6.0-rc.7 --json`。请勿转发密钥、配对码、授权链接或二维码。
 
 ## 在工作区复验
 
 1. 使用 Node 22 执行 `npm run typecheck`、`npm test`、`npm run package`。
-2. 执行 `npm run test:transport -- release/feishu-topics-2.6.0-rc.6` 验证多应用 SDK 长连接并发收发、无缝配对与故障隔离。
+2. 执行 `npm run test:transport -- release/feishu-topics-2.6.0-rc.7` 验证多应用 SDK 长连接并发收发、无缝配对与故障隔离。
 3. 执行 `npm run ui:check` 对真实编译面板进行多尺寸亮暗色交互与视觉验收。
 4. 执行 `orca plugin validate`、`orca plugin inspect`、`orca plugin test` 与 `orca plugin check` 核验可安装目录。

@@ -2,6 +2,63 @@ import { requireThat, safe, type Ticket, type Feature, type Topic, type Job, typ
 
 const plain = (content: string) => ({ tag: 'plain_text', content })
 const md = (content: string) => ({ tag: 'markdown', content })
+const LONG_BODY_CHAR_LIMIT = 600
+const LONG_BODY_LINE_LIMIT = 10
+const PREVIEW_CHAR_LIMIT = 360
+const PREVIEW_LINE_LIMIT = 6
+
+function collapsiblePanel(headerTitle: string, elements: unknown[], expanded = false) {
+  return {
+    tag: 'collapsible_panel',
+    expanded,
+    border: { color: 'grey', corner_radius: '5px' },
+    padding: '8px 12px',
+    header: {
+      title: md(headerTitle),
+      vertical_align: 'center',
+      icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+      icon_position: 'right',
+      icon_expanded_angle: -180
+    },
+    elements
+  }
+}
+
+function closeUnclosedFence(text: string): string {
+  const fences = text.match(/```/g)
+  if (fences && fences.length % 2 === 1) return text + '\n```'
+  return text
+}
+
+function buildBodyPreview(
+  body: string,
+  maxLines = PREVIEW_LINE_LIMIT,
+  maxChars = PREVIEW_CHAR_LIMIT
+): string {
+  const lines = body.replace(/\r\n?/g, '\n').split('\n')
+  const picked: string[] = []
+  let chars = 0
+  for (const line of lines) {
+    if (picked.length >= maxLines) break
+    const lineChars = Array.from(line)
+    const sepLen = picked.length > 0 ? 1 : 0
+    if (chars + sepLen + lineChars.length > maxChars) {
+      if (picked.length === 0) {
+        const slice = lineChars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()
+        picked.push(slice)
+      }
+      break
+    }
+    picked.push(line)
+    chars += sepLen + lineChars.length
+  }
+  const preview = closeUnclosedFence(picked.join('\n').trimEnd())
+  if (!preview) {
+    return Array.from(body).slice(0, Math.max(1, maxChars - 1)).join('').trimEnd() + '…'
+  }
+  if (preview.endsWith('…')) return preview
+  return preview.includes('\n') ? preview + '\n…' : preview + '…'
+}
 const action = (
   text: string,
   token: string,
@@ -98,7 +155,16 @@ export function ticketCard(c: Ticket, title: string, labels: string[] = []) {
     bodyElements.push(md(sourceLine))
   }
   if (q.body && q.body.trim() && q.body.trim() !== q.decisions[0]?.prompt?.trim()) {
-    bodyElements.push(md(q.body.trim()))
+    const fullBody = q.body.replace(/\r\n?/g, '\n').trim()
+    const isLongBody =
+      Array.from(fullBody).length > LONG_BODY_CHAR_LIMIT ||
+      fullBody.split('\n').length > LONG_BODY_LINE_LIMIT
+    if (isLongBody) {
+      bodyElements.push(md(buildBodyPreview(fullBody)))
+      bodyElements.push(collapsiblePanel('**展开查看完整正文**', [md(fullBody)], false))
+    } else {
+      bodyElements.push(md(fullBody))
+    }
   }
 
   if (q.decisions.length === 1 && !q.decisions[0].multi && q.decisions[0].options.length > 0) {
@@ -220,23 +286,7 @@ export function statusCard(f: Feature, _t: Topic, j: Job, status: string, answer
     ].join('\n')
     return frame(
       title,
-      [
-        md(answer || status),
-        {
-          tag: 'collapsible_panel',
-          expanded: false,
-          border: { color: 'grey', corner_radius: '5px' },
-          padding: '8px 12px',
-          header: {
-            title: md('**查看处理记录**'),
-            vertical_align: 'center',
-            icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
-            icon_position: 'right',
-            icon_expanded_angle: -180
-          },
-          elements: [md(facts)]
-        }
-      ],
+      [md(answer || status), collapsiblePanel('**查看处理记录**', [md(facts)], false)],
       tone,
       summaryText
     )

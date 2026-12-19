@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 
-const dir = resolve(process.argv[2] || 'release/feishu-topics-2.6.0-rc.6')
+const dir = resolve(process.argv[2] || 'release/feishu-topics-2.6.0-rc.7')
 const manifest = JSON.parse(readFileSync(join(dir, 'orca-plugin.json')))
 assert.deepEqual(
   manifest.capabilities.map((c) => c.kind),

@@ -285,6 +285,118 @@ function parseDecisionList(rawList: any[], cleanQuestion: (s: string) => string,
   })
 }
 
+const QUESTION_BODY_MAX_CHARS = 1800
+const QUESTION_BODY_TRUNCATE_SUFFIX = '…（完整内容请在 Orca 事项查看）'
+
+function normalizeDecisionLine(line: string): string {
+  return line
+    .trim()
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^>\s?/, '')
+    .replace(/^(?:[-*•+]|\d+[.)、]|[Qq]\d*[:：])\s*/, '')
+    .replace(/^\*{1,2}(.+?)\*{1,2}$/, '$1')
+    .trim()
+}
+
+function stripTrailingDecisionSection(text: string, decisions: Decision[]): string {
+  const normalized = text.replace(/\r\n?/g, '\n').trim()
+  if (!normalized) return ''
+  const prompts = decisions.map((d) => d.prompt.trim()).filter(Boolean)
+  const options = decisions.flatMap((d) => d.options.map((o) => o.trim())).filter(Boolean)
+  if (!prompts.length && !options.length) return normalized
+
+  const matchesPrompt = (rawLine: string) => {
+    const clean = normalizeDecisionLine(rawLine)
+    if (!clean) return false
+    return prompts.some(
+      (p) =>
+        clean === p ||
+        clean === p + '（可多选）' ||
+        clean === p + ' (multi)' ||
+        clean === p + ' (multi-select)'
+    )
+  }
+
+  const matchesOption = (rawLine: string) => {
+    const trimmed = rawLine.trim()
+    const clean = normalizeDecisionLine(trimmed)
+    if (!clean) return false
+    if (options.length > 0 && /^(?:options?|replies|choices|选项)\s*[:：]/i.test(clean)) return true
+    const isListItem = /^(?:[-*•+]|\d+[.)、])\s+/.test(trimmed)
+    return options.some((o) => {
+      if (clean === o) return true
+      if (!isListItem) return false
+      return (
+        clean.startsWith(o + ' ') ||
+        clean.startsWith(o + '（') ||
+        clean.startsWith(o + '(') ||
+        clean.startsWith(o + '[') ||
+        clean.startsWith(o + '【') ||
+        clean.startsWith(o + '：') ||
+        clean.startsWith(o + ':') ||
+        clean.startsWith(o + ' -') ||
+        clean.startsWith(o + ' —')
+      )
+    })
+  }
+
+  const lines = normalized.split('\n')
+  let end = lines.length
+  let strippedAny = false
+  while (end > 0) {
+    const line = lines[end - 1].trim()
+    if (!line || /^[-*_]{3,}$/.test(line)) {
+      if (!strippedAny) {
+        end--
+        continue
+      }
+      let probe = end - 1
+      while (probe > 0 && (!lines[probe - 1].trim() || /^[-*_]{3,}$/.test(lines[probe - 1].trim()))) {
+        probe--
+      }
+      if (probe > 0 && (matchesOption(lines[probe - 1]) || matchesPrompt(lines[probe - 1]))) {
+        end = probe
+        continue
+      }
+      end = probe
+      break
+    }
+    if (matchesOption(line) || matchesPrompt(line)) {
+      strippedAny = true
+      end--
+      continue
+    }
+    break
+  }
+  return strippedAny ? lines.slice(0, end).join('\n').trim() : normalized
+}
+
+function truncateQuestionBody(text: string, maxChars = QUESTION_BODY_MAX_CHARS): string {
+  const normalized = text.replace(/\r\n?/g, '\n').trim()
+  const chars = Array.from(normalized)
+  if (chars.length <= maxChars) return normalized
+  const suffix = normalized.includes('\n')
+    ? '\n' + QUESTION_BODY_TRUNCATE_SUFFIX
+    : QUESTION_BODY_TRUNCATE_SUFFIX
+  const budget = Math.max(1, maxChars - Array.from(suffix).length)
+  let cut = chars.slice(0, budget).join('')
+  const paraBreak = cut.lastIndexOf('\n\n')
+  if (paraBreak >= Math.floor(cut.length * 0.5)) {
+    cut = cut.slice(0, paraBreak)
+  } else {
+    const lineBreak = cut.lastIndexOf('\n')
+    if (lineBreak >= Math.floor(cut.length * 0.4)) {
+      cut = cut.slice(0, lineBreak)
+    }
+  }
+  cut = cut.trimEnd()
+  const fences = cut.match(/```/g)
+  if (fences && fences.length % 2 === 1) {
+    cut += '\n```'
+  }
+  return cut + suffix
+}
+
 export function readQuestion(
   item: any,
   t: Topic,
@@ -333,35 +445,42 @@ export function readQuestion(
   const publicQuestion = cleanQuestion(rawText)
   if (item.waitingAsk && item.waitingAsk !== q.eventId) return
 
+  const askEvent = Array.isArray(opts?.events)
+    ? opts!.events.find((e: any) => e?.id === q.eventId)
+    : undefined
+
   let decisions: Decision[]
   if (Array.isArray(q.decisions) && q.decisions.length) {
     decisions = parseDecisionList(q.decisions, cleanQuestion, publicQuestion || '请确认')
-  } else {
-    const askEvent = opts?.events?.find(
-      (e: any) =>
-        e?.id === q.eventId && Array.isArray(e.data?.ask?.questions) && e.data.ask.questions.length
+  } else if (Array.isArray(askEvent?.data?.ask?.questions) && askEvent.data.ask.questions.length) {
+    decisions = parseDecisionList(
+      askEvent.data.ask.questions,
+      cleanQuestion,
+      publicQuestion || '请确认'
     )
-    if (askEvent) {
-      decisions = parseDecisionList(askEvent.data.ask.questions, cleanQuestion, publicQuestion || '请确认')
-    } else if (Array.isArray(q.options) || Array.isArray(q.replies)) {
-      decisions = parseDecisionList([q], cleanQuestion, publicQuestion || '请确认')
-    } else {
-      decisions = [
-        {
-          prompt: publicQuestion || cleanQuestion(String(item.title || '请确认')),
-          options: [],
-          multi: false
-        }
-      ]
-    }
+  } else if (Array.isArray(q.options) || Array.isArray(q.replies)) {
+    decisions = parseDecisionList([q], cleanQuestion, publicQuestion || '请确认')
+  } else {
+    decisions = [
+      {
+        prompt: publicQuestion || cleanQuestion(String(item.title || '请确认')),
+        options: [],
+        multi: false
+      }
+    ]
   }
+
+  const rawContext =
+    typeof askEvent?.data?.ask?.context === 'string' && askEvent.data.ask.context.trim()
+      ? cleanQuestion(askEvent.data.ask.context)
+      : ''
 
   requireThat(
     decisions.length <= 5 &&
       decisions.every((d) => safe(d.prompt) && d.options.every(safe) && d.options.length <= 12) &&
-      (!publicQuestion || safe(publicQuestion)) &&
+      (!publicQuestion || sanitizeOutbound(publicQuestion).ok) &&
       !/(授权插件|--approve|登陆|登录|系统权限|平台授权|批准执行|permission request|授权指纹)/i.test(
-        rawText
+        rawText + (rawContext ? '\n' + rawContext : '')
       ),
     '问题仅可在 Orca 处理'
   )
@@ -370,12 +489,26 @@ export function readQuestion(
     typeof item.title === 'string' && item.title.trim() ? cleanQuestion(item.title) : ''
   const cleanGist =
     typeof q.gist === 'string' && q.gist.trim() ? cleanQuestion(q.gist) : ''
+  const firstPrompt = decisions[0]?.prompt?.trim() || ''
+
+  const sanitizeBodyCandidate = (raw: string): string => {
+    const trimmed = raw.trim()
+    if (!trimmed) return ''
+    const out = sanitizeOutbound(trimmed)
+    if (!out.ok) return ''
+    const cleaned = out.text.trim()
+    if (!cleaned || cleaned === firstPrompt) return ''
+    return truncateQuestionBody(cleaned)
+  }
+
+  const strippedPublic = publicQuestion ? stripTrailingDecisionSection(publicQuestion, decisions) : ''
+  const publicBodyCandidate =
+    strippedPublic && (strippedPublic.includes('\n') || !!cleanTitle) ? strippedPublic : ''
+
   const body =
-    cleanGist && safe(cleanGist)
-      ? cleanGist
-      : cleanTitle && publicQuestion && publicQuestion !== decisions[0]?.prompt && safe(publicQuestion)
-        ? publicQuestion
-        : ''
+    sanitizeBodyCandidate(rawContext) ||
+    sanitizeBodyCandidate(publicBodyCandidate) ||
+    sanitizeBodyCandidate(cleanGist)
 
   return {
     number: item.number,
