@@ -588,6 +588,7 @@ export class Feishu implements Transport {
   private cooldown = 0
   private logger?: (note: string) => void
   private memberCache = new Map<string, { at: number; names: Map<string, string> }>()
+  private appMemberCache = new Map<string, { at: number; bots: Named[] }>()
   private userCache = new Map<string, { at: number; name: string }>()
   private groupCache = new Map<string, { at: number; name: string }>()
   private groupListAt = 0
@@ -768,20 +769,87 @@ export class Feishu implements Transport {
       ? 'im/v1/chats/' + enc(room) + '/members?member_id_type=open_id'
       : 'im/v1/chats?user_id_type=open_id'
     const rows: Named[] = []
+    const appBots: Named[] = []
     let page = ''
     do {
       const { data } = await this.request(path + '&page_size=100' + page)
       for (const x of data.items || []) {
         const id = room ? x.member_id : x.chat_id
-        if (id && (!room || x.member_id_type !== 'app')) rows.push({ id, name: x.name || '未命名' })
+        if (!id) continue
+        if (room && x.member_id_type === 'app') {
+          appBots.push({ id, name: x.name || '外部机器人', kind: 'bot' })
+        } else {
+          rows.push({ id, name: x.name || '未命名' })
+        }
       }
       page = data.has_more && data.page_token ? '&page_token=' + encodeURIComponent(data.page_token) : ''
     } while (page && rows.length < 2000)
     if (!room) {
       this.groupListAt = Date.now()
       this.cacheGroups(rows)
+    } else {
+      this.appMemberCache.set(room, { at: Date.now(), bots: appBots })
     }
     return rows
+  }
+  async listRoomBots(
+    room: string,
+    managedIds: ReadonlySet<string> = new Set()
+  ): Promise<{ bots: Named[]; warning?: string }> {
+    const isManaged = (id: string) =>
+      !id || id === this.self || id === this.app || managedIds.has(id)
+    const fallbackName = (id: string) =>
+      '外部机器人 · ' + (id.length > 6 ? id.slice(-6) : id)
+    const found = new Map<string, Named>()
+    const addBot = (id: string, rawName?: string) => {
+      const cleanId = id.trim()
+      if (!cleanId || isManaged(cleanId)) return
+      const cleanName = (rawName || '').trim()
+      const hasRealName = Boolean(cleanName && cleanName !== '未命名')
+      const prev = found.get(cleanId)
+      if (!prev) {
+        found.set(cleanId, {
+          id: cleanId,
+          name: hasRealName ? cleanName : fallbackName(cleanId),
+          kind: 'bot'
+        })
+      } else if (hasRealName && prev.name.startsWith('外部机器人 · ')) {
+        found.set(cleanId, { id: cleanId, name: cleanName, kind: 'bot' })
+      }
+    }
+    const cachedApps = this.appMemberCache.get(room)
+    if (cachedApps) {
+      for (const b of cachedApps.bots) addBot(b.id, b.name)
+    }
+    let warning: string | undefined
+    try {
+      const q = new URLSearchParams({
+        container_id_type: 'chat',
+        container_id: room,
+        sort_type: 'ByCreateTimeDesc',
+        page_size: '50'
+      })
+      for (let p = 0; p < 2; p++) {
+        const { data } = await this.request('im/v1/messages?' + q)
+        for (const x of data?.items || []) {
+          const sender = x?.sender
+          const senderType =
+            typeof sender?.sender_type === 'string' ? sender.sender_type.trim().toLowerCase() : ''
+          if (!senderType || senderType === 'user') continue
+          const rawId = typeof sender?.id === 'string' ? sender.id.trim() : ''
+          const appId = typeof sender?.app_id === 'string' ? sender.app_id.trim() : ''
+          const id = rawId || appId
+          if (!id || isManaged(id) || (appId && isManaged(appId))) continue
+          const senderName = typeof sender?.name === 'string' ? sender.name.trim() : ''
+          addBot(id, senderName)
+        }
+        if (!data?.has_more || !data?.page_token) break
+        q.set('page_token', data.page_token)
+      }
+    } catch {
+      warning = '暂未能扫描群内近期消息中的外部机器人（如需自动发现外部机器人，请授予「读取群聊历史与群消息」权限）'
+    }
+    return { bots: [...found.values()], ...(warning ? { warning } : {}) }
   }
   async react(m: Incoming, emoji: string) {
     await this.request('im/v1/messages/' + enc(m.id) + '/reactions', 'POST', {

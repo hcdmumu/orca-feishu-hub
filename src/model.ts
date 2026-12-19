@@ -53,6 +53,10 @@ import {
   type AutoWatchRuntimeState
 } from './autowatch'
 export const modes = ['流式卡片', '简洁文本', '分步折叠'] as const
+export const memberAccessModes = ['owner_and_group_members', 'owner_only', 'selected'] as const
+export type MemberAccessMode = (typeof memberAccessModes)[number]
+export const groupConfirmModes = ['group_owner_and_requester', 'group_authorized', 'owner_dm'] as const
+export type GroupConfirmMode = (typeof groupConfirmModes)[number]
 export const senderModes = [
   'specific_senders',
   'any_external_bot',
@@ -108,6 +112,8 @@ const feature = z.object({
   groupAt: z.boolean().default(true),
   members: ids,
   groups: ids,
+  memberAccessMode: z.enum(memberAccessModes).default('owner_only'),
+  groupConfirmMode: z.enum(groupConfirmModes).default('group_owner_and_requester'),
   delegate: z.boolean().default(false),
   needsYouToOwnerDm: z.boolean().default(false),
   autoWatch: z.array(autoWatchRule).max(30).default([]),
@@ -146,7 +152,7 @@ export type Identity = {
   name: string
   avatar?: string
 }
-export type Named = { id: string; name: string }
+export type Named = { id: string; name: string; kind?: 'user' | 'bot' }
 export type Chat = Named & {
   home: boolean
   closed: boolean
@@ -398,57 +404,120 @@ function migratePoliciesInRules(obj: Record<string, any>): Record<string, any> {
     : obj.overrides
   return changed ? { ...obj, features, overrides } : obj
 }
+export function effectiveMemberAccessMode(
+  f: Pick<Feature, 'members'> & { memberAccessMode?: MemberAccessMode }
+): MemberAccessMode {
+  if (f.memberAccessMode && (memberAccessModes as readonly string[]).includes(f.memberAccessMode)) {
+    return f.memberAccessMode
+  }
+  return Array.isArray(f.members) && f.members.length > 0 ? 'selected' : 'owner_only'
+}
+export function effectiveGroupConfirmMode(
+  f: Pick<Feature, 'delegate' | 'needsYouToOwnerDm'> & { groupConfirmMode?: GroupConfirmMode }
+): GroupConfirmMode {
+  if (f.groupConfirmMode && (groupConfirmModes as readonly string[]).includes(f.groupConfirmMode)) {
+    return f.groupConfirmMode
+  }
+  if (f.needsYouToOwnerDm) return 'owner_dm'
+  if (f.delegate) return 'group_authorized'
+  return 'group_owner_and_requester'
+}
+function migrateFeatureAccessModes(f: any): any {
+  if (!f || typeof f !== 'object') return f
+  const hasValidMemberMode = (memberAccessModes as readonly string[]).includes(f.memberAccessMode)
+  const memberAccessMode: MemberAccessMode = hasValidMemberMode
+    ? f.memberAccessMode
+    : Array.isArray(f.members) && f.members.length > 0
+      ? 'selected'
+      : 'owner_only'
+  const hasValidConfirmMode = (groupConfirmModes as readonly string[]).includes(f.groupConfirmMode)
+  const groupConfirmMode: GroupConfirmMode = hasValidConfirmMode
+    ? f.groupConfirmMode
+    : f.needsYouToOwnerDm === true
+      ? 'owner_dm'
+      : f.delegate === true
+        ? 'group_authorized'
+        : 'group_owner_and_requester'
+  const delegate = groupConfirmMode === 'group_authorized'
+  const needsYouToOwnerDm = groupConfirmMode === 'owner_dm'
+  if (
+    f.memberAccessMode === memberAccessMode &&
+    f.groupConfirmMode === groupConfirmMode &&
+    f.delegate === delegate &&
+    f.needsYouToOwnerDm === needsYouToOwnerDm
+  ) {
+    return f
+  }
+  return {
+    ...f,
+    memberAccessMode,
+    groupConfirmMode,
+    delegate,
+    needsYouToOwnerDm
+  }
+}
 export function upgradeRules(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
   const obj = migratePoliciesInRules(raw as Record<string, any>)
-  if (obj.accessVersion === 2 || !Array.isArray(obj.features)) return obj
-  const needsCarry = obj.features.some(
-    (f: any) =>
-      f &&
-      typeof f === 'object' &&
-      (typeof f.dm !== 'boolean' || typeof f.groupAt !== 'boolean' || typeof f.delegate !== 'boolean')
-  )
-  if (!needsCarry) {
-    return { ...obj, accessVersion: 2 }
-  }
-  const outerGroups: string[] = Array.isArray(obj.groups) ? obj.groups : []
-  const outerPeople: string[] = Array.isArray(obj.people) ? obj.people : []
-  const outerDm = obj.dm !== false
-  const outerAt = obj.at !== false
-  const outerRelay = obj.relay === true
-  const features = obj.features.map((f: any) => {
-    if (!f || typeof f !== 'object') return f
-    const fGroups: string[] = Array.isArray(f.groups) ? f.groups : []
-    const fMembers: string[] = Array.isArray(f.members) ? f.members : []
-    const groups = fGroups.length
-      ? outerGroups.length
-        ? fGroups.filter((g) => outerGroups.includes(g))
-        : [...fGroups]
-      : [...outerGroups]
-    const members = fMembers.length
-      ? outerPeople.length
-        ? fMembers.filter((m) => outerPeople.includes(m))
-        : []
-      : []
-    return {
-      ...f,
-      dm: typeof f.dm === 'boolean' ? f.dm : outerDm && !fGroups.length,
-      groupAt: typeof f.groupAt === 'boolean' ? f.groupAt : outerAt,
-      groups,
-      members,
-      delegate: typeof f.delegate === 'boolean' ? f.delegate : outerRelay
+  if (!Array.isArray(obj.features)) return obj
+  let next: Record<string, any> = obj
+  if (obj.accessVersion !== 2) {
+    const needsCarry = obj.features.some(
+      (f: any) =>
+        f &&
+        typeof f === 'object' &&
+        (typeof f.dm !== 'boolean' || typeof f.groupAt !== 'boolean' || typeof f.delegate !== 'boolean')
+    )
+    if (!needsCarry) {
+      next = { ...obj, accessVersion: 2 }
+    } else {
+      const outerGroups: string[] = Array.isArray(obj.groups) ? obj.groups : []
+      const outerPeople: string[] = Array.isArray(obj.people) ? obj.people : []
+      const outerDm = obj.dm !== false
+      const outerAt = obj.at !== false
+      const outerRelay = obj.relay === true
+      const carried = obj.features.map((f: any) => {
+        if (!f || typeof f !== 'object') return f
+        const fGroups: string[] = Array.isArray(f.groups) ? f.groups : []
+        const fMembers: string[] = Array.isArray(f.members) ? f.members : []
+        const groups = fGroups.length
+          ? outerGroups.length
+            ? fGroups.filter((g) => outerGroups.includes(g))
+            : [...fGroups]
+          : [...outerGroups]
+        const members = fMembers.length
+          ? outerPeople.length
+            ? fMembers.filter((m) => outerPeople.includes(m))
+            : []
+          : []
+        return {
+          ...f,
+          dm: typeof f.dm === 'boolean' ? f.dm : outerDm && !fGroups.length,
+          groupAt: typeof f.groupAt === 'boolean' ? f.groupAt : outerAt,
+          groups,
+          members,
+          delegate: typeof f.delegate === 'boolean' ? f.delegate : outerRelay
+        }
+      })
+      next = {
+        ...obj,
+        dm: true,
+        at: true,
+        people: [],
+        groups: [],
+        relay: false,
+        accessVersion: 2,
+        features: carried
+      }
     }
-  })
-  return {
-    ...obj,
-    dm: true,
-    at: true,
-    people: [],
-    groups: [],
-    relay: false,
-    accessVersion: 2,
-    features
   }
+  let changed = false
+  const normalizedFeatures = next.features.map((f: any) => {
+    const m = migrateFeatureAccessModes(f)
+    if (m !== f) changed = true
+    return m
+  })
+  return changed ? { ...next, features: normalizedFeatures } : next
 }
 export function migrateLegacyState(state: State): State {
   state.rules = validate(state.rules)
@@ -492,10 +561,10 @@ export function validate(raw: unknown) {
       used.add(f.policy.chat)
     }
     for (const rule of f.autoWatch) {
-      requireThat(!watchRuleIds.has(rule.id), '自动关注规则 ID 不能重复')
+      requireThat(!watchRuleIds.has(rule.id), '群消息监听规则 ID 不能重复')
       watchRuleIds.add(rule.id)
       for (const pat of [...rule.includePatterns, ...rule.excludePatterns, ...rule.escalatePatterns]) {
-        requireThat(isValidPattern(pat), '自动关注规则包含无效正则表达式：' + pat)
+        requireThat(isValidPattern(pat), '群消息监听规则包含无效正则表达式：' + pat)
       }
     }
   }
@@ -520,8 +589,10 @@ export function featureAllowed(s: State, c: Channel, f: Feature) {
   if (!c.actor || !i.owner || !i.tenant || !f.enabled) return false
   if (c.dm ? !f.dm : !f.groupAt) return false
   if (!c.dm && f.groups.length && !f.groups.includes(c.room)) return false
-  if (c.actor !== i.owner && !f.members.includes(c.actor)) return false
-  return true
+  const mode = effectiveMemberAccessMode(f)
+  if (mode === 'owner_only') return c.actor === i.owner
+  if (mode === 'owner_and_group_members') return c.dm ? c.actor === i.owner : true
+  return c.actor === i.owner || f.members.includes(c.actor)
 }
 export function allowed(s: State, c: Channel, f?: Feature) {
   const i = s.identity
@@ -545,6 +616,7 @@ export function permitted(s: State, t: Topic, c: Channel) {
   if (!f || !f.enabled || !s.identity.owner || !s.identity.tenant) return false
   if (t.autoWatchRuleId) {
     const rule = f.autoWatch?.find((r) => r.id === t.autoWatchRuleId)
+    const mode = effectiveMemberAccessMode(f)
     return !!(
       rule &&
       rule.enabled &&
@@ -552,7 +624,10 @@ export function permitted(s: State, t: Topic, c: Channel) {
       !t.dm &&
       !c.dm &&
       t.room === c.room &&
-      (c.actor === t.person || c.actor === s.identity.owner || f.members.includes(c.actor))
+      (c.actor === t.person ||
+        c.actor === s.identity.owner ||
+        mode === 'owner_and_group_members' ||
+        (mode === 'selected' && f.members.includes(c.actor)))
     )
   }
   return !!(

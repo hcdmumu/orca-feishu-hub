@@ -12,6 +12,7 @@ import {
 } from './autowatch'
 import {
   allowed,
+  effectiveGroupConfirmMode,
   findTopic,
   hash,
   Issue,
@@ -688,7 +689,7 @@ export class Engine {
           j.stage !== 'review'
       ).length
       if (activeInRoom >= rule.maxConcurrent) {
-        log(s, `自动关注「${rule.name}」已达单群并发上限（${rule.maxConcurrent}），已跳过触发`)
+        log(s, `群消息监听「${rule.name}」已达单群并发上限（${rule.maxConcurrent}），已跳过触发`)
         return undefined
       }
 
@@ -698,7 +699,7 @@ export class Engine {
       )
       if (recentHourly.length >= rule.maxPerHour) {
         s.autoWatchState.hourly[bucket.room] = recentHourly
-        log(s, `自动关注「${rule.name}」已达单群每小时上限（${rule.maxPerHour}），已跳过触发`)
+        log(s, `群消息监听「${rule.name}」已达单群每小时上限（${rule.maxPerHour}），已跳过触发`)
         return undefined
       }
       s.autoWatchState.hourly[bucket.room] = [...recentHourly, now]
@@ -770,12 +771,19 @@ export class Engine {
         permitted(s, t, { room: t.room, dm: t.dm, actor: s.identity.owner })
       )
     }
+    const confirmMode = f ? effectiveGroupConfirmMode(f) : 'group_owner_and_requester'
+    const groupActorCanConfirm =
+      confirmMode === 'group_authorized'
+        ? true
+        : confirmMode === 'owner_dm'
+          ? x.actor === s.identity.owner
+          : x.actor === s.identity.owner || x.actor === m.actor
     const askAllowed =
       c.type === 'ask' &&
       !!t &&
       !!f &&
       permitted(s, t, x) &&
-      (m.dm ? m.actor === x.actor : f.delegate || x.actor === s.identity.owner || x.actor === m.actor)
+      (m.dm ? m.actor === x.actor : groupActorCanConfirm)
     return !!(
       m &&
       x.actor &&
@@ -785,10 +793,9 @@ export class Engine {
       m.dm === x.dm &&
       (!m.dm || m.actor === x.actor) &&
       identity(s, x) &&
-      allowed(s, x) &&
+      (c.type === 'ask' ? askAllowed : allowed(s, x) && m.actor === x.actor) &&
       c.expires > this.clock() &&
-      (!x.thread || x.thread === (t?.thread || m.thread)) &&
-      (c.type === 'ask' ? askAllowed : m.actor === x.actor)
+      (!x.thread || x.thread === (t?.thread || m.thread))
     )
   }
   async submit(x: Click) {

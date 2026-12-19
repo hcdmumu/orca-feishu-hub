@@ -30,6 +30,8 @@ export function config() {
     groupAt: true,
     groups: [],
     members: [],
+    memberAccessMode: 'owner_only',
+    groupConfirmMode: 'group_owner_and_requester',
     delegate: false,
     needsYouToOwnerDm: false,
     autoWatch: [],

@@ -5,6 +5,7 @@ import { fixture, incoming } from './fixture'
 
 test('Bot 暂停错误日志包含目标 Bot、群名称与用户名，且不被脱敏隐藏', async () => {
   const f = fixture()
+  f.state().rules.features[0].memberAccessMode = 'selected'
   f.state().rules.features[0].members = ['ou_colleague_001']
   f.state().directory = {
     groups: [{ id: 'oc_group_001', name: '产品研发群' }],
@@ -48,6 +49,7 @@ test('群名未缓存时通过 transport.roomName 与 senderName 补全，私聊
 
 test('无法解析群名/用户名或名称含敏感片段时安全降级，不泄露原始 ID', async () => {
   const f = fixture()
+  f.state().rules.features[0].memberAccessMode = 'selected'
   f.state().rules.features[0].members = ['ou_unknown_user_999']
   f.io.roomName = async () => '测试群 sk-proj-aBcDeFgHiJkLmNoPqRsTuVwXyZ123456'
   f.bot.bots = async () => []

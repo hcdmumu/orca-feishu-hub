@@ -1,0 +1,488 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import {
+  allowed,
+  featureAllowed,
+  migrateLegacyState,
+  permitted,
+  route,
+  uid,
+  validate,
+  type AutoWatchRule
+} from '../src/model'
+import { matchAutoWatchRule } from '../src/autowatch'
+import { Feishu, message } from '../src/feishu'
+import { Controller } from '../src/worker'
+import { Accounts } from '../src/accounts'
+import { credentialKey } from '../src/store'
+import { config, fixture, incoming, pressed, question, testHost, Bot } from './fixture'
+
+function makeWatchRule(overrides: Partial<AutoWatchRule> = {}): AutoWatchRule {
+  return {
+    id: 'watch_' + uid().slice(0, 8),
+    name: '群消息监听规则 1',
+    enabled: true,
+    chatIds: ['oc_alert'],
+    senderMode: 'specific_senders',
+    senderIds: [],
+    includePatterns: [],
+    excludePatterns: [],
+    debounceSec: 0,
+    cooldownMin: 0,
+    escalatePatterns: [],
+    maxConcurrent: 2,
+    maxPerHour: 20,
+    instructionPrompt: '',
+    allowLowNoiseReaction: true,
+    needsYouToOwnerDm: true,
+    ...overrides
+  }
+}
+
+test('1. memberAccessMode 三种模式鉴权矩阵：本人及群内全员放行群内@但严守私聊仅主人边界', () => {
+  const s = config()
+  const f = s.rules.features[0]
+  f.dm = true
+  f.groupAt = true
+  f.groups = ['oc_allowed']
+  f.members = ['ou_listed']
+
+  // 1a. owner_and_group_members: 群内允许所有成员，但私聊仅允许已配对主人（即使 members 里有旧人员也不能私聊）
+  f.memberAccessMode = 'owner_and_group_members'
+  assert.equal(featureAllowed(s, { room: 'oc_allowed', dm: false, actor: 'me' }, f), true)
+  assert.equal(featureAllowed(s, { room: 'oc_allowed', dm: false, actor: 'ou_random_member' }, f), true)
+  assert.equal(featureAllowed(s, { room: 'oc_other', dm: false, actor: 'ou_random_member' }, f), false)
+  assert.equal(featureAllowed(s, { room: 'oc_dm', dm: true, actor: 'me' }, f), true)
+  assert.equal(
+    featureAllowed(s, { room: 'oc_dm', dm: true, actor: 'ou_random_member' }, f),
+    false,
+    'Non-owner MUST NOT DM under owner_and_group_members'
+  )
+  assert.equal(
+    featureAllowed(s, { room: 'oc_dm', dm: true, actor: 'ou_listed' }, f),
+    false,
+    'Even previously listed member MUST NOT DM under owner_and_group_members'
+  )
+
+  // Verify route() end-to-end under owner_and_group_members
+  const groupHit = route(s, incoming({ room: 'oc_allowed', dm: false, actor: 'ou_random_member', at: true }))
+  assert.equal(groupHit.feature?.key, f.key)
+  const dmBlocked = route(s, incoming({ room: 'oc_dm', dm: true, actor: 'ou_random_member', at: false }))
+  assert(dmBlocked.stop, 'Random member DM must be rejected by route()')
+
+  // 1b. owner_only: 群内与私聊均仅允许已配对主人（即使 members 非空也不放行他人）
+  f.memberAccessMode = 'owner_only'
+  assert.equal(featureAllowed(s, { room: 'oc_allowed', dm: false, actor: 'me' }, f), true)
+  assert.equal(featureAllowed(s, { room: 'oc_dm', dm: true, actor: 'me' }, f), true)
+  assert.equal(featureAllowed(s, { room: 'oc_allowed', dm: false, actor: 'ou_listed' }, f), false)
+  assert.equal(featureAllowed(s, { room: 'oc_dm', dm: true, actor: 'ou_listed' }, f), false)
+  assert.equal(featureAllowed(s, { room: 'oc_allowed', dm: false, actor: 'ou_random_member' }, f), false)
+
+  // 1c. selected: 主人 + f.members 在群内和私聊均放行，未勾选人员拦截
+  f.memberAccessMode = 'selected'
+  assert.equal(featureAllowed(s, { room: 'oc_allowed', dm: false, actor: 'me' }, f), true)
+  assert.equal(featureAllowed(s, { room: 'oc_allowed', dm: false, actor: 'ou_listed' }, f), true)
+  assert.equal(featureAllowed(s, { room: 'oc_dm', dm: true, actor: 'ou_listed' }, f), true)
+  assert.equal(featureAllowed(s, { room: 'oc_allowed', dm: false, actor: 'ou_random_member' }, f), false)
+  assert.equal(featureAllowed(s, { room: 'oc_dm', dm: true, actor: 'ou_random_member' }, f), false)
+})
+
+test('2. 旧配置无损迁移：无 memberAccessMode 时空名单迁 owner_only、非空名单迁 selected；groupConfirmMode 双向兼容且消除互斥冲突', () => {
+  const raw: any = structuredClone(config().rules)
+  // Legacy bot 0: empty members, delegate=false, needsYouToOwnerDm=false -> owner_only + group_owner_and_requester
+  raw.features[0].members = []
+  raw.features[0].delegate = false
+  raw.features[0].needsYouToOwnerDm = false
+  delete raw.features[0].memberAccessMode
+  delete raw.features[0].groupConfirmMode
+
+  // Legacy bot 1: non-empty members, delegate=true, needsYouToOwnerDm=false -> selected + group_authorized
+  raw.features[1].members = ['ou_alice', 'ou_bob']
+  raw.features[1].delegate = true
+  raw.features[1].needsYouToOwnerDm = false
+  delete raw.features[1].memberAccessMode
+  delete raw.features[1].groupConfirmMode
+
+  // Legacy bot 2: both delegate=true & needsYouToOwnerDm=true (conflicting old switches) -> owner_dm wins & clears delegate
+  raw.features.push({
+    ...structuredClone(raw.features[0]),
+    key: 'bot3',
+    bot: 'bot3',
+    name: '监控助手',
+    alias: 'ops',
+    members: ['ou_ops'],
+    delegate: true,
+    needsYouToOwnerDm: true
+  })
+  delete raw.features[2].memberAccessMode
+  delete raw.features[2].groupConfirmMode
+
+  const migrated = validate(raw)
+  assert.equal(migrated.features[0].memberAccessMode, 'owner_only', 'Must NEVER silently widen empty legacy whitelist')
+  assert.equal(migrated.features[0].groupConfirmMode, 'group_owner_and_requester')
+  assert.equal(migrated.features[0].delegate, false)
+  assert.equal(migrated.features[0].needsYouToOwnerDm, false)
+
+  assert.equal(migrated.features[1].memberAccessMode, 'selected')
+  assert.deepEqual(migrated.features[1].members, ['ou_alice', 'ou_bob'])
+  assert.equal(migrated.features[1].groupConfirmMode, 'group_authorized')
+  assert.equal(migrated.features[1].delegate, true)
+  assert.equal(migrated.features[1].needsYouToOwnerDm, false)
+
+  assert.equal(migrated.features[2].memberAccessMode, 'selected')
+  assert.equal(migrated.features[2].groupConfirmMode, 'owner_dm')
+  assert.equal(migrated.features[2].delegate, false)
+  assert.equal(migrated.features[2].needsYouToOwnerDm, true)
+
+  // Explicit groupConfirmMode synchronizes legacy booleans on validate()
+  const edited = structuredClone(migrated)
+  edited.features[0].memberAccessMode = 'owner_and_group_members'
+  edited.features[0].groupConfirmMode = 'group_authorized'
+  edited.features[0].delegate = false
+  edited.features[0].needsYouToOwnerDm = true
+  const synced = validate(edited)
+  assert.equal(synced.features[0].memberAccessMode, 'owner_and_group_members')
+  assert.equal(synced.features[0].groupConfirmMode, 'group_authorized')
+  assert.equal(synced.features[0].delegate, true)
+  assert.equal(synced.features[0].needsYouToOwnerDm, false)
+
+  // migrateLegacyState preserves migrated fields cleanly
+  const legacyState: any = config()
+  legacyState.rules = raw
+  const migratedState = migrateLegacyState(legacyState)
+  assert.equal(migratedState.rules.features[0].memberAccessMode, 'owner_only')
+  assert.equal(migratedState.rules.features[1].memberAccessMode, 'selected')
+  assert.equal(migratedState.rules.features[2].groupConfirmMode, 'owner_dm')
+})
+
+test('3. 群内待确认卡片三选一行为：仅主人与发起人 / 同群已授权成员（配合群内全员）/ 仅私发主人', async () => {
+  // 3a. group_owner_and_requester + owner_and_group_members:
+  // Alice asks in group -> card posted in group -> Bob (same group) CANNOT confirm -> Alice or Owner CAN confirm
+  {
+    const s = config()
+    s.rules.features[0].memberAccessMode = 'owner_and_group_members'
+    s.rules.features[0].groupConfirmMode = 'group_owner_and_requester'
+    s.rules.features[0].groups = ['oc_team']
+    const f = fixture(s)
+    f.bot.status = { question }
+    await f.engine.receive(incoming({ room: 'oc_team', actor: 'ou_alice', text: '帮我看一下数据' }))
+    await f.ticks(2)
+    const c = f.cards()[0]
+    assert(c && !c.targetDm, 'Card must stay in original group')
+    assert.equal(f.io.directSends.length, 0)
+    assert.equal(
+      await f.engine.submit(pressed(c, { room: 'oc_team', actor: 'ou_bob' })),
+      false,
+      'Third-party member must be rejected under group_owner_and_requester'
+    )
+    assert.equal(
+      await f.engine.submit(pressed(c, { room: 'oc_team', actor: 'ou_alice' })),
+      true,
+      'Original requester must be able to confirm'
+    )
+    assert.equal(f.bot.answers.length, 1)
+  }
+
+  // 3b. group_authorized + owner_and_group_members:
+  // Alice asks in group -> card posted in group -> Bob (same allowed group, NOT in f.members) CAN confirm!
+  {
+    const s = config()
+    s.rules.features[0].memberAccessMode = 'owner_and_group_members'
+    s.rules.features[0].groupConfirmMode = 'group_authorized'
+    s.rules.features[0].delegate = true
+    s.rules.features[0].groups = ['oc_team']
+    s.rules.features[0].members = []
+    const f = fixture(s)
+    f.bot.status = { question }
+    await f.engine.receive(incoming({ room: 'oc_team', actor: 'ou_alice', text: '帮忙核对报表' }))
+    await f.ticks(2)
+    const c = f.cards()[0]
+    assert(c && !c.targetDm)
+    assert.equal(
+      await f.engine.submit(pressed(c, { room: 'oc_other', actor: 'ou_bob' })),
+      false,
+      'Wrong room must still be rejected'
+    )
+    assert.equal(
+      await f.engine.submit(pressed(c, { room: 'oc_team', actor: 'ou_bob' })),
+      true,
+      'Authorized same-group member must be able to confirm under group_authorized + owner_and_group_members'
+    )
+    assert.equal(f.bot.answers.length, 1)
+  }
+
+  // 3c. owner_dm: card sent ONLY to owner DM, NOT to group; only owner DM click succeeds
+  {
+    const s = config()
+    s.rules.features[0].memberAccessMode = 'owner_and_group_members'
+    s.rules.features[0].groupConfirmMode = 'owner_dm'
+    s.rules.features[0].needsYouToOwnerDm = true
+    s.rules.features[0].groups = ['oc_team']
+    const f = fixture(s)
+    f.io.roomName = async () => '研发讨论群'
+    f.bot.status = { question }
+    await f.engine.receive(incoming({ room: 'oc_team', actor: 'ou_alice', text: '发版前核对' }))
+    await f.ticks(2)
+    const c = f.cards()[0]
+    assert(c && c.targetDm === true)
+    assert.equal(f.io.directSends.length, 1)
+    assert.equal(f.io.directSends[0].openId, 'me')
+    assert(JSON.stringify(f.io.directSends[0].body).includes('研发讨论群'))
+    assert.equal(
+      await f.engine.submit(pressed(c, { room: 'oc_team', dm: false, actor: 'ou_alice' })),
+      false
+    )
+    assert.equal(
+      await f.engine.submit(pressed(c, { room: c.targetRoom!, dm: true, actor: 'me' })),
+      true
+    )
+    assert.equal(f.bot.answers.length, 1)
+  }
+})
+
+test('4. Feishu.listRoomBots 扫描群内外部机器人并过滤己方与所有托管机器人；缺权时优雅降级不阻断成员列表', async () => {
+  // 4a. Normal scan: discovers external bots from /members(app) & /messages, filters self + other managed Feishu Hub bots
+  const client = new Feishu('cli_self0000000001', 'secret', (async (url: string) => {
+    if (url.includes('tenant_access_token')) {
+      return new Response(JSON.stringify({ code: 0, tenant_access_token: 'tok', expire: 7200 }))
+    }
+    if (url.includes('/im/v1/chats/oc_ops/members')) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            items: [
+              { member_id: 'ou_alice', member_id_type: 'open_id', name: '林小美' },
+              { member_id: 'cli_ext_app', member_id_type: 'app', name: '发布审批机器人' },
+              { member_id: 'cli_other_hub', member_id_type: 'app', name: '本插件二号机器人' }
+            ],
+            has_more: false
+          }
+        })
+      )
+    }
+    if (url.includes('/im/v1/messages?')) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            items: [
+              {
+                message_id: 'om_1',
+                sender: { id: 'ou_alice', sender_type: 'user', name: '林小美' }
+              },
+              {
+                message_id: 'om_2',
+                sender: { id: 'cli_alert_9988', sender_type: 'app', name: 'Prometheus 告警机器人' }
+              },
+              {
+                message_id: 'om_3',
+                sender: { id: 'cli_webhook_abc123', sender_type: 'app' }
+              },
+              {
+                message_id: 'om_4',
+                sender: { id: 'cli_self0000000001', sender_type: 'app', name: '自己' }
+              },
+              {
+                message_id: 'om_5',
+                sender: { id: 'ou_other_hub_self', sender_type: 'app', name: '本插件二号' }
+              },
+              {
+                message_id: 'om_6',
+                sender: { id: 'cli_ext_app', sender_type: 'app' }
+              }
+            ],
+            has_more: false
+          }
+        })
+      )
+    }
+    throw new Error('Unexpected URL: ' + url)
+  }) as typeof fetch)
+  client.scopeTo('ou_self_bot')
+
+  const humans = await client.list('oc_ops')
+  assert.deepEqual(humans, [{ id: 'ou_alice', name: '林小美' }])
+
+  const managed = new Set(['cli_self0000000001', 'ou_self_bot', 'cli_other_hub', 'ou_other_hub_self'])
+  const { bots, warning } = await client.listRoomBots('oc_ops', managed)
+  assert.equal(warning, undefined)
+  assert.deepEqual(
+    bots.map((b) => ({ id: b.id, name: b.name, kind: b.kind })),
+    [
+      { id: 'cli_ext_app', name: '发布审批机器人', kind: 'bot' },
+      { id: 'cli_alert_9988', name: 'Prometheus 告警机器人', kind: 'bot' },
+      { id: 'cli_webhook_abc123', name: '外部机器人 · abc123', kind: 'bot' }
+    ]
+  )
+
+  // 4b. Graceful degradation when im:message.group_msg is missing (messages endpoint returns error)
+  const limited = new Feishu('cli_self0000000001', 'secret', (async (url: string) => {
+    if (url.includes('tenant_access_token')) {
+      return new Response(JSON.stringify({ code: 0, tenant_access_token: 'tok', expire: 7200 }))
+    }
+    if (url.includes('/im/v1/chats/oc_ops/members')) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            items: [{ member_id: 'ou_alice', member_id_type: 'open_id', name: '林小美' }],
+            has_more: false
+          }
+        })
+      )
+    }
+    if (url.includes('/im/v1/messages?')) {
+      return new Response(JSON.stringify({ code: 99991672, msg: 'no im:message.group_msg permission' }))
+    }
+    throw new Error('Unexpected URL: ' + url)
+  }) as typeof fetch)
+
+  const membersOk = await limited.list('oc_ops')
+  assert.deepEqual(membersOk, [{ id: 'ou_alice', name: '林小美' }])
+  const degraded = await limited.listRoomBots('oc_ops', managed)
+  assert.deepEqual(degraded.bots, [])
+  assert(degraded.warning && degraded.warning.includes('读取群聊历史与群消息'))
+})
+
+test('5. Controller 读取成员与机器人持久化目录缓存，并与群消息监听规则匹配联动', async () => {
+  const h = testHost()
+  const accounts = new Accounts(h.host)
+  await accounts.read()
+  const scope = uid()
+  const st = config()
+  st.identity.app = 'cli_hub00000000001'
+  st.identity.self = 'ou_hub_self_1'
+  await accounts.save(scope, st)
+  await h.secrets.set(credentialKey(scope), 'secret-hub-1')
+
+  const botPort = new Bot()
+  const makePlatform = () => ({
+    create: () =>
+      ({
+        identify: async () => ({
+          app: 'cli_hub00000000001',
+          self: 'ou_hub_self_1',
+          name: '云帆助手',
+          tenant: 'tenant'
+        }),
+        grants: async () => [],
+        list: async (room?: string) =>
+          room
+            ? [
+                { id: 'me', name: '主人' },
+                { id: 'ou_colleague', name: '同事小林' }
+              ]
+            : [{ id: 'oc_alert', name: '监控告警群' }],
+        listRoomBots: async () => ({
+          bots: [
+            { id: 'cli_alert_bot', name: '告警机器人', kind: 'bot' as const },
+            { id: 'cli_hub00000000001', name: '己方机器人', kind: 'bot' as const }
+          ]
+        })
+      }) as any,
+    register: async () => {
+      throw new Error('unused')
+    },
+    connect: () => () => {}
+  })
+
+  const c = new Controller(h.host, botPort as any, makePlatform())
+  await c.init()
+  await c.handle('groups', { scope })
+  const afterMembers = await c.handle('members', { scope, room: 'oc_alert', includeBots: true })
+  // Owner & self bot excluded; colleague + external alert bot present with kind
+  assert.deepEqual(afterMembers.people, [
+    { id: 'ou_colleague', name: '同事小林' },
+    { id: 'cli_alert_bot', name: '告警机器人', kind: 'bot' }
+  ])
+
+  // Save watch rule selecting the discovered external bot & colleague by checkbox
+  const nextRules = structuredClone(afterMembers.rules)
+  nextRules.features[0].autoWatch = [
+    makeWatchRule({
+      id: 'rule_alert_1',
+      name: '告警群监听',
+      chatIds: ['oc_alert'],
+      senderMode: 'specific_senders',
+      senderIds: ['cli_alert_bot']
+    })
+  ]
+  await c.handle('save', { scope, revision: afterMembers.revision, rules: nextRules })
+  await c.shutdown()
+
+  // Restart controller and verify bot name & kind persisted in directory
+  const c2 = new Controller(h.host, botPort as any, makePlatform())
+  await c2.init()
+  const snap = await c2.handle('snapshot', { scope })
+  assert.deepEqual(snap.people, [{ id: 'cli_alert_bot', name: '告警机器人', kind: 'bot' }])
+  assert.deepEqual(snap.groups, [{ id: 'oc_alert', name: '监控告警群' }])
+
+  // Verify incoming Feishu event from that external bot matches the watch rule
+  const parsed = message(
+    {
+      app_id: 'cli_hub00000000001',
+      tenant_key: 'tenant',
+      event_id: 'ev_alert_1',
+      sender: {
+        sender_type: 'app',
+        sender_id: { app_id: 'cli_alert_bot' }
+      },
+      message: {
+        message_id: 'om_alert_1',
+        chat_id: 'oc_alert',
+        chat_type: 'group',
+        message_type: 'text',
+        create_time: String(Date.now()),
+        content: JSON.stringify({ text: 'API 5xx 异常告警' })
+      }
+    },
+    'ou_hub_self_1',
+    { allowAutoWatch: true }
+  )
+  assert(parsed)
+  const hit = matchAutoWatchRule(c2.s, parsed, c2.managedBotIds())
+  assert.equal(hit?.rule.id, 'rule_alert_1')
+  assert.equal(
+    permitted(
+      c2.s,
+      {
+        key: nextRules.features[0].key,
+        bot: nextRules.features[0].bot,
+        room: 'oc_alert',
+        dm: false,
+        person: 'cli_alert_bot',
+        root: 'om_alert_1',
+        strategy: 'new',
+        version: 1,
+        cursor: 0,
+        seen: [],
+        policyVersion: 1,
+        label: '告警',
+        autoWatchRuleId: 'rule_alert_1'
+      },
+      { room: 'oc_alert', dm: false, actor: 'me' }
+    ),
+    true
+  )
+  await c2.shutdown()
+})
+
+test('6. 面板源码文案合规核查：去黑话、统一改名群消息监听（免@监听）、彻底去除逗号分隔输入框', () => {
+  const panelSrc = readFileSync('src/panel.ts', 'utf8')
+  assert(panelSrc.includes('允许人员范围'))
+  assert(panelSrc.includes('本人及允许群内所有成员'))
+  assert(panelSrc.includes('群内待确认卡片'))
+  assert(panelSrc.includes('发在原群 · 仅主人与发起人可确认'))
+  assert(panelSrc.includes('发在原群 · 同群已授权成员均可确认'))
+  assert(panelSrc.includes('仅私发给主人 · 不发到公开群'))
+  assert(panelSrc.includes('群消息监听（免@监听）'))
+  assert(panelSrc.includes('读取成员与机器人'))
+  assert(panelSrc.includes('手动添加单个 ID（可选）'))
+  assert(!panelSrc.includes('群内自动关注'), 'Old term 群内自动关注 must be removed')
+  assert(!panelSrc.includes('飞书代答'), 'Jargon 飞书代答 must be removed from UI')
+  assert(!panelSrc.includes('人员白名单与飞书代答'), 'Old section title must be removed')
+  assert(!panelSrc.includes('data-watch-list'), 'Comma-separated list textarea must be removed')
+  assert(!panelSrc.includes('逗号或换行分隔'), 'Comma-separated input placeholder must be removed')
+})

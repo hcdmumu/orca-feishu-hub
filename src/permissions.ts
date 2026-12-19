@@ -31,7 +31,7 @@ export const scopeGroups: readonly ScopeGroup[] = [
   {
     id: 'group_directory',
     title: '群与成员列表',
-    description: '拉取已加入群、配置群和人员白名单',
+    description: '拉取已加入群、配置允许的群和人员范围',
     required: false,
     scopes: [
       'im:chat:read',
@@ -43,7 +43,7 @@ export const scopeGroups: readonly ScopeGroup[] = [
   {
     id: 'group_history',
     title: '读取群聊历史与群消息',
-    description: '预拉取提问前几条群消息作为上下文；开启群内自动关注（免 @ 监听）也需要此权限',
+    description: '预拉取提问前几条群消息作为上下文；开启群消息监听（免@监听）与读取群内外部机器人也需要此权限',
     required: false,
     scopes: ['im:message.group_msg']
   },

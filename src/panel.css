@@ -612,10 +612,14 @@ main {
 .setting-ctrl select {
   width: auto;
   min-width: 144px;
-  max-width: 220px;
+  max-width: 240px;
   padding-top: 6px;
   padding-bottom: 6px;
   font-size: 12.5px;
+}
+
+.setting-ctrl select.wide-select {
+  max-width: 280px;
 }
 
 .setting-sub {
@@ -1067,6 +1071,97 @@ main {
   border-top: 1px solid var(--line);
 }
 
+.watch-picker {
+  display: grid;
+  gap: 7px;
+}
+
+.picker-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.picker-search {
+  padding: 6px 10px;
+  font-size: 12.5px;
+  background: var(--paper);
+}
+
+.picker-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px dashed var(--line-strong);
+}
+
+.chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px 3px 9px;
+  border-radius: 999px;
+  background: var(--paper);
+  border: 1px solid var(--line-strong);
+  font-size: 12px;
+  color: var(--fg);
+  max-width: 100%;
+}
+
+.chip.warn {
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--line));
+}
+
+.chip-x {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+}
+
+.chip-x:hover:not(:disabled) {
+  background: var(--soft-red);
+  color: var(--red);
+  border-color: transparent;
+}
+
+.tag.bot-tag {
+  background: var(--soft);
+  color: var(--blue);
+}
+
+.check-item-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.watch-manual-fold {
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  padding: 7px 10px;
+  background: var(--paper);
+}
+
+.watch-manual-fold[open] > summary {
+  margin-bottom: 4px;
+}
+
 #auto-watch-section code {
   font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace);
   font-size: 11.5px;
@@ -1316,7 +1411,12 @@ dialog::backdrop {
   .setting-sub {
     padding-left: 0;
   }
-  .setting-ctrl select {
+  .setting-ctrl:has(select) {
+    width: 100%;
+  }
+  .setting-ctrl select,
+  .setting-ctrl select.wide-select {
+    width: 100%;
     min-width: 0;
     max-width: 100%;
   }

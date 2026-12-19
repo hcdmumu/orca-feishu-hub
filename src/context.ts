@@ -374,7 +374,7 @@ export async function context(
   }
   if (j.autoWatch) {
     const aw = j.autoWatch
-    const metaLines = [`触发方式：群内自动关注规则「${aw.ruleName}」`]
+    const metaLines = [`触发方式：群消息监听规则「${aw.ruleName}」`]
     if (aw.mergedCount > 1) {
       metaLines.push(
         `防抖合并：窗口内共合并 ${aw.mergedCount} 条同类消息（${formatTimelineTime(aw.firstAt)} ~ ${formatTimelineTime(aw.lastAt)}）`
@@ -386,7 +386,7 @@ export async function context(
           (aw.suppressedBefore ? `（此前冷却期已静默累加 ${aw.suppressedBefore} 条）` : '')
       )
     }
-    sections.push('[自动关注触发信息]\n' + metaLines.join('\n'))
+    sections.push('[群消息监听触发信息]\n' + metaLines.join('\n'))
     if (aw.instructionPrompt && aw.instructionPrompt.trim()) {
       sections.push('[场景附加指令]\n' + aw.instructionPrompt.trim())
     }

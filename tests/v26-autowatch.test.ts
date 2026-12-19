@@ -303,7 +303,7 @@ test('2. 卡片正文提取（含 Card 1.0 i18n / Card 2.0）与包含/排除正
   await f.engine.receive(alertCard)
   await f.ticks(3)
   assert.equal(f.bot.calls.length, 1)
-  assert(f.bot.calls[0].text.includes('[自动关注触发信息]'))
+  assert(f.bot.calls[0].text.includes('[群消息监听触发信息]'))
   assert(f.bot.calls[0].text.includes('[场景附加指令]'))
   assert(f.bot.calls[0].text.includes('优先核查上游状态码与近期变更'))
   assert(f.bot.calls[0].text.includes('POST /v1/charge'))
@@ -737,6 +737,7 @@ test('6. Feishu.sendDirect HTTP 契约与异步 watch 多轮 Needs you 定向推
   // 6b. Async watch() Round 2 Needs you after Round 1 job finished
   const now = Date.now()
   const s = config()
+  s.rules.features[0].groupConfirmMode = 'owner_dm'
   s.rules.features[0].needsYouToOwnerDm = true // Bot-level switch works for regular group @ too!
   const f = fixture(s, { clock: () => now })
   f.bot.status = { answer: '已派发后台修复任务，完成后通知。' }
@@ -795,10 +796,14 @@ test('7. 旧配置无损向后兼容与正则校验', async () => {
   for (const feat of legacy.rules.features) {
     delete feat.autoWatch
     delete feat.needsYouToOwnerDm
+    delete feat.memberAccessMode
+    delete feat.groupConfirmMode
   }
   const migrated = migrateLegacyState(legacy)
   assert.deepEqual(migrated.rules.features[0].autoWatch, [])
   assert.equal(migrated.rules.features[0].needsYouToOwnerDm, false)
+  assert.equal(migrated.rules.features[0].memberAccessMode, 'owner_only')
+  assert.equal(migrated.rules.features[0].groupConfirmMode, 'group_owner_and_requester')
 
   // Invalid regex pattern rejected on validate()
   const bad = structuredClone(migrated.rules)
@@ -808,7 +813,7 @@ test('7. 旧配置无损向后兼容与正则校验', async () => {
   // Duplicate autoWatch rule IDs rejected on validate()
   const dup = structuredClone(migrated.rules)
   dup.features[0].autoWatch = [makeRule({ id: 'same_id' }), makeRule({ id: 'same_id', name: '规则 2' })]
-  assert.throws(() => validate(dup), /自动关注规则 ID 不能重复/)
+  assert.throws(() => validate(dup), /群消息监听规则 ID 不能重复/)
 
   // Controller.managedBotIds collects all managed Feishu apps
   const h = testHost()

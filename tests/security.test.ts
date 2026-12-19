@@ -7,7 +7,9 @@ import { Store } from '../src/store'
 import { uid } from '../src/model'
 test('原始申请人失去权限后同群其他获准成员仍可代答', async () => {
   const f = fixture()
+  f.state().rules.features[0].memberAccessMode = 'selected'
   f.state().rules.features[0].members = ['colleague']
+  f.state().rules.features[0].groupConfirmMode = 'group_authorized'
   f.state().rules.features[0].delegate = true
   f.bot.status = { question }
   await f.engine.receive(incoming({ actor: 'colleague' }))

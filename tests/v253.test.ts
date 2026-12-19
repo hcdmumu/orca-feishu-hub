@@ -483,6 +483,8 @@ test('4. 旧配置 kind: fork 无损自动迁移为 kind: new，启动零报错�
   legacyRules.features[0].groups = ['project']
   legacyRules.features[0].members = ['colleague']
   legacyRules.features[0].delegate = true
+  delete legacyRules.features[0].memberAccessMode
+  delete legacyRules.features[0].groupConfirmMode
   legacyRules.features[0].policy = {
     kind: 'fork',
     sourceChat: 'home-chat-1',

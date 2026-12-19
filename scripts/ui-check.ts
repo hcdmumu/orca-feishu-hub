@@ -42,7 +42,7 @@ const theme = (value: string) => evaluate('document.documentElement.className=' 
 const clean = async () => {
   const text = await evaluate('document.body.innerText')
   assert(
-    !/特性|应用到草稿|临时连接|在线 · 临时|使用本机命名配置|开始配对|5 分钟后自动断开|配对位置|生成一次性配对码|带摘要的独立会话|(?:cli_|oc_|ou_|om_|FT-|orca_session_id:)[a-z0-9-]+|总线|终端|Worker/i.test(
+    !/特性|应用到草稿|临时连接|在线 · 临时|使用本机命名配置|开始配对|5 分钟后自动断开|配对位置|生成一次性配对码|带摘要的独立会话|飞书代答|人员白名单与飞书代答|群内自动关注|自动关注|(?:cli_|oc_|ou_|om_|FT-|orca_session_id:)[a-z0-9-]+|总线|终端|Worker/i.test(
       text
     ),
     'Forbidden UI copy found: ' + text
@@ -66,7 +66,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.1/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.2/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -76,7 +76,7 @@ const goto = async (path: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.1', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.2', { recursive: true })
   const url = await ready
   page = (await command('tab', 'create', '--url', url + '/')).browserPageId
   assert(page)
@@ -138,12 +138,38 @@ try {
   )
   await size(582, 860)
   await theme('dark')
-  await shot('06-editor-stream-582-dark', '访问与安全')
+  // Default memberAccessMode is owner_and_group_members -> member picker must stay hidden
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#memberAccessMode")?.value === "owner_and_group_members" && !document.querySelector("#room")'
+    ),
+    true,
+    'Member picker must be hidden unless 仅限指定人员 is selected'
+  )
+  // Verify 群内待确认卡片 has all 3 options
+  assert.equal(
+    await evaluate(
+      'Array.from(document.querySelectorAll("#groupConfirmMode option")).map(o => o.textContent.trim()).join("|") === "发在原群 · 仅主人与发起人可确认|发在原群 · 同群已授权成员均可确认|仅私发给主人 · 不发到公开群"'
+    ),
+    true,
+    '群内待确认卡片 dropdown must expose the exact 3 options'
+  )
+  await shot('06-editor-stream-582-dark', '允许人员范围')
   await theme('light')
-  await shot('07-editor-stream-582-light', '访问与安全')
+  await shot('07-editor-stream-582-light', '群内待确认卡片')
+
+  // Expand 仅限指定人员 -> member picker appears cleanly; switch 群内待确认卡片 -> 仅私发给主人
+  await select('#memberAccessMode', 'selected')
+  await command('wait', '--selector', '#room')
+  await select('#groupConfirmMode', 'owner_dm')
+  await size(582, 860)
+  await theme('dark')
+  await shot('08-editor-access-selected-582-dark', '仅私发给主人')
+  await theme('light')
+  await shot('08b-editor-access-selected-582-light', '读取成员')
   await size(1080, 900)
   await theme('dark')
-  await shot('08-editor-stream-1080-dark', '人员白名单与飞书代答')
+  await shot('08c-editor-access-selected-1080-dark', '允许人员范围')
 
   // Switch reply style -> 简洁文本
   await size(582, 860)
@@ -177,30 +203,53 @@ try {
   await theme('light')
   await shot('12-editor-fold-bind-1080-light', '复用固定会话')
 
-  // Verify Auto-Watch section + add & expand rule + im:message.group_msg hint + Needs you DM redirect toggle
+  // Verify 群消息监听（免@监听）section + checkbox pickers for groups & members/external bots (zero comma inputs)
   await size(582, 860)
   await theme('dark')
-  await wait('群内自动关注（免 @ 监听）')
-  await wait('群会话 Needs you 定向推送主人私聊')
+  await wait('群消息监听（免@监听）')
   await act('addWatchRule')
+  await wait('监听群聊')
   await wait('发送者匹配模式')
-  await wait('允许群内低扰表情协议')
-  await click('input[data-watch-chat="project"]')
+  await wait('读取成员与机器人')
+  assert.equal(
+    await evaluate(
+      '!document.querySelector("[data-watch-list]") && !document.querySelector(".watch-manual-fold[open]")'
+    ),
+    true,
+    'Must not render comma-separated list inputs and manual fallback must be collapsed by default'
+  )
+  await click('input[data-watch-chat="ops-alert"]')
+  await act('watchMembers')
+  await wait('告警机器人')
+  await click('input[data-watch-sender="ext-alert-bot"]')
+  await click('input[data-watch-sender="colleague"]')
   await click('input[data-watch-bool="enabled"]')
-  await shot('12b-editor-autowatch-582-dark', '群内自动关注（免 @ 监听）')
+  assert.equal(
+    await evaluate(
+      'document.querySelectorAll(".chip").length >= 3 && document.body.innerText.includes("机器人") && document.body.innerText.includes("成员")'
+    ),
+    true,
+    'Selected group, member and external bot chips with badges must render cleanly'
+  )
+  await shot('12b-editor-watch-582-dark', '群消息监听（免@监听）')
   await theme('light')
-  await shot('12c-editor-autowatch-582-light', '群内自动关注（免 @ 监听）')
+  await shot('12c-editor-watch-582-light', '告警机器人')
   await size(1080, 900)
   await theme('dark')
-  await shot('12d-editor-autowatch-1080-dark', '发送者匹配模式')
+  await shot('12d-editor-watch-1080-dark', '读取成员与机器人')
+  await size(390, 820)
+  await theme('dark')
+  await shot('12e-editor-watch-390-dark', '群消息监听（免@监听）')
 
   // Save editor changes & verify persistence across reload
+  await size(582, 860)
   await act('save')
   await wait('已保存「云帆助手」')
   await command('reload')
   await wait('复用固定会话')
-  await wait('自动关注 1 条')
-  console.log('PASS Bot 编辑页 3 种回复样式预览 + 2 种原生新话题模式 + 群内自动关注规则保存与重载')
+  await wait('私发主人确认')
+  await wait('免@监听 1 条')
+  console.log('PASS Bot 编辑页 3 种回复样式预览 + 允许人员范围/群内待确认卡片三选一 + 群消息监听复选框勾选保存与重载')
 
   // 3. Add Robot & Permission Checkboxes + Auth Link & QR Code
   await size(582, 860)
@@ -269,7 +318,7 @@ try {
   await shot('21-empty-582-dark', '添加飞书机器人')
   await theme('light')
   await shot('22-empty-582-light', '添加飞书机器人')
-  console.log('PASS 全部 22 张亮暗色多尺寸视觉验收截图完成')
+  console.log('PASS 全部 25 张亮暗色多尺寸视觉验收截图完成')
 } catch (err) {
   if (page) {
     console.error(

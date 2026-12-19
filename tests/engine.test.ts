@@ -14,6 +14,7 @@ test('默认仅已核实本人，群为空时允许已加入群，每个 Orca Bo
     x = incoming({ actor: 'colleague' })
   assert(allowed(s, m))
   assert(!allowed(s, x))
+  s.rules.features[0].memberAccessMode = 'selected'
   s.rules.features[0].members.push('colleague')
   assert(allowed(s, x, s.rules.features[0]))
   assert(!allowed(s, x, s.rules.features[1]))
@@ -365,7 +366,9 @@ for (const mode of modes)
   })
 async function pending(dm = false) {
   const s = config()
+  s.rules.features[0].memberAccessMode = 'selected'
   s.rules.features[0].members = ['colleague']
+  s.rules.features[0].groupConfirmMode = 'group_authorized'
   s.rules.features[0].delegate = true
   const f = fixture(s)
   f.bot.status = { question }

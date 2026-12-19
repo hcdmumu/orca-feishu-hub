@@ -206,6 +206,7 @@ class Robot {
   private pairing?: { code: string; expires: number }
   private groups: Named[] = []
   private people: Named[] = []
+  private botScanWarning = ''
   private count = 0
   private previous = 0
   private syncedAt = 0
@@ -852,6 +853,7 @@ class Robot {
       rules: s.rules,
       groups: this.groups,
       people: this.people,
+      botScanWarning: this.botScanWarning,
       checks: s.checks,
       logs: s.logs.map((x) => ({ ...x, note: diagnostic(x.note) })),
       diff: scopeDiff(s.grants, s.checks),
@@ -973,8 +975,28 @@ class Robot {
               s.identity.ownerName = ownerEntry.name
             })
           }
-          this.people = [...new Map([...this.people, ...members].map((v) => [v.id, v])).values()].filter(
-            (v) => v.id !== this.s.identity.owner && v.id !== this.s.identity.self
+          const managed = this.owner.managedBotIds()
+          let botEntries: Named[] = []
+          if (x.includeBots) {
+            this.botScanWarning = ''
+            if (typeof (this.io as any).listRoomBots === 'function') {
+              const scanned = await (this.io as any).listRoomBots(x.room, managed)
+              botEntries = (scanned?.bots || [])
+                .filter((v: Named) => v?.id && !managed.has(v.id))
+                .map((v: Named) => ({ id: v.id, name: v.name || '外部机器人', kind: 'bot' as const }))
+              if (scanned?.warning) this.botScanWarning = scanned.warning
+            }
+          }
+          const merged = new Map<string, Named>()
+          for (const v of this.people) merged.set(v.id, v)
+          for (const v of [...members, ...botEntries]) {
+            const prev = merged.get(v.id)
+            if (!prev || (v.name && v.name !== '未命名') || (v.kind && !prev.kind)) {
+              merged.set(v.id, { ...prev, ...v })
+            }
+          }
+          this.people = [...merged.values()].filter(
+            (v) => v.id !== this.s.identity.owner && v.id !== this.s.identity.self && !managed.has(v.id)
           )
           break
         }

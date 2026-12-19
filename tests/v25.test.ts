@@ -522,7 +522,9 @@ test('7. 访问与安全按 Orca Bot 独立隔离生效，且自动无损继承 
     dm: true,
     groupAt: true,
     groups: ['group_a'],
+    memberAccessMode: 'selected',
     members: ['alice'],
+    groupConfirmMode: 'group_authorized',
     delegate: true
   }
   s.rules.features[1] = {
@@ -530,7 +532,9 @@ test('7. 访问与安全按 Orca Bot 独立隔离生效，且自动无损继承 
     dm: false,
     groupAt: true,
     groups: ['group_b'],
+    memberAccessMode: 'selected',
     members: ['bob'],
+    groupConfirmMode: 'group_owner_and_requester',
     delegate: false
   }
   s.rules.fallback = ''

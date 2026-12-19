@@ -240,6 +240,7 @@ test('保存仅修改所选 Bot 和指定群，别名、群默认、全局默认
   const { c } = await harness()
   const s = await c.handle('snapshot')
   const r: Rules = structuredClone(s.rules)
+  r.features[0].memberAccessMode = 'selected'
   r.features[0].members = ['colleague']
   r.features[1].alias = 'week'
   r.features[1].dm = false

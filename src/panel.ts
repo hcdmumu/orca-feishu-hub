@@ -1,4 +1,13 @@
-import type { AutoWatchRule, Feature, Policy, Rules, Named, SenderMode } from './model'
+import type {
+  AutoWatchRule,
+  Feature,
+  GroupConfirmMode,
+  MemberAccessMode,
+  Policy,
+  Rules,
+  Named,
+  SenderMode
+} from './model'
 import {
   scopeGroups,
   defaultScopeGroupIds,
@@ -50,6 +59,58 @@ const TOPIC_POLICIES = [
   }
 ] as const
 
+const MEMBER_ACCESS_MODES: readonly {
+  id: MemberAccessMode
+  label: string
+  short: string
+  desc: string
+}[] = [
+  {
+    id: 'owner_and_group_members',
+    label: '本人及允许群内所有成员',
+    short: '本人及群内全员',
+    desc: '已配对主人可私聊；允许群内的所有成员均可在群内 @ 机器人提问'
+  },
+  {
+    id: 'owner_only',
+    label: '仅本人',
+    short: '仅本人',
+    desc: '私聊与群内均仅响应已配对主人（适合私人总管类 Bot）'
+  },
+  {
+    id: 'selected',
+    label: '仅限指定人员',
+    short: '仅限指定人员',
+    desc: '已配对主人始终包含在内；从下方群聊读取并勾选允许的成员'
+  }
+] as const
+
+const GROUP_CONFIRM_MODES: readonly {
+  id: GroupConfirmMode
+  label: string
+  short: string
+  desc: string
+}[] = [
+  {
+    id: 'group_owner_and_requester',
+    label: '发在原群 · 仅主人与发起人可确认',
+    short: '',
+    desc: '群聊中产生待确认卡片时发在原群，仅已配对主人与发起人可点击确认'
+  },
+  {
+    id: 'group_authorized',
+    label: '发在原群 · 同群已授权成员均可确认',
+    short: '同群可确认',
+    desc: '群聊中产生待确认卡片时发在原群，同群有该 Bot 提问权限的成员均可协助确认'
+  },
+  {
+    id: 'owner_dm',
+    label: '仅私发给主人 · 不发到公开群',
+    short: '私发主人确认',
+    desc: '群聊中产生待确认卡片时不发到公开群，改为定向私发给已配对主人（附原群来源与跳转链接）'
+  }
+] as const
+
 const SENDER_MODES: readonly { id: SenderMode; label: string; short: string }[] = [
   {
     id: 'specific_or_external_bot',
@@ -68,15 +129,27 @@ const SENDER_MODES: readonly { id: SenderMode; label: string; short: string }[] 
   }
 ] as const
 
-const splitTokens = (raw: string) =>
-  [
-    ...new Set(
-      String(raw || '')
-        .split(/[\n,，;；]+/)
-        .map((x) => x.trim())
-        .filter(Boolean)
-    )
-  ]
+const resolveMemberMode = (f: Feature): MemberAccessMode => {
+  if (
+    f.memberAccessMode &&
+    MEMBER_ACCESS_MODES.some((m) => m.id === f.memberAccessMode)
+  ) {
+    return f.memberAccessMode
+  }
+  return f.members.length ? 'selected' : 'owner_only'
+}
+
+const resolveConfirmMode = (f: Feature): GroupConfirmMode => {
+  if (
+    f.groupConfirmMode &&
+    GROUP_CONFIRM_MODES.some((m) => m.id === f.groupConfirmMode)
+  ) {
+    return f.groupConfirmMode
+  }
+  if (f.needsYouToOwnerDm) return 'owner_dm'
+  if (f.delegate) return 'group_authorized'
+  return 'group_owner_and_requester'
+}
 
 const splitLines = (raw: string) =>
   String(raw || '')
@@ -182,6 +255,9 @@ let selectedPermGroups = new Set<string>(defaultScopeGroupIds)
 let copiedTag = ''
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 let expandedWatchRule = ''
+let watchChatSearch: Record<string, string> = {}
+let watchSenderSearch: Record<string, string> = {}
+let watchRoomByRule: Record<string, string> = {}
 
 const current = () => draft?.features.find((f) => f.key === selected)
 const apps = (): AppChoice[] => state?.apps || []
@@ -395,9 +471,17 @@ function pairingBanner() {
 
 function botSummary(f: Feature) {
   const policyText = f.policy.kind === 'bind' ? '复用固定会话' : '新建独立会话'
-  const whoText = f.members.length
-    ? `本人 + ${f.members.length} 人` + (f.delegate ? ' · 可代答' : '')
-    : '仅本人'
+  const memberMode = resolveMemberMode(f)
+  const whoText =
+    memberMode === 'owner_and_group_members'
+      ? '本人及群内全员'
+      : memberMode === 'selected'
+        ? f.members.length
+          ? `本人 + ${f.members.length} 人`
+          : '仅限指定人员'
+        : '仅本人'
+  const confirmMode = resolveConfirmMode(f)
+  const confirmShort = GROUP_CONFIRM_MODES.find((m) => m.id === confirmMode)?.short || ''
   const groupText = !f.groupAt
     ? '群聊关闭'
     : !f.groups.length
@@ -405,8 +489,10 @@ function botSummary(f: Feature) {
       : `已选 ${f.groups.length} 群`
   const dmText = f.dm ? '可私聊' : '禁私聊'
   const activeWatch = (f.autoWatch || []).filter((r) => r.enabled).length
-  const parts = [f.mode, policyText, whoText, groupText, dmText]
-  if (activeWatch) parts.push(`自动关注 ${activeWatch} 条`)
+  const parts = [f.mode, policyText, whoText]
+  if (confirmShort) parts.push(confirmShort)
+  parts.push(groupText, dmText)
+  if (activeWatch) parts.push(`免@监听 ${activeWatch} 条`)
   return parts.join(' · ')
 }
 
@@ -691,15 +777,29 @@ function editorView(f: Feature) {
       .filter((id) => !state.groups.some((g: Named) => g.id === id))
       .map((id, i) => ({ id, name: '已选群 · 名称待读取 ' + (i + 1) }))
   ]
+  const humanPeople: Named[] = (state.people || []).filter((p: Named) => p.kind !== 'bot')
   const allPeople: Named[] = [
-    ...state.people,
+    ...humanPeople,
     ...f.members
-      .filter((id) => !state.people.some((p: Named) => p.id === id))
+      .filter((id) => !humanPeople.some((p: Named) => p.id === id))
       .map((id, i) => ({ id, name: '已选成员 · 名称待读取 ' + (i + 1) }))
   ]
-  const peopleDesc = f.members.length
-    ? `本人及 ${f.members.length} 位额外成员（提问与审批共用白名单）`
-    : '默认仅本人（提问与审批共用白名单）'
+  const memberMode = resolveMemberMode(f)
+  const memberModeInfo =
+    MEMBER_ACCESS_MODES.find((m) => m.id === memberMode) || MEMBER_ACCESS_MODES[0]
+  const peopleDesc =
+    memberMode === 'selected'
+      ? f.members.length
+        ? `已配对主人始终包含在内；当前已选 ${f.members.length} 位额外成员`
+        : memberModeInfo.desc
+      : memberModeInfo.desc
+  const confirmMode = resolveConfirmMode(f)
+  const confirmModeInfo =
+    GROUP_CONFIRM_MODES.find((m) => m.id === confirmMode) || GROUP_CONFIRM_MODES[0]
+  const dmDesc =
+    memberMode === 'selected'
+      ? '允许已配对主人及指定人员在飞书私聊直接提问，结果回复在原私聊话题'
+      : '仅允许已配对主人在飞书私聊直接提问，结果回复在原私聊话题'
   const groupsDesc =
     botGroupScopeMode === 'all' && !f.groups.length
       ? '全部已加入群'
@@ -818,7 +918,7 @@ function editorView(f: Feature) {
               <span class="row-ico">${ICONS.message}</span>
               <div class="setting-copy">
                 <strong>允许私聊</strong>
-                <small>允许白名单内成员在飞书私聊直接提问，结果回复在原私聊话题</small>
+                <small>${e(dmDesc)}</small>
               </div>
             </div>
             <div class="setting-ctrl">${switchEl(f.dm, 'data-f="dm"', false, '允许私聊')}</div>
@@ -877,34 +977,39 @@ function editorView(f: Feature) {
             <div class="setting-lead">
               <span class="row-ico">${ICONS.shield}</span>
               <div class="setting-copy">
-                <strong>人员白名单与飞书代答</strong>
+                <strong>允许人员范围</strong>
                 <small>${e(peopleDesc)}</small>
               </div>
             </div>
             <div class="setting-ctrl">
-              ${switchEl(f.delegate, 'data-f="delegate"', false, '允许同群白名单成员飞书代答')}
-            </div>
-          </div>
-          <div class="setting-sub">
-            <small>开启右侧开关后，同群白名单成员可在飞书卡片中代答待确认事项；关闭时仅发起人与本人可答复。</small>
-            <div class="line nowrap">
-              <select id="room" class="grow" aria-label="选择群聊以读取成员">
-                ${option('', '选择群聊读取成员…', room)}
-                ${state.groups.map((g: Named) => option(g.id, g.name, room)).join('')}
+              <select id="memberAccessMode" aria-label="允许人员范围">
+                ${MEMBER_ACCESS_MODES.map((m) => option(m.id, m.label, memberMode)).join('')}
               </select>
-              ${button('members', '读取成员', 'sm')}
             </div>
-            ${
-              allPeople.length
-                ? `<div class="check-grid">${allPeople
-                    .map(
-                      (p) =>
-                        `<label class="check-item"><input type="checkbox" data-list="members" data-id="${e(p.id)}" ${f.members.includes(p.id) ? 'checked' : ''}><span>${e(p.name)}</span></label>`
-                    )
-                    .join('')}</div>`
-                : `<small>当前仅本人可用。读取群成员后可勾选额外允许的成员。</small>`
-            }
           </div>
+          ${
+            memberMode === 'selected'
+              ? `<div class="setting-sub">
+                  <div class="line nowrap">
+                    <select id="room" class="grow" aria-label="选择群聊以读取成员">
+                      ${option('', '选择群聊读取成员…', room)}
+                      ${state.groups.map((g: Named) => option(g.id, g.name, room)).join('')}
+                    </select>
+                    ${button('members', '读取成员', 'sm')}
+                  </div>
+                  ${
+                    allPeople.length
+                      ? `<div class="check-grid">${allPeople
+                          .map(
+                            (p) =>
+                              `<label class="check-item"><input type="checkbox" data-list="members" data-id="${e(p.id)}" ${f.members.includes(p.id) ? 'checked' : ''}><span>${e(p.name)}</span></label>`
+                          )
+                          .join('')}</div>`
+                      : `<small>已配对主人始终包含在内。选择群聊并点击「读取成员」后可勾选额外允许的成员。</small>`
+                  }
+                </div>`
+              : ''
+          }
         </div>
 
         <div class="setting-row">
@@ -912,12 +1017,14 @@ function editorView(f: Feature) {
             <div class="setting-lead">
               <span class="row-ico">${ICONS.message}</span>
               <div class="setting-copy">
-                <strong>群会话 Needs you 定向推送主人私聊</strong>
-                <small>开启后，该 Bot 在群聊中产生的待确认卡片不再发到公开群，改为定向推送给已配对主人的飞书私聊（保留原群来源与跳转链接）</small>
+                <strong>群内待确认卡片</strong>
+                <small>${e(confirmModeInfo.desc)}</small>
               </div>
             </div>
             <div class="setting-ctrl">
-              ${switchEl(!!f.needsYouToOwnerDm, 'data-f="needsYouToOwnerDm"', false, '群会话 Needs you 定向推送主人私聊')}
+              <select id="groupConfirmMode" class="wide-select" aria-label="群内待确认卡片">
+                ${GROUP_CONFIRM_MODES.map((m) => option(m.id, m.label, confirmMode)).join('')}
+              </select>
             </div>
           </div>
         </div>
@@ -945,15 +1052,32 @@ function editorView(f: Feature) {
   </div>`
 }
 
+function resolveWatchRoom(rule: AutoWatchRule): string {
+  const groups: Named[] = state.groups || []
+  const picked = watchRoomByRule[rule.id]
+  if (picked && groups.some((g) => g.id === picked)) return picked
+  const fromRule = rule.chatIds.find((cid) => groups.some((g) => g.id === cid))
+  if (fromRule) return fromRule
+  return groups[0]?.id || ''
+}
+
 function autoWatchSection(f: Feature) {
   const watchRules: AutoWatchRule[] = f.autoWatch || []
+  const groups: Named[] = state.groups || []
+  const people: Named[] = state.people || []
+  const sortedSenders: Named[] = [...people].sort((a, b) => {
+    const ab = a.kind === 'bot' ? 0 : 1
+    const bb = b.kind === 'bot' ? 0 : 1
+    if (ab !== bb) return ab - bb
+    return a.name.localeCompare(b.name, 'zh-CN')
+  })
   const missingGroupMsg = Array.isArray(state.diff?.missing) && state.diff.missing.includes('im:message.group_msg')
   const senderModeLabel = (mode: SenderMode) =>
     SENDER_MODES.find((m) => m.id === mode)?.short || '指定发送者 + 外部机器人'
 
   const permHint = missingGroupMsg
-    ? `<div class="banner warn" style="margin: 0;">提示：免 @ 监听群消息需要飞书可选权限「读取群聊历史与群消息」（<code>im:message.group_msg</code>），当前应用尚未授予，可在主页面点击「重新授权」按需补开。</div>`
-    : `<small>无需 @ 机器人即可监听指定群消息；系统永久跳过己方及 Feishu Hub 管理的全部机器人消息以杜绝回环。启用免 @ 监听需飞书应用开启可选权限 <code>im:message.group_msg</code>。</small>`
+    ? `<div class="banner warn" style="margin: 0;">提示：群消息监听（免@监听）需要飞书可选权限「读取群聊历史与群消息」（<code>im:message.group_msg</code>），当前应用尚未授予，可在主页面点击「重新授权」按需补开。</div>`
+    : `<small>无需 @ 机器人即可监听指定群消息；系统永久跳过己方及 Feishu Hub 管理的全部机器人消息以杜绝回环。启用免@监听与扫描外部机器人需开启飞书可选权限 <code>im:message.group_msg</code>。</small>`
 
   const ruleRows = watchRules.length
     ? watchRules
@@ -964,6 +1088,25 @@ function autoWatchSection(f: Feature) {
             senderModeLabel(rule.senderMode),
             `防抖 ${rule.debounceSec}s / 冷却 ${rule.cooldownMin}m`
           ]
+          const chatQuery = watchChatSearch[rule.id] || ''
+          const chatNeedle = chatQuery.trim().toLowerCase()
+          const filteredGroups = chatNeedle
+            ? groups.filter((g) => g.name.toLowerCase().includes(chatNeedle))
+            : groups
+          const watchRoom = resolveWatchRoom(rule)
+          const senderQuery = watchSenderSearch[rule.id] || ''
+          const senderNeedle = senderQuery.trim().toLowerCase()
+          const filteredSenders = senderNeedle
+            ? sortedSenders.filter((p) => p.name.toLowerCase().includes(senderNeedle))
+            : sortedSenders
+          const unknownChatLabel = (cid: string) => {
+            const suffix = cid.length > 6 ? cid.slice(-6) : cid
+            return '历史群 · ' + suffix
+          }
+          const unknownSenderLabel = (sid: string) => {
+            const suffix = sid.length > 6 ? sid.slice(-6) : sid
+            return '手动 ID · ' + suffix
+          }
           return `<div class="watch-rule" data-watch-rule="${e(rule.id)}">
             <div class="watch-rule-head">
               <button type="button" class="watch-rule-toggle" data-act="toggleWatchExpand" data-value="${e(rule.id)}" aria-expanded="${isOpen}">
@@ -972,7 +1115,7 @@ function autoWatchSection(f: Feature) {
                   <span class="bot-row-title">
                     <strong>${e(rule.name)}</strong>
                     <span class="tag ${rule.enabled ? 'ok' : 'muted'}">${rule.enabled ? '已启用' : '已关闭'}</span>
-                    ${rule.needsYouToOwnerDm ? '<span class="tag">私聊确认</span>' : ''}
+                    ${rule.needsYouToOwnerDm ? '<span class="tag">私发主人确认</span>' : ''}
                   </span>
                   <small>${e(summaryParts.join(' · '))}</small>
                 </span>
@@ -987,19 +1130,39 @@ function autoWatchSection(f: Feature) {
                       <input type="text" maxlength="40" data-watch-field="name" data-rule="${e(rule.id)}" value="${e(rule.name)}">
                     </label>
 
-                    <div class="stack" style="gap: 6px;">
-                      <label class="field">监听群聊 ID（每行一个或逗号分隔）
-                        <textarea rows="2" data-watch-list="chatIds" data-rule="${e(rule.id)}" placeholder="粘贴要免 @ 监听的群 ID，多个用逗号或换行分隔">${e(rule.chatIds.join('\n'))}</textarea>
-                      </label>
+                    <div class="watch-picker">
+                      <div class="between">
+                        <span class="picker-label">监听群聊</span>
+                        ${button('groups', ICONS.refresh + '读取群聊', 'ghost sm')}
+                      </div>
                       ${
-                        state.groups.length
-                          ? `<div class="check-grid">${state.groups
-                              .map(
-                                (g: Named) =>
-                                  `<label class="check-item"><input type="checkbox" data-watch-chat="${e(g.id)}" data-rule="${e(rule.id)}" ${rule.chatIds.includes(g.id) ? 'checked' : ''}><span>${e(g.name)}</span></label>`
-                              )
+                        rule.chatIds.length
+                          ? `<div class="chip-list">${rule.chatIds
+                              .map((cid) => {
+                                const hit = groups.find((g) => g.id === cid)
+                                const titleText = hit ? hit.name : unknownChatLabel(cid)
+                                return `<span class="chip${hit ? '' : ' warn'}" title="${e(cid)}"><span>${e(titleText)}</span><button type="button" class="chip-x" data-act="removeWatchChat" data-rule="${e(rule.id)}" data-value="${e(cid)}" aria-label="移除 ${e(titleText)}">×</button></span>`
+                              })
                               .join('')}</div>`
                           : ''
+                      }
+                      ${
+                        groups.length
+                          ? `<input type="search" class="picker-search" data-watch-chat-search="${e(rule.id)}" value="${e(chatQuery)}" placeholder="搜索群聊名称…" aria-label="搜索监听群聊">
+                             <div class="check-grid">${
+                               filteredGroups.length
+                                 ? filteredGroups
+                                     .map(
+                                       (g) =>
+                                         `<label class="check-item"><input type="checkbox" data-watch-chat="${e(g.id)}" data-rule="${e(rule.id)}" ${rule.chatIds.includes(g.id) ? 'checked' : ''}><span>${e(g.name)}</span></label>`
+                                     )
+                                     .join('')
+                                 : '<small>未找到匹配的群聊</small>'
+                             }</div>`
+                          : `<div class="picker-empty">
+                               <small>尚未读取已加入的群聊，请点击「读取群聊」后勾选。</small>
+                               ${button('groups', ICONS.refresh + '读取群聊', 'sm')}
+                             </div>`
                       }
                     </div>
 
@@ -1011,20 +1174,66 @@ function autoWatchSection(f: Feature) {
 
                     ${
                       rule.senderMode !== 'any_external_bot'
-                        ? `<div class="stack" style="gap: 6px;">
-                            <label class="field">指定发送者 ID 列表（支持普通成员与外部机器人 ID，逗号或换行分隔）
-                              <textarea rows="2" data-watch-list="senderIds" data-rule="${e(rule.id)}" placeholder="输入 open_id、user_id 或机器人应用 ID，多个用逗号或换行分隔">${e(rule.senderIds.join('\n'))}</textarea>
-                            </label>
+                        ? `<div class="watch-picker">
+                            <span class="picker-label">指定人员与外部机器人</span>
                             ${
-                              state.people.length
-                                ? `<div class="check-grid">${state.people
-                                    .map(
-                                      (p: Named) =>
-                                        `<label class="check-item"><input type="checkbox" data-watch-sender="${e(p.id)}" data-rule="${e(rule.id)}" ${rule.senderIds.includes(p.id) ? 'checked' : ''}><span>${e(p.name)}</span></label>`
-                                    )
+                              rule.senderIds.length
+                                ? `<div class="chip-list">${rule.senderIds
+                                    .map((sid) => {
+                                      const hit = people.find((p) => p.id === sid)
+                                      const labelText = hit ? hit.name : unknownSenderLabel(sid)
+                                      const badge =
+                                        hit?.kind === 'bot'
+                                          ? '<span class="tag bot-tag">机器人</span>'
+                                          : hit
+                                            ? '<span class="tag muted">成员</span>'
+                                            : '<span class="tag warn">未知</span>'
+                                      return `<span class="chip${hit ? '' : ' warn'}" title="${e(sid)}">${badge}<span>${e(labelText)}</span><button type="button" class="chip-x" data-act="removeWatchSender" data-rule="${e(rule.id)}" data-value="${e(sid)}" aria-label="移除 ${e(labelText)}">×</button></span>`
+                                    })
                                     .join('')}</div>`
                                 : ''
                             }
+                            <div class="line nowrap">
+                              <select class="grow" data-watch-room="${e(rule.id)}" aria-label="选择群聊以读取成员与机器人">
+                                ${
+                                  groups.length
+                                    ? groups
+                                        .map((g) =>
+                                          option(
+                                            g.id,
+                                            rule.chatIds.includes(g.id) ? g.name + '（已勾选）' : g.name,
+                                            watchRoom
+                                          )
+                                        )
+                                        .join('')
+                                    : option('', '请先读取群聊…', '')
+                                }
+                              </select>
+                              ${button('watchMembers', '读取成员与机器人', 'sm', rule.id, watchRoom ? '' : 'disabled')}
+                            </div>
+                            ${state.botScanWarning ? `<small class="warn">${e(state.botScanWarning)}</small>` : ''}
+                            ${
+                              sortedSenders.length
+                                ? `<input type="search" class="picker-search" data-watch-sender-search="${e(rule.id)}" value="${e(senderQuery)}" placeholder="搜索成员或机器人名称…" aria-label="搜索成员或机器人">
+                                   <div class="check-grid">${
+                                     filteredSenders.length
+                                       ? filteredSenders
+                                           .map(
+                                             (p) =>
+                                               `<label class="check-item"><input type="checkbox" data-watch-sender="${e(p.id)}" data-rule="${e(rule.id)}" ${rule.senderIds.includes(p.id) ? 'checked' : ''}><span class="check-item-name">${e(p.name)}</span><span class="tag ${p.kind === 'bot' ? 'bot-tag' : 'muted'}">${p.kind === 'bot' ? '机器人' : '成员'}</span></label>`
+                                           )
+                                           .join('')
+                                       : '<small>未找到匹配的成员或机器人</small>'
+                                   }</div>`
+                                : `<small>选择群聊并点击「读取成员与机器人」，即可直接勾选普通成员与近期发言过的外部机器人（已自动排除己方机器人）。</small>`
+                            }
+                            <details class="subtle-fold watch-manual-fold" id="watch-manual-${e(rule.id)}">
+                              <summary>手动添加单个 ID（可选）</summary>
+                              <div class="line nowrap" style="margin-top: 6px;">
+                                <input type="text" class="grow" id="watch-manual-input-${e(rule.id)}" placeholder="输入单个成员或未发言外部机器人的 ID" aria-label="手动输入单个发送者 ID">
+                                ${button('addManualWatchSender', '添加', 'sm', rule.id)}
+                              </div>
+                            </details>
                           </div>`
                         : `<small>将监听所选群内任意外部机器人发送的消息，并自动排除己方及 Feishu Hub 管理的全部机器人。</small>`
                     }
@@ -1045,7 +1254,7 @@ function autoWatchSection(f: Feature) {
                       <label class="field">同指纹冷却时间（分钟，0–1440）
                         <input type="number" min="0" max="1440" step="1" data-watch-num="cooldownMin" data-rule="${e(rule.id)}" value="${rule.cooldownMin}">
                       </label>
-                      <label class="field">单群并发自动会话上限（1–20）
+                      <label class="field">单群并发监听会话上限（1–20）
                         <input type="number" min="1" max="20" step="1" data-watch-num="maxConcurrent" data-rule="${e(rule.id)}" value="${rule.maxConcurrent}">
                       </label>
                       <label class="field">单群每小时触发上限（1–200）
@@ -1073,11 +1282,11 @@ function autoWatchSection(f: Feature) {
                       </div>
                       <div class="setting-main">
                         <div class="setting-copy">
-                          <strong>Needs you 定向推送主人私聊</strong>
-                          <small>该规则触发的群会话产生待确认卡片时，仅发至已配对主人私聊，不发到公开群</small>
+                          <strong>群内待确认卡片仅私发给主人</strong>
+                          <small>该规则触发的群会话产生待确认卡片时，仅私发给已配对主人，不发到公开群</small>
                         </div>
                         <div class="setting-ctrl">
-                          ${switchEl(rule.needsYouToOwnerDm, `data-watch-bool="needsYouToOwnerDm" data-rule="${e(rule.id)}"`, true, 'Needs you 定向推送主人私聊')}
+                          ${switchEl(rule.needsYouToOwnerDm, `data-watch-bool="needsYouToOwnerDm" data-rule="${e(rule.id)}"`, true, '群内待确认卡片仅私发给主人')}
                         </div>
                       </div>
                     </div>
@@ -1087,11 +1296,11 @@ function autoWatchSection(f: Feature) {
           </div>`
         })
         .join('')
-    : `<div class="empty-row">暂未配置自动关注规则（默认关闭）。点击右上角「添加规则」即可为指定群配置免 @ 监听与防风暴策略。</div>`
+    : `<div class="empty-row">暂未配置群消息监听规则（默认关闭）。点击右上角「添加规则」即可为指定群配置免@监听与防风暴策略。</div>`
 
   return `<section class="group" id="auto-watch-section">
     <div class="group-head">
-      <span class="group-title">群内自动关注（免 @ 监听）</span>
+      <span class="group-title">群消息监听（免@监听）</span>
       ${button('addWatchRule', ICONS.plus + '添加规则', 'ghost sm')}
     </div>
     <div class="card">
@@ -1371,7 +1580,22 @@ async function change(el: HTMLInputElement) {
     return
   }
 
-  const { r, f, list, id, rule: ruleId, watchField, watchList, watchLines, watchNum, watchBool, watchChat, watchSender } = el.dataset
+  if (el.dataset.watchChatSearch) {
+    watchChatSearch[el.dataset.watchChatSearch] = el.value
+    render()
+    return
+  }
+  if (el.dataset.watchSenderSearch) {
+    watchSenderSearch[el.dataset.watchSenderSearch] = el.value
+    render()
+    return
+  }
+  if (el.dataset.watchRoom) {
+    watchRoomByRule[el.dataset.watchRoom] = el.value
+    return
+  }
+
+  const { r, f, list, id, rule: ruleId, watchField, watchLines, watchNum, watchBool, watchChat, watchSender } = el.dataset
   const v: any = el.type === 'checkbox' ? el.checked : el.type === 'range' ? Number(el.value) : el.value
   const feat = current()
 
@@ -1384,11 +1608,6 @@ async function change(el: HTMLInputElement) {
       mark()
       if (el.tagName === 'TEXTAREA' || el.type === 'text') return
       render()
-      return
-    }
-    if (watchList) {
-      ;(targetRule as any)[watchList] = splitTokens(String(v))
-      mark()
       return
     }
     if (watchLines) {
@@ -1472,6 +1691,23 @@ async function change(el: HTMLInputElement) {
       }
       render()
       return
+    case 'memberAccessMode':
+      if (feat && MEMBER_ACCESS_MODES.some((m) => m.id === v)) {
+        feat.memberAccessMode = v as MemberAccessMode
+        mark()
+        render()
+      }
+      return
+    case 'groupConfirmMode':
+      if (feat && GROUP_CONFIRM_MODES.some((m) => m.id === v)) {
+        const mode = v as GroupConfirmMode
+        feat.groupConfirmMode = mode
+        feat.delegate = mode === 'group_authorized'
+        feat.needsYouToOwnerDm = mode === 'owner_dm'
+        mark()
+        render()
+      }
+      return
     case 'fallback':
       draft.fallback = v ? selected : ''
       mark()
@@ -1479,12 +1715,16 @@ async function change(el: HTMLInputElement) {
     default:
       if (!r && !f && !list) return
   }
-  if (el.tagName === 'TEXTAREA' || el.type === 'text') return
+  if (el.tagName === 'TEXTAREA' || el.type === 'text' || el.type === 'search') return
   render()
 }
 
 const typing = (el: HTMLInputElement) =>
-  el.type === 'text' || el.type === 'number' || el.type === 'range' || el.tagName === 'TEXTAREA'
+  el.type === 'text' ||
+  el.type === 'search' ||
+  el.type === 'number' ||
+  el.type === 'range' ||
+  el.tagName === 'TEXTAREA'
 for (const event of ['change', 'input'])
   app.addEventListener(event, (ev) => {
     const el = ev.target as HTMLInputElement
@@ -1545,15 +1785,15 @@ async function save() {
     }
     for (const rule of f.autoWatch || []) {
       if (!rule.name.trim()) {
-        notice('请填写自动关注规则的名称')
+        notice('请填写群消息监听规则的名称')
         return
       }
       if (rule.enabled && !rule.chatIds.length) {
-        notice('请为已启用的自动关注规则「' + rule.name + '」配置至少一个监听群 ID')
+        notice('请为已启用的群消息监听规则「' + rule.name + '」勾选至少一个监听群')
         return
       }
       if (rule.enabled && rule.senderMode === 'specific_senders' && !rule.senderIds.length) {
-        notice('规则「' + rule.name + '」已设为仅指定发送者，请至少填写一个发送者 ID')
+        notice('规则「' + rule.name + '」已设为仅指定人员或机器人，请至少勾选或添加一个发送者')
         return
       }
     }
@@ -1575,7 +1815,7 @@ async function save() {
   notice('已保存「' + appName() + '」的修改')
 }
 
-async function act(a: string, v: string) {
+async function act(a: string, v: string, ruleRef = '') {
   switch (a) {
     case 'switch':
       return switchTo(v)
@@ -1607,6 +1847,9 @@ async function act(a: string, v: string) {
     case 'back':
       selected = ''
       expandedWatchRule = ''
+      watchChatSearch = {}
+      watchSenderSearch = {}
+      watchRoomByRule = {}
       chats = []
       chatsBot = ''
       render(true)
@@ -1614,6 +1857,9 @@ async function act(a: string, v: string) {
     case 'edit':
       selected = v
       expandedWatchRule = ''
+      watchChatSearch = {}
+      watchSenderSearch = {}
+      watchRoomByRule = {}
       botGroupScopeMode = current()?.groups.length ? 'selected' : 'all'
       chats = []
       chatsBot = ''
@@ -1634,7 +1880,7 @@ async function act(a: string, v: string) {
         )
       f.autoWatch.push({
         id: rid,
-        name: '群关注规则 ' + (f.autoWatch.length + 1),
+        name: '群消息监听规则 ' + (f.autoWatch.length + 1),
         enabled: false,
         chatIds: [],
         senderMode: 'specific_or_external_bot',
@@ -1664,11 +1910,68 @@ async function act(a: string, v: string) {
       if (!f || !f.autoWatch) return
       const target = f.autoWatch.find((r) => r.id === v)
       if (!target) return
-      if (!(await confirmAction('删除自动关注规则「' + target.name + '」？'))) return
+      if (!(await confirmAction('删除群消息监听规则「' + target.name + '」？'))) return
       f.autoWatch = f.autoWatch.filter((r) => r.id !== v)
       if (expandedWatchRule === v) expandedWatchRule = ''
+      delete watchChatSearch[v]
+      delete watchSenderSearch[v]
+      delete watchRoomByRule[v]
       mark()
       render()
+      return
+    }
+    case 'removeWatchChat': {
+      const f = current()
+      const target = f?.autoWatch?.find((r) => r.id === ruleRef)
+      if (!target) return
+      target.chatIds = target.chatIds.filter((cid) => cid !== v)
+      mark()
+      render()
+      return
+    }
+    case 'removeWatchSender': {
+      const f = current()
+      const target = f?.autoWatch?.find((r) => r.id === ruleRef)
+      if (!target) return
+      target.senderIds = target.senderIds.filter((sid) => sid !== v)
+      mark()
+      render()
+      return
+    }
+    case 'watchMembers': {
+      const f = current()
+      const target = f?.autoWatch?.find((r) => r.id === v)
+      const targetRoom = target ? resolveWatchRoom(target) : ''
+      if (!targetRoom) {
+        notice('请先读取并选择一个群聊')
+        return
+      }
+      watchRoomByRule[v] = targetRoom
+      update(await bridge('members', { room: targetRoom, includeBots: true }))
+      notice('已读取群内成员与外部机器人')
+      break
+    }
+    case 'addManualWatchSender': {
+      const f = current()
+      const target = f?.autoWatch?.find((r) => r.id === v)
+      if (!target) return
+      const input = document.getElementById('watch-manual-input-' + v) as HTMLInputElement | null
+      const raw = (input?.value || '').trim()
+      if (!raw) {
+        notice('请输入单个成员或外部机器人的 ID')
+        return
+      }
+      if (/[\s,，;；]/.test(raw) || !/^[\w:.~-]+$/.test(raw)) {
+        notice('请一次仅输入单个有效 ID（不含空格或逗号）')
+        return
+      }
+      if (!target.senderIds.includes(raw)) {
+        target.senderIds.push(raw)
+        mark()
+      }
+      if (input) input.value = ''
+      render()
+      notice('已添加到发送者列表')
       return
     }
     case 'add': {
@@ -1695,6 +1998,8 @@ async function act(a: string, v: string) {
         public: true,
         dm: true,
         groupAt: true,
+        memberAccessMode: 'owner_and_group_members',
+        groupConfirmMode: 'group_owner_and_requester',
         delegate: false,
         needsYouToOwnerDm: false,
         autoWatch: [],
@@ -1943,7 +2248,7 @@ app.onclick = async (ev) => {
   if (!b || b.disabled || busy) return
   busy = true
   try {
-    const p = act(b.dataset.act!, b.dataset.value || '')
+    const p = act(b.dataset.act!, b.dataset.value || '', b.dataset.rule || '')
     app.inert = true
     await p
   } catch (err) {

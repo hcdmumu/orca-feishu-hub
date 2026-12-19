@@ -1,4 +1,12 @@
-import { hash, type AutoWatchRule, type Feature, type Incoming, type State, type Topic } from './model'
+import {
+  effectiveGroupConfirmMode,
+  hash,
+  type AutoWatchRule,
+  type Feature,
+  type Incoming,
+  type State,
+  type Topic
+} from './model'
 
 export type CooldownEntry = {
   until: number
@@ -248,12 +256,13 @@ export function shouldRedirectNeedsYouToOwnerDm(s: State, t: Topic): boolean {
   if (t.dm || !s.identity.owner) return false
   const f = s.rules.features.find((x) => x.key === t.key && x.bot === t.bot)
   if (!f) return !!t.needsYouToOwnerDm
+  const botOwnerDm = effectiveGroupConfirmMode(f) === 'owner_dm'
   if (t.autoWatchRuleId) {
     const rule = f.autoWatch?.find((r) => r.id === t.autoWatchRuleId)
-    if (rule) return rule.needsYouToOwnerDm || f.needsYouToOwnerDm
-    return !!t.needsYouToOwnerDm || f.needsYouToOwnerDm
+    if (rule) return rule.needsYouToOwnerDm || botOwnerDm
+    return !!t.needsYouToOwnerDm || botOwnerDm
   }
-  return !!f.needsYouToOwnerDm || !!t.needsYouToOwnerDm
+  return botOwnerDm || !!t.needsYouToOwnerDm
 }
 
 export function isLowNoiseAllowed(s: State, t: Topic): boolean {

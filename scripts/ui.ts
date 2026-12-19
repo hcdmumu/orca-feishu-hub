@@ -47,14 +47,18 @@ s.rules.features[0].mode = '流式卡片'
 s.rules.features[0].dm = true
 s.rules.features[0].groupAt = true
 s.rules.features[0].groups = ['project']
+s.rules.features[0].memberAccessMode = 'owner_and_group_members'
 s.rules.features[0].members = ['colleague']
+s.rules.features[0].groupConfirmMode = 'group_authorized'
 s.rules.features[0].delegate = true
 s.rules.features[1].alias = 'plan'
 s.rules.features[1].mode = '分步折叠'
 s.rules.features[1].dm = false
 s.rules.features[1].groupAt = true
 s.rules.features[1].groups = ['project']
+s.rules.features[1].memberAccessMode = 'owner_only'
 s.rules.features[1].members = []
+s.rules.features[1].groupConfirmMode = 'group_owner_and_requester'
 s.rules.features[1].delegate = false
 s.grants = scopes.filter((v) => !['cardkit:card:write', 'im:resource'].includes(v))
 
@@ -150,8 +154,15 @@ const controller = new Controller(host, panelBot as unknown as NativeBots, {
             ]
           : [
               { id: 'project', name: '产品测试群' },
-              { id: 'design', name: '设计协作群' }
-            ]
+              { id: 'design', name: '设计协作群' },
+              { id: 'ops-alert', name: '线上监控告警群' }
+            ],
+      listRoomBots: async () => ({
+        bots: [
+          { id: 'ext-alert-bot', name: '告警机器人', kind: 'bot' as const },
+          { id: 'ext-ci-bot', name: '发布通知机器人', kind: 'bot' as const }
+        ]
+      })
     }) as any,
   register: async (signal, ready) => {
     ready('https://example.invalid/offline', Date.now() + 120000)
