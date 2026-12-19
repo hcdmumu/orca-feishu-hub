@@ -4,6 +4,7 @@ import {
   type AutoWatchRule,
   type Feature,
   type Incoming,
+  type Named,
   type State,
   type Topic
 } from './model'
@@ -136,13 +137,24 @@ export function isExternalBotMessage(m: Incoming, managedIds: ReadonlySet<string
 export function matchesSender(
   m: Incoming,
   rule: AutoWatchRule,
-  managedIds: ReadonlySet<string>
+  managedIds: ReadonlySet<string>,
+  knownIdentities: readonly Named[] = []
 ): boolean {
   // Non-disableable anti-loop redline: never trigger on self or any Feishu Hub managed bot.
   if (isManagedSelfMessage(m, managedIds)) return false
   const ids = extractSenderIdentifiers(m)
-  const hitSpecific =
-    rule.senderIds.length > 0 && ids.some((id) => rule.senderIds.includes(id))
+  const targetIds = new Set(rule.senderIds)
+  if (targetIds.size > 0 && knownIdentities.length > 0) {
+    for (const entry of knownIdentities) {
+      const aliases = [entry.id, entry.openId, entry.appId].filter(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0
+      )
+      if (aliases.some((a) => targetIds.has(a))) {
+        for (const a of aliases) targetIds.add(a)
+      }
+    }
+  }
+  const hitSpecific = targetIds.size > 0 && ids.some((id) => targetIds.has(id))
   const hitExternalBot = isExternalBotMessage(m, managedIds)
   switch (rule.senderMode) {
     case 'specific_senders':
@@ -175,12 +187,13 @@ export function matchAutoWatchRule(
 ): { feature: Feature; rule: AutoWatchRule } | undefined {
   if (m.dm || !m.room) return undefined
   if (isManagedSelfMessage(m, managedIds)) return undefined
+  const knownIdentities = s.directory?.people || []
   for (const feature of s.rules.features) {
     if (!feature.enabled || !feature.autoWatch?.length) continue
     for (const rule of feature.autoWatch) {
       if (!rule.enabled) continue
       if (!rule.chatIds.includes(m.room)) continue
-      if (!matchesSender(m, rule, managedIds)) continue
+      if (!matchesSender(m, rule, managedIds, knownIdentities)) continue
       if (!matchesContent(m, rule)) continue
       return { feature, rule }
     }

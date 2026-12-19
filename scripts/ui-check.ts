@@ -66,7 +66,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.4/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.5/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -99,7 +99,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.4', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.5', { recursive: true })
   const url = await ready
   page = (await command('tab', 'create', '--url', url + '/')).browserPageId
   assert(page)
@@ -260,24 +260,60 @@ try {
   await theme('light')
   await shot('12-editor-fold-bind-1080-light', '复用固定会话')
 
-  // Verify 群消息监听（免@监听）section:
-  // - NO im:message.group_msg permission hint copy
-  // - 监听群聊 has ONLY checkbox list (NO group chips, NO search input)
-  // - NO 手动添加单个 ID（可选）fold
-  // - 读取成员与机器人 works directly on default group and shows clear inline feedback
+  // Verify 群消息监听（免@监听）section (v2.6.0-rc.5 layered card + left-indent alignment):
+  // - 5 primary fields visible at top level: 规则名称 / 监听群聊 / 监听人员范围 / 包含关键词 / 正则 / 场景附加提示词
+  // - Expanded body left edge strictly aligned with header rule title text (群消息监听规则 1)
+  // - 防刷屏与高级过滤（高级） <details> collapsed by default & expandable on click
+  // - Single checked group hides duplicate room dropdown & shows 选择监听对象（群名） + 读取成员与机器人
+  // - Multi-group selection shows room dropdown
+  // - Collapse/expand toggle hides/shows rule body cleanly
   await size(582, 860)
   await theme('dark')
   await wait('群消息监听（免@监听）')
   await act('addWatchRule')
   await wait('监听群聊')
-  await wait('发送者匹配模式')
-  await wait('读取成员与机器人')
+  await wait('监听人员范围')
+  await wait('包含关键词 / 正则')
+  await wait('场景附加提示词')
+  await wait('防刷屏与高级过滤（高级）')
   assert.equal(
     await evaluate(
-      'document.body.innerText.includes("自动忽略本插件内已绑定的机器人回复，防止互相触发循环（不影响监听群内其他告警/通知机器人）") && Array.from(document.querySelectorAll(\'select[data-watch-field="senderMode"] option\')).some(o => o.textContent.trim() === "群内任意外部机器人（不含本插件内已绑定机器人）") && document.querySelector(\'input[data-watch-num="maxPerHour"]\')?.value === "60"'
+      `(()=>{
+        const title = document.querySelector('.watch-rule-copy strong');
+        const body = document.querySelector('.watch-rule-body');
+        const firstField = body?.firstElementChild;
+        if (!title || !body || !firstField) return false;
+        const diff = Math.abs(firstField.getBoundingClientRect().left - title.getBoundingClientRect().left);
+        return diff <= 1.5;
+      })()`
     ),
     true,
-    'Auto-watch rule must default maxPerHour to 60 and show clear anti-loop copy without 己方'
+    'Expanded rule body left edge must strictly align with header rule title text (<= 1.5px)'
+  )
+  assert.equal(
+    await evaluate(
+      `(()=>{
+        const body = document.querySelector('.watch-rule-body');
+        const adv = document.querySelector('details.watch-advanced');
+        const inc = document.querySelector('textarea[data-watch-lines="includePatterns"]');
+        const prompt = document.querySelector('textarea[data-watch-field="instructionPrompt"]');
+        if (!body || !adv || !inc || !prompt) return false;
+        if (adv.open) return false;
+        if (adv.contains(inc) || adv.contains(prompt)) return false;
+        const incRect = inc.getBoundingClientRect();
+        const promptRect = prompt.getBoundingClientRect();
+        return incRect.height > 20 && promptRect.height > 20 && !document.body.innerText.includes('发送者匹配模式') && !document.body.innerText.includes('场景附加指令');
+      })()`
+    ),
+    true,
+    '包含关键词 / 正则 & 场景附加提示词 must be visible at primary level while 防刷屏与高级过滤（高级） starts collapsed'
+  )
+  assert.equal(
+    await evaluate(
+      'document.body.innerText.includes("自动忽略本插件内已绑定的机器人回复，防止互相触发循环（不影响监听群内其他告警/通知机器人）") && Array.from(document.querySelectorAll(\'select[data-watch-field="senderMode"] option\')).map(o => o.textContent.trim()).join("|") === "群内任意外部机器人|仅指定人员或机器人|指定人员 + 任意外部机器人" && document.querySelector(\'input[data-watch-num="maxPerHour"]\')?.value === "60" && document.querySelector("[data-watch-advanced-summary]")?.textContent?.includes("防抖 30s · 冷却 20m · 并发 2 · 60/时")'
+    ),
+    true,
+    'Auto-watch rule must expose renamed 监听人员范围 options, default maxPerHour=60, and live advanced summary'
   )
   assert.equal(
     await evaluate(
@@ -286,11 +322,26 @@ try {
     true,
     'Auto-watch section must omit im:message.group_msg hint, watch-chat chips/search, and manual single-ID entry'
   )
+  // Check 1 group -> duplicate room select disappears, replaced by 选择监听对象（线上监控告警群） + 读取成员与机器人
   await click('input[data-watch-chat="ops-alert"]')
   assert.equal(
-    await evaluate('!document.querySelector("[data-watch-chats-picker] .chip")'),
+    await evaluate(
+      '!document.querySelector("[data-watch-chats-picker] .chip") && !document.querySelector("select[data-watch-room]") && document.body.innerText.includes("选择监听对象（线上监控告警群）")'
+    ),
     true,
-    'Checking a watch group must NOT render chip tags above the group checkbox list'
+    'Checking a single watch group must hide duplicate room select and show 选择监听对象（线上监控告警群）'
+  )
+  // Check a 2nd group -> room select reappears for choosing which group to fetch from; then uncheck 2nd group
+  await click('input[data-watch-chat="project"]')
+  assert.equal(
+    await evaluate('!!document.querySelector("select[data-watch-room]")'),
+    true,
+    'Checking multiple watch groups must show room select dropdown'
+  )
+  await click('input[data-watch-chat="project"]')
+  assert.equal(
+    await evaluate('!document.querySelector("select[data-watch-room]") && document.body.innerText.includes("选择监听对象（线上监控告警群）")'),
+    true
   )
   await act('watchMembers')
   await wait('已从「线上监控告警群」读取到 2 位成员、2 个外部机器人（已自动排除本插件内已绑定的机器人）。')
@@ -306,15 +357,52 @@ try {
     true,
     'Selected member and external bot chips with badges must render cleanly (without group chips)'
   )
-  await shot('12b-editor-watch-582-dark', '群消息监听（免@监听）')
+  await shot('12b-editor-watch-582-dark', '防刷屏与高级过滤（高级）')
   await theme('light')
   await shot('12c-editor-watch-582-light', '告警机器人')
+
+  // Click 防刷屏与高级过滤（高级） to verify expand & non-clipping of advanced fields
+  await theme('dark')
+  await click('details.watch-advanced > summary')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("details.watch-advanced")?.open === true && document.querySelector("textarea[data-watch-lines=\\"excludePatterns\\"]").getBoundingClientRect().height > 20'
+    ),
+    true,
+    'Clicking 防刷屏与高级过滤（高级） must expand and reveal advanced fields'
+  )
+  await assertNotClipped('details.watch-advanced')
+  await shot('12f-editor-watch-adv-582-dark', '排除关键词 / 正则')
+
   await size(1080, 900)
   await theme('dark')
+  assert.equal(
+    await evaluate(
+      'Math.abs(document.querySelector(".watch-rule-body").firstElementChild.getBoundingClientRect().left - document.querySelector(".watch-rule-copy strong").getBoundingClientRect().left) <= 1.5'
+    ),
+    true,
+    'Expanded rule body must remain left-aligned with title text at 1080px'
+  )
   await shot('12d-editor-watch-1080-dark', '读取成员与机器人')
   await size(390, 820)
   await theme('dark')
+  await assertNotClipped('details.watch-advanced')
   await shot('12e-editor-watch-390-dark', '群消息监听（免@监听）')
+
+  // Test collapsing and re-expanding rule card via header toggle
+  await size(582, 860)
+  await click('.watch-expand-btn')
+  assert.equal(
+    await evaluate('!document.querySelector(".watch-rule-body")'),
+    true,
+    'Clicking 收起 must collapse rule body'
+  )
+  await click('.watch-expand-btn')
+  assert.equal(
+    await evaluate('!!document.querySelector(".watch-rule-body")'),
+    true,
+    'Clicking 展开 must re-expand rule body'
+  )
 
   // Save editor changes & verify persistence across reload
   await size(582, 860)
@@ -393,7 +481,7 @@ try {
   await shot('21-empty-582-dark', '添加飞书机器人')
   await theme('light')
   await shot('22-empty-582-light', '添加飞书机器人')
-  console.log('PASS 全部 27 张亮暗色多尺寸视觉验收截图完成')
+  console.log('PASS 全部 28 张亮暗色多尺寸视觉验收截图完成')
 } catch (err) {
   if (page) {
     console.error(

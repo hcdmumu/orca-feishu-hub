@@ -152,7 +152,13 @@ export type Identity = {
   name: string
   avatar?: string
 }
-export type Named = { id: string; name: string; kind?: 'user' | 'bot' }
+export type Named = {
+  id: string
+  name: string
+  kind?: 'user' | 'bot'
+  openId?: string
+  appId?: string
+}
 export type Chat = Named & {
   home: boolean
   closed: boolean

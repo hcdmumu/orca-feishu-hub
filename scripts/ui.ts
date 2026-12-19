@@ -174,8 +174,20 @@ const controller = new Controller(host, panelBot as unknown as NativeBots, {
           ? { bots: [] }
           : {
               bots: [
-                { id: 'ext-alert-bot', name: '告警机器人', kind: 'bot' as const },
-                { id: 'ext-ci-bot', name: '发布通知机器人', kind: 'bot' as const }
+                {
+                  id: 'ext-alert-bot',
+                  openId: 'ext-alert-bot',
+                  appId: 'app-alert-bot',
+                  name: '告警机器人',
+                  kind: 'bot' as const
+                },
+                {
+                  id: 'ext-ci-bot',
+                  openId: 'ext-ci-bot',
+                  appId: 'app-ci-bot',
+                  name: '发布通知机器人',
+                  kind: 'bot' as const
+                }
               ]
             }
     }) as any,

@@ -402,6 +402,7 @@ export function message(
     a.sender_id?.user_id,
     a.sender_id?.union_id,
     a.sender_id?.app_id,
+    a.open_id,
     a.id,
     a.app_id
   ]
@@ -411,6 +412,7 @@ export function message(
   const actor = isUser
     ? a.sender_id.open_id
     : a.sender_id?.open_id ||
+      a.open_id ||
       a.sender_id?.app_id ||
       a.sender_id?.user_id ||
       a.id ||
@@ -423,9 +425,11 @@ export function message(
   const senderAppId =
     typeof a.sender_id?.app_id === 'string' && a.sender_id.app_id.trim()
       ? a.sender_id.app_id.trim()
-      : !isUser && typeof (a.app_id || a.id) === 'string' && String(a.app_id || a.id).trim()
-        ? String(a.app_id || a.id).trim()
-        : undefined
+      : typeof a.app_id === 'string' && a.app_id.trim()
+        ? a.app_id.trim()
+        : !isUser && typeof a.id === 'string' && a.id.trim()
+          ? a.id.trim()
+          : undefined
 
   const at = !!m.mentions?.some((x: any) => {
     if (x.id?.open_id !== self || !x.key) return false
@@ -764,7 +768,60 @@ export class Feishu implements Transport {
       return null
     }
   }
+  private async listRoomMembersV2(room: string): Promise<{ users: Named[]; bots: Named[] } | null> {
+    const path = 'im/v1/chats/' + enc(room) + '/members/list?member_id_type=open_id'
+    const users: Named[] = []
+    const bots: Named[] = []
+    let page = ''
+    let firstPage = true
+    do {
+      const { data } = await this.request(path + '&page_size=100' + page)
+      if (firstPage && (!data || (!Array.isArray(data.users) && !Array.isArray(data.bots)))) {
+        return null
+      }
+      firstPage = false
+      for (const x of data?.users || []) {
+        const id = typeof (x?.member_id || x?.open_id) === 'string' ? String(x.member_id || x.open_id).trim() : ''
+        if (!id) continue
+        const cleanName = typeof x?.name === 'string' ? x.name.trim() : ''
+        users.push({ id, name: cleanName || '未命名' })
+      }
+      for (const x of data?.bots || []) {
+        const openId =
+          typeof (x?.member_id || x?.open_id) === 'string'
+            ? String(x.member_id || x.open_id).trim()
+            : ''
+        const appId = typeof x?.app_id === 'string' ? x.app_id.trim() : ''
+        const id = openId || appId
+        if (!id) continue
+        const cleanName = typeof x?.name === 'string' ? x.name.trim() : ''
+        bots.push({
+          id,
+          name: cleanName || '外部机器人',
+          kind: 'bot',
+          ...(openId ? { openId } : {}),
+          ...(appId ? { appId } : {})
+        })
+      }
+      page =
+        data?.has_more && data?.page_token
+          ? '&page_token=' + encodeURIComponent(data.page_token)
+          : ''
+    } while (page && users.length < 2000)
+    return { users, bots }
+  }
   async list(room?: string): Promise<Named[]> {
+    if (room) {
+      try {
+        const v2 = await this.listRoomMembersV2(room)
+        if (v2) {
+          this.appMemberCache.set(room, { at: Date.now(), bots: v2.bots })
+          return v2.users
+        }
+      } catch {
+        // Smoothly degrade to legacy /im/v1/chats/{chat_id}/members when /members/list is unsupported or fails.
+      }
+    }
     const path = room
       ? 'im/v1/chats/' + enc(room) + '/members?member_id_type=open_id'
       : 'im/v1/chats?user_id_type=open_id'
@@ -774,11 +831,30 @@ export class Feishu implements Transport {
     do {
       const { data } = await this.request(path + '&page_size=100' + page)
       for (const x of data?.items || []) {
-        const id = room ? x.member_id || x.open_id : x.chat_id
+        const rawId = room ? x.member_id || x.open_id : x.chat_id
+        const id = typeof rawId === 'string' ? rawId.trim() : ''
         if (!id) continue
         const cleanName = typeof x.name === 'string' ? x.name.trim() : ''
         if (room && x.member_id_type === 'app') {
-          appBots.push({ id, name: cleanName || '外部机器人', kind: 'bot' })
+          const openId =
+            typeof x.open_id === 'string' && x.open_id.trim()
+              ? x.open_id.trim()
+              : id.startsWith('ou_')
+                ? id
+                : undefined
+          const appId =
+            typeof x.app_id === 'string' && x.app_id.trim()
+              ? x.app_id.trim()
+              : id.startsWith('cli_')
+                ? id
+                : undefined
+          appBots.push({
+            id,
+            name: cleanName || '外部机器人',
+            kind: 'bot',
+            ...(openId ? { openId } : {}),
+            ...(appId ? { appId } : {})
+          })
         } else {
           rows.push({ id, name: cleanName || '未命名' })
         }
@@ -800,30 +876,68 @@ export class Feishu implements Transport {
     room: string,
     managedIds: ReadonlySet<string> = new Set()
   ): Promise<{ bots: Named[]; warning?: string }> {
-    const isManaged = (id: string) =>
-      !id || id === this.self || id === this.app || managedIds.has(id)
+    const isManagedId = (id?: string) =>
+      Boolean(id && (id === this.self || id === this.app || managedIds.has(id)))
     const fallbackName = (id: string) =>
       '外部机器人 · ' + (id.length > 6 ? id.slice(-6) : id)
-    const found = new Map<string, Named>()
-    const addBot = (id: string, rawName?: string) => {
-      const cleanId = id.trim()
-      if (!cleanId || isManaged(cleanId)) return
-      const cleanName = (rawName || '').trim()
-      const hasRealName = Boolean(cleanName && cleanName !== '未命名')
-      const prev = found.get(cleanId)
-      if (!prev) {
-        found.set(cleanId, {
-          id: cleanId,
-          name: hasRealName ? cleanName : fallbackName(cleanId),
-          kind: 'bot'
-        })
-      } else if (hasRealName && prev.name.startsWith('外部机器人 · ')) {
-        found.set(cleanId, { id: cleanId, name: cleanName, kind: 'bot' })
+    const bots: Named[] = []
+    const aliasIndex = new Map<string, Named>()
+    const registerAliases = (entry: Named) => {
+      if (entry.id) aliasIndex.set(entry.id, entry)
+      if (entry.openId) aliasIndex.set(entry.openId, entry)
+      if (entry.appId) aliasIndex.set(entry.appId, entry)
+    }
+    const addBot = (candidate: { id?: string; openId?: string; appId?: string; name?: string }) => {
+      const rawId = (candidate.id || '').trim()
+      const cleanOpenId =
+        (candidate.openId || '').trim() || (rawId.startsWith('ou_') ? rawId : '')
+      const cleanAppId =
+        (candidate.appId || '').trim() || (rawId.startsWith('cli_') ? rawId : '')
+      const cleanId = cleanOpenId || rawId || cleanAppId
+      if (!cleanId) return
+      // Exclude any Feishu Hub managed bot by checking open_id, app_id, and primary id.
+      if (isManagedId(cleanId) || isManagedId(cleanOpenId) || isManagedId(cleanAppId)) return
+      const cleanName = (candidate.name || '').trim()
+      const hasRealName = Boolean(cleanName && cleanName !== '未命名' && cleanName !== '外部机器人')
+      const existing =
+        (cleanOpenId ? aliasIndex.get(cleanOpenId) : undefined) ||
+        (cleanAppId ? aliasIndex.get(cleanAppId) : undefined) ||
+        aliasIndex.get(cleanId)
+      if (existing) {
+        if (cleanOpenId && !existing.openId) existing.openId = cleanOpenId
+        if (cleanAppId && !existing.appId) existing.appId = cleanAppId
+        if (
+          hasRealName &&
+          (existing.name === '外部机器人' ||
+            existing.name === '未命名' ||
+            existing.name.startsWith('外部机器人 · '))
+        ) {
+          existing.name = cleanName
+        }
+        registerAliases(existing)
+        return
       }
+      const entry: Named = {
+        id: cleanId,
+        name: hasRealName ? cleanName : fallbackName(cleanId),
+        kind: 'bot',
+        ...(cleanOpenId ? { openId: cleanOpenId } : {}),
+        ...(cleanAppId ? { appId: cleanAppId } : {})
+      }
+      bots.push(entry)
+      registerAliases(entry)
+    }
+    if (!this.appMemberCache.has(room)) {
+      try {
+        const v2 = await this.listRoomMembersV2(room)
+        if (v2) this.appMemberCache.set(room, { at: Date.now(), bots: v2.bots })
+      } catch {}
     }
     const cachedApps = this.appMemberCache.get(room)
     if (cachedApps) {
-      for (const b of cachedApps.bots) addBot(b.id, b.name)
+      for (const b of cachedApps.bots) {
+        addBot({ id: b.id, openId: b.openId, appId: b.appId, name: b.name })
+      }
     }
     let warning: string | undefined
     try {
@@ -841,19 +955,31 @@ export class Feishu implements Transport {
             typeof sender?.sender_type === 'string' ? sender.sender_type.trim().toLowerCase() : ''
           if (!senderType || senderType === 'user') continue
           const rawId = typeof sender?.id === 'string' ? sender.id.trim() : ''
-          const appId = typeof sender?.app_id === 'string' ? sender.app_id.trim() : ''
-          const id = rawId || appId
-          if (!id || isManaged(id) || (appId && isManaged(appId))) continue
+          const openId =
+            typeof sender?.open_id === 'string' && sender.open_id.trim()
+              ? sender.open_id.trim()
+              : sender?.id_type === 'open_id' && rawId
+                ? rawId
+                : undefined
+          const appId =
+            typeof sender?.app_id === 'string' && sender.app_id.trim()
+              ? sender.app_id.trim()
+              : sender?.id_type === 'app_id' && rawId
+                ? rawId
+                : undefined
+          const id = openId || rawId || appId || ''
+          if (!id) continue
           const senderName = typeof sender?.name === 'string' ? sender.name.trim() : ''
-          addBot(id, senderName)
+          addBot({ id, openId, appId, name: senderName })
         }
         if (!data?.has_more || !data?.page_token) break
         q.set('page_token', data.page_token)
       }
     } catch {
-      warning = '暂未能扫描群内近期消息中的外部机器人（如需自动发现外部机器人，请授予「读取群聊历史与群消息」权限）'
+      warning =
+        '暂未能扫描群内近期消息中的自定义机器人（如需补全自定义 Webhook 机器人，请授予「读取群聊历史与群消息」权限）'
     }
-    return { bots: [...found.values()], ...(warning ? { warning } : {}) }
+    return { bots, ...(warning ? { warning } : {}) }
   }
   async react(m: Incoming, emoji: string) {
     await this.request('im/v1/messages/' + enc(m.id) + '/reactions', 'POST', {

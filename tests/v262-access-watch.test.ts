@@ -11,7 +11,7 @@ import {
   validate,
   type AutoWatchRule
 } from '../src/model'
-import { matchAutoWatchRule } from '../src/autowatch'
+import { matchAutoWatchRule, matchesSender } from '../src/autowatch'
 import { Feishu, FeishuApiError, message } from '../src/feishu'
 import { Controller } from '../src/worker'
 import { Accounts } from '../src/accounts'
@@ -504,6 +504,16 @@ test('6. 面板源码文案合规核查：去黑话、移除免@权限提示/监
   assert(panelSrc.includes('发在原群 · 同群已授权成员均可确认'))
   assert(panelSrc.includes('仅私发给主人 · 不发到公开群'))
   assert(panelSrc.includes('群消息监听（免@监听）'))
+  assert(panelSrc.includes('监听人员范围'))
+  assert(panelSrc.includes('群内任意外部机器人'))
+  assert(panelSrc.includes('仅指定人员或机器人'))
+  assert(panelSrc.includes('指定人员 + 任意外部机器人'))
+  assert(panelSrc.includes('包含关键词 / 正则'))
+  assert(panelSrc.includes('场景附加提示词'))
+  assert(panelSrc.includes('防刷屏与高级过滤（高级）'))
+  assert(panelSrc.includes('选择监听对象'))
+  assert(!panelSrc.includes('发送者匹配模式'), 'Old label 发送者匹配模式 must be renamed to 监听人员范围')
+  assert(!panelSrc.includes('场景附加指令'), 'Old label 场景附加指令 must be renamed to 场景附加提示词')
   assert(
     panelSrc.includes(
       '无需 @ 机器人即可监听指定群消息；自动忽略本插件内已绑定的机器人回复，防止互相触发循环（不影响监听群内其他告警/通知机器人）。'
@@ -617,6 +627,377 @@ test('7. 读取成员端到端边界：仅含主人的群返回明确 0 可选�
     return new Response(JSON.stringify({ code: 0, data: {} }))
   }) as typeof fetch)
   assert.deepEqual(await emptyClient.list('oc_empty_data'), [])
+
+  await c.shutdown()
+})
+
+test('8. /members/list 返回 users[] 与 bots[]：发现未发言外部应用机器人、双维排除已绑定机器人、与消息扫描合并去重且不混入人类白名单', async () => {
+  const hitUrls: string[] = []
+  const client = new Feishu('cli_self0000000001', 'secret', (async (url: string) => {
+    hitUrls.push(url)
+    if (url.includes('tenant_access_token')) {
+      return new Response(JSON.stringify({ code: 0, tenant_access_token: 'tok', expire: 7200 }))
+    }
+    if (url.includes('/im/v1/chats/oc_silent/members/list')) {
+      if (!url.includes('page_token=')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              users: [
+                { member_id: 'me', name: '主人' },
+                { member_id: 'ou_alice', name: '林小美' }
+              ],
+              bots: [
+                // Silent external app bot that has NEVER spoken in the group
+                { member_id: 'ou_manolo_bot', app_id: 'cli_manolo_app', name: 'Manolo Bot' },
+                // External app bot that ALSO spoke in recent messages (must deduplicate cleanly!)
+                { member_id: 'ou_deploy_bot', app_id: 'cli_deploy_app', name: '发布助手' },
+                // Managed bot matching ONLY by app_id
+                { member_id: 'ou_hub2_unknown', app_id: 'cli_hub_bound_2', name: '插件二号' },
+                // Managed bot matching ONLY by open_id
+                { member_id: 'ou_hub3_self', app_id: 'cli_hub3_unknown', name: '插件三号' },
+                // Self bot
+                { member_id: 'ou_self_bot', app_id: 'cli_self0000000001', name: '自己' }
+              ],
+              has_more: true,
+              page_token: 'p2'
+            }
+          })
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            users: [{ member_id: 'ou_bob', name: '王小明' }],
+            bots: [{ member_id: 'ou_silent_2', app_id: 'cli_silent_2', name: '巡检机器人' }],
+            has_more: false
+          }
+        })
+      )
+    }
+    if (url.includes('/im/v1/messages?')) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            items: [
+              // Same app bot as ou_deploy_bot, reported by app_id without name -> MUST dedupe with bots[]
+              {
+                message_id: 'om_m1',
+                sender: { id: 'cli_deploy_app', id_type: 'app_id', sender_type: 'app' }
+              },
+              // Custom webhook bot not present in bots[] -> MUST be kept as supplement
+              {
+                message_id: 'om_m2',
+                sender: { id: 'cli_webhook_999', id_type: 'app_id', sender_type: 'app', name: 'Webhook 告警' }
+              },
+              // Managed bot speaking -> MUST be filtered out
+              {
+                message_id: 'om_m3',
+                sender: { id: 'cli_hub_bound_2', id_type: 'app_id', sender_type: 'app' }
+              }
+            ],
+            has_more: false
+          }
+        })
+      )
+    }
+    throw new Error('Unexpected URL: ' + url)
+  }) as typeof fetch)
+  client.scopeTo('ou_self_bot')
+
+  // list(room) returns ONLY human users[] (never leaks bots into human whitelist)
+  const humans = await client.list('oc_silent')
+  assert.deepEqual(humans, [
+    { id: 'me', name: '主人' },
+    { id: 'ou_alice', name: '林小美' },
+    { id: 'ou_bob', name: '王小明' }
+  ])
+  assert(
+    hitUrls.some((u) => u.includes('/im/v1/chats/oc_silent/members/list?member_id_type=open_id')),
+    'Must call /members/list first'
+  )
+  assert(
+    !hitUrls.some((u) => u.includes('/im/v1/chats/oc_silent/members?')),
+    'Should not hit legacy /members when /members/list succeeds'
+  )
+
+  const managed = new Set(['cli_self0000000001', 'ou_self_bot', 'cli_hub_bound_2', 'ou_hub3_self'])
+  const { bots, warning } = await client.listRoomBots('oc_silent', managed)
+  assert.equal(warning, undefined)
+  assert.deepEqual(bots, [
+    {
+      id: 'ou_manolo_bot',
+      name: 'Manolo Bot',
+      kind: 'bot',
+      openId: 'ou_manolo_bot',
+      appId: 'cli_manolo_app'
+    },
+    {
+      id: 'ou_deploy_bot',
+      name: '发布助手',
+      kind: 'bot',
+      openId: 'ou_deploy_bot',
+      appId: 'cli_deploy_app'
+    },
+    {
+      id: 'ou_silent_2',
+      name: '巡检机器人',
+      kind: 'bot',
+      openId: 'ou_silent_2',
+      appId: 'cli_silent_2'
+    },
+    {
+      id: 'cli_webhook_999',
+      name: 'Webhook 告警',
+      kind: 'bot',
+      appId: 'cli_webhook_999'
+    }
+  ])
+
+  // Even when /im/v1/messages fails (missing group_msg scope), bots[] from /members/list are still returned!
+  const noMsgClient = new Feishu('cli_self0000000001', 'secret', (async (url: string) => {
+    if (url.includes('tenant_access_token')) {
+      return new Response(JSON.stringify({ code: 0, tenant_access_token: 'tok', expire: 7200 }))
+    }
+    if (url.includes('/im/v1/chats/oc_nomsg/members/list')) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            users: [{ member_id: 'ou_alice', name: '林小美' }],
+            bots: [{ member_id: 'ou_manolo_bot', app_id: 'cli_manolo_app', name: 'Manolo Bot' }],
+            has_more: false
+          }
+        })
+      )
+    }
+    if (url.includes('/im/v1/messages?')) {
+      return new Response(JSON.stringify({ code: 99991672, msg: 'no im:message.group_msg' }))
+    }
+    throw new Error('Unexpected URL: ' + url)
+  }) as typeof fetch)
+  noMsgClient.scopeTo('ou_self_bot')
+  await noMsgClient.list('oc_nomsg')
+  const partial = await noMsgClient.listRoomBots('oc_nomsg', managed)
+  assert.equal(partial.bots.length, 1)
+  assert.equal(partial.bots[0].name, 'Manolo Bot')
+  assert.equal(partial.bots[0].openId, 'ou_manolo_bot')
+  assert.equal(partial.bots[0].appId, 'cli_manolo_app')
+  assert(partial.warning && partial.warning.includes('读取群聊历史与群消息'))
+})
+
+test('9. /members/list 接口不支持或报错时平滑降级回旧 /members 接口', async () => {
+  const hitUrls: string[] = []
+  const client = new Feishu('cli_self0000000001', 'secret', (async (url: string) => {
+    hitUrls.push(url)
+    if (url.includes('tenant_access_token')) {
+      return new Response(JSON.stringify({ code: 0, tenant_access_token: 'tok', expire: 7200 }))
+    }
+    if (url.includes('/im/v1/chats/oc_legacy/members/list')) {
+      return new Response(JSON.stringify({ code: 404, msg: 'not found' }), { status: 404 })
+    }
+    if (url.includes('/im/v1/chats/oc_legacy/members?')) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            items: [
+              { member_id: 'ou_legacy_user', member_id_type: 'open_id', name: '旧接口成员' },
+              { member_id: 'cli_legacy_bot', member_id_type: 'app', name: '旧接口机器人' }
+            ],
+            has_more: false
+          }
+        })
+      )
+    }
+    if (url.includes('/im/v1/messages?')) {
+      return new Response(JSON.stringify({ code: 0, data: { items: [], has_more: false } }))
+    }
+    throw new Error('Unexpected URL: ' + url)
+  }) as typeof fetch)
+
+  const users = await client.list('oc_legacy')
+  assert.deepEqual(users, [{ id: 'ou_legacy_user', name: '旧接口成员' }])
+  assert(hitUrls.some((u) => u.includes('/members/list')))
+  assert(hitUrls.some((u) => u.includes('/members?')))
+
+  const { bots } = await client.listRoomBots('oc_legacy', new Set(['cli_self0000000001']))
+  assert.deepEqual(bots, [
+    { id: 'cli_legacy_bot', name: '旧接口机器人', kind: 'bot', appId: 'cli_legacy_bot' }
+  ])
+})
+
+test('10. 指定发送者匹配同时兼容 open_id 与 app_id，且允许人员范围读取成员不混入外部机器人', async () => {
+  const h = testHost()
+  const accounts = new Accounts(h.host)
+  await accounts.read()
+  const scope = uid()
+  const st = config()
+  st.identity.app = 'cli_hub00000000001'
+  st.identity.self = 'ou_hub_self_1'
+  await accounts.save(scope, st)
+  await h.secrets.set(credentialKey(scope), 'secret-hub-1')
+
+  const botPort = new Bot()
+  const makePlatform = () => ({
+    create: () =>
+      new Feishu('cli_hub00000000001', 'secret-hub-1', (async (url: string) => {
+        if (url.includes('tenant_access_token')) {
+          return new Response(JSON.stringify({ code: 0, tenant_access_token: 'tok', expire: 7200 }))
+        }
+        if (url.includes('/im/v1/chats?')) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: { items: [{ chat_id: 'oc_test_group', name: '测试群' }], has_more: false }
+            })
+          )
+        }
+        if (url.includes('/im/v1/chats/oc_test_group/members/list')) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: {
+                users: [
+                  { member_id: 'me', name: '主人' },
+                  { member_id: 'ou_member_1', name: '测试同事' }
+                ],
+                bots: [
+                  { member_id: 'ou_manolo_bot', app_id: 'cli_manolo_app', name: 'Manolo Bot' },
+                  { member_id: 'ou_hub_self_1', app_id: 'cli_hub00000000001', name: '云帆助手' }
+                ],
+                has_more: false
+              }
+            })
+          )
+        }
+        if (url.includes('/im/v1/messages?')) {
+          return new Response(JSON.stringify({ code: 0, data: { items: [], has_more: false } }))
+        }
+        throw new Error('Unexpected URL: ' + url)
+      }) as typeof fetch),
+    register: async () => {
+      throw new Error('unused')
+    },
+    connect: () => () => {}
+  })
+
+  const c = new Controller(h.host, botPort as any, makePlatform())
+  await c.init()
+  await c.handle('groups', { scope })
+
+  // 10a. 「允许人员范围 → 读取成员」(includeBots omitted): only human members (owner filtered out), NO bots!
+  const humanOnlySnap = await c.handle('members', { scope, room: 'oc_test_group' })
+  assert.deepEqual(humanOnlySnap.people, [{ id: 'ou_member_1', name: '测试同事' }])
+  assert.equal(humanOnlySnap.lastMemberFetch.selectableMembers, 1)
+  assert.equal(humanOnlySnap.lastMemberFetch.selectableBots, 0)
+
+  // 10b. 「读取成员与机器人」(includeBots: true): discovers silent Manolo Bot with openId + appId, excludes self
+  const withBotsSnap = await c.handle('members', { scope, room: 'oc_test_group', includeBots: true })
+  assert.deepEqual(withBotsSnap.people, [
+    { id: 'ou_member_1', name: '测试同事' },
+    {
+      id: 'ou_manolo_bot',
+      name: 'Manolo Bot',
+      kind: 'bot',
+      openId: 'ou_manolo_bot',
+      appId: 'cli_manolo_app'
+    }
+  ])
+
+  // Save watch rule selecting Manolo Bot by its open_id
+  const nextRules = structuredClone(withBotsSnap.rules)
+  nextRules.features[0].autoWatch = [
+    makeWatchRule({
+      id: 'rule_manolo_1',
+      name: '监听 Manolo Bot',
+      chatIds: ['oc_test_group'],
+      senderMode: 'specific_senders',
+      senderIds: ['ou_manolo_bot']
+    })
+  ]
+  await c.handle('save', { scope, revision: withBotsSnap.revision, rules: nextRules })
+
+  // Incoming event carrying ONLY sender_id.open_id -> matches!
+  const evByOpenId = message(
+    {
+      app_id: 'cli_hub00000000001',
+      tenant_key: 'tenant',
+      event_id: 'ev_manolo_open',
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_manolo_bot' } },
+      message: {
+        message_id: 'om_m_open',
+        chat_id: 'oc_test_group',
+        chat_type: 'group',
+        message_type: 'text',
+        create_time: String(Date.now()),
+        content: JSON.stringify({ text: '告警：接口延迟飙升' })
+      }
+    },
+    'ou_hub_self_1',
+    { allowAutoWatch: true }
+  )
+  assert(evByOpenId)
+  assert.equal(matchAutoWatchRule(c.s, evByOpenId, c.managedBotIds())?.rule.id, 'rule_manolo_1')
+
+  // Incoming event carrying ONLY sender_id.app_id (no open_id!) -> STILL matches via directory openId/appId link!
+  const evByAppId = message(
+    {
+      app_id: 'cli_hub00000000001',
+      tenant_key: 'tenant',
+      event_id: 'ev_manolo_app',
+      sender: { sender_type: 'app', sender_id: { app_id: 'cli_manolo_app' } },
+      message: {
+        message_id: 'om_m_app',
+        chat_id: 'oc_test_group',
+        chat_type: 'group',
+        message_type: 'text',
+        create_time: String(Date.now()),
+        content: JSON.stringify({ text: '告警：502 错误增加' })
+      }
+    },
+    'ou_hub_self_1',
+    { allowAutoWatch: true }
+  )
+  assert(evByAppId)
+  assert.equal(matchAutoWatchRule(c.s, evByAppId, c.managedBotIds())?.rule.id, 'rule_manolo_1')
+
+  // Reverse direction: rule saved with legacy app_id -> incoming event with ONLY open_id STILL matches!
+  const legacyRule = makeWatchRule({
+    id: 'rule_legacy_app',
+    chatIds: ['oc_test_group'],
+    senderMode: 'specific_senders',
+    senderIds: ['cli_manolo_app']
+  })
+  assert.equal(
+    matchesSender(evByOpenId, legacyRule, c.managedBotIds(), c.s.directory?.people || []),
+    true
+  )
+
+  // Managed self bot event (by open_id OR app_id) MUST NEVER match!
+  const evSelfApp = message(
+    {
+      app_id: 'cli_hub00000000001',
+      tenant_key: 'tenant',
+      event_id: 'ev_self_app',
+      sender: { sender_type: 'app', sender_id: { app_id: 'cli_hub00000000001' } },
+      message: {
+        message_id: 'om_self',
+        chat_id: 'oc_test_group',
+        chat_type: 'group',
+        message_type: 'text',
+        create_time: String(Date.now()),
+        content: JSON.stringify({ text: '自我回复' })
+      }
+    },
+    'ou_hub_self_1',
+    { allowAutoWatch: true }
+  )
+  assert(evSelfApp)
+  assert.equal(matchAutoWatchRule(c.s, evSelfApp, c.managedBotIds()), undefined)
 
   await c.shutdown()
 })

@@ -31,6 +31,73 @@ type Platform = {
 const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const PAIR_TTL_MS = 30 * 60 * 1000
 
+function namedIds(entry: Named): string[] {
+  return [...new Set([entry.id, entry.openId, entry.appId].filter((v): v is string => Boolean(v && v.trim())))]
+}
+
+function isExcludedNamed(entry: Named, excluded: ReadonlySet<string>): boolean {
+  return namedIds(entry).some((id) => excluded.has(id))
+}
+
+function mergeNamedPeople(
+  existing: readonly Named[],
+  incoming: readonly Named[],
+  excluded: ReadonlySet<string>
+): Named[] {
+  const result: Named[] = []
+  const aliasIndex = new Map<string, number>()
+  const indexEntry = (idx: number, entry: Named) => {
+    for (const id of namedIds(entry)) aliasIndex.set(id, idx)
+  }
+  const upsert = (raw: Named) => {
+    if (!raw?.id || isExcludedNamed(raw, excluded)) return
+    const ids = namedIds(raw)
+    let hitIdx: number | undefined
+    for (const id of ids) {
+      const idx = aliasIndex.get(id)
+      if (idx !== undefined) {
+        hitIdx = idx
+        break
+      }
+    }
+    if (hitIdx === undefined) {
+      const copy: Named = { ...raw }
+      result.push(copy)
+      indexEntry(result.length - 1, copy)
+      return
+    }
+    const prev = result[hitIdx]
+    const nextOpenId = raw.openId || prev.openId
+    const nextAppId = raw.appId || prev.appId
+    const nextKind = raw.kind || prev.kind
+    const rawHasRealName = Boolean(
+      raw.name &&
+        raw.name !== '未命名' &&
+        raw.name !== '外部机器人' &&
+        !raw.name.startsWith('外部机器人 · ')
+    )
+    const prevIsFallback =
+      !prev.name ||
+      prev.name === '未命名' ||
+      prev.name === '外部机器人' ||
+      prev.name.startsWith('外部机器人 · ')
+    const nextName = rawHasRealName || prevIsFallback ? raw.name || prev.name : prev.name
+    const nextId = nextKind === 'bot' && nextOpenId ? nextOpenId : raw.id || prev.id
+    const merged: Named = {
+      id: nextId,
+      name: nextName,
+      ...(nextKind ? { kind: nextKind } : {}),
+      ...(nextOpenId ? { openId: nextOpenId } : {}),
+      ...(nextAppId ? { appId: nextAppId } : {})
+    }
+    result[hitIdx] = merged
+    indexEntry(hitIdx, merged)
+  }
+  for (const v of existing) upsert(v)
+  for (const v of incoming) upsert(v)
+  return result
+}
+
 export function makePairingCode(): string {
   const bytes = randomBytes(6)
   let suffix = ''
@@ -739,7 +806,7 @@ class Robot {
       ])
       s.directory = {
         groups: this.groups.filter((g) => groupIds.has(g.id)),
-        people: this.people.filter((p) => memberIds.has(p.id))
+        people: this.people.filter((p) => namedIds(p).some((id) => memberIds.has(id)))
       }
       s.revision++
       for (const c of Object.values(s.cards)) {
@@ -838,7 +905,7 @@ class Robot {
       ])
       s.directory = {
         groups: this.groups.filter((g) => groupIds.has(g.id)),
-        people: this.people.filter((p) => memberIds.has(p.id))
+        people: this.people.filter((p) => namedIds(p).some((id) => memberIds.has(id)))
       }
       s.revision++
       log(s, '已移除 Bot 绑定：' + target.name)
@@ -1010,33 +1077,33 @@ class Robot {
             })
           }
           const managed = this.owner.managedBotIds()
+          const excluded = new Set<string>(managed)
+          if (this.s.identity.owner) excluded.add(this.s.identity.owner)
+          if (this.s.identity.self) excluded.add(this.s.identity.self)
+          if (this.s.identity.app) excluded.add(this.s.identity.app)
           let botEntries: Named[] = []
           if (x.includeBots) {
             this.botScanWarning = ''
             if (typeof (this.io as any).listRoomBots === 'function') {
               const scanned = await (this.io as any).listRoomBots(targetRoom, managed)
               botEntries = (scanned?.bots || [])
-                .filter((v: Named) => v?.id && !managed.has(v.id))
-                .map((v: Named) => ({ id: v.id, name: v.name || '外部机器人', kind: 'bot' as const }))
+                .filter((v: Named) => v?.id && !isExcludedNamed(v, excluded))
+                .map((v: Named) => ({
+                  id: v.id,
+                  name: v.name || '外部机器人',
+                  kind: 'bot' as const,
+                  ...(v.openId ? { openId: v.openId } : {}),
+                  ...(v.appId ? { appId: v.appId } : {})
+                }))
               if (scanned?.warning) this.botScanWarning = scanned.warning
             }
           }
-          const selectableRoomMembers = members.filter(
-            (v) => v.id !== this.s.identity.owner && v.id !== this.s.identity.self && !managed.has(v.id)
-          )
-          const selectableRoomBots = botEntries.filter(
-            (v) => v.id !== this.s.identity.owner && v.id !== this.s.identity.self && !managed.has(v.id)
-          )
-          const merged = new Map<string, Named>()
-          for (const v of this.people) merged.set(v.id, v)
-          for (const v of [...selectableRoomMembers, ...selectableRoomBots]) {
-            const prev = merged.get(v.id)
-            if (!prev || (v.name && v.name !== '未命名') || (v.kind && !prev.kind)) {
-              merged.set(v.id, { ...prev, ...v })
-            }
-          }
-          this.people = [...merged.values()].filter(
-            (v) => v.id !== this.s.identity.owner && v.id !== this.s.identity.self && !managed.has(v.id)
+          const selectableRoomMembers = members.filter((v) => !isExcludedNamed(v, excluded))
+          const selectableRoomBots = botEntries.filter((v) => !isExcludedNamed(v, excluded))
+          this.people = mergeNamedPeople(
+            this.people,
+            [...selectableRoomMembers, ...selectableRoomBots],
+            excluded
           )
           this.lastMemberFetch = {
             room: targetRoom,
