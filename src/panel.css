@@ -66,7 +66,7 @@ body {
 
 #shell {
   max-width: 760px;
-  padding: 18px 20px 36px;
+  padding: 18px 20px 64px;
   margin: 0 auto;
 }
 
@@ -555,13 +555,24 @@ main {
   background: var(--paper);
   border: 1px solid var(--line);
   border-radius: 12px;
-  overflow: hidden;
+  overflow: visible;
+}
+
+.card > :first-child {
+  border-top-left-radius: 11px;
+  border-top-right-radius: 11px;
+}
+
+.card > :last-child {
+  border-bottom-left-radius: 11px;
+  border-bottom-right-radius: 11px;
 }
 
 .setting-row {
   padding: 13px 16px;
   display: grid;
   gap: 10px;
+  overflow: visible;
 }
 
 .setting-row + .setting-row {
@@ -626,6 +637,52 @@ main {
   padding-left: 29px;
   display: grid;
   gap: 10px;
+  overflow: visible;
+}
+
+.setting-hint {
+  display: block;
+  line-height: 1.55;
+  padding-bottom: 1px;
+  overflow: visible;
+}
+
+.member-feedback {
+  display: block;
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.member-feedback.ok {
+  background: var(--soft-green);
+  border-color: color-mix(in srgb, var(--green) 35%, transparent);
+  color: var(--fg);
+}
+
+.member-feedback.info {
+  background: var(--soft);
+  border-color: color-mix(in srgb, var(--blue) 30%, transparent);
+  color: var(--fg);
+}
+
+.member-feedback.err {
+  background: var(--soft-red);
+  border-color: color-mix(in srgb, var(--red) 40%, transparent);
+  color: var(--red);
+}
+
+.member-feedback.loading {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  color: var(--muted);
 }
 
 /* Bound bot rows */
@@ -1151,17 +1208,6 @@ main {
   min-width: 0;
 }
 
-.watch-manual-fold {
-  border: 1px dashed var(--line);
-  border-radius: 8px;
-  padding: 7px 10px;
-  background: var(--paper);
-}
-
-.watch-manual-fold[open] > summary {
-  margin-bottom: 4px;
-}
-
 #auto-watch-section code {
   font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace);
   font-size: 11.5px;
@@ -1175,9 +1221,10 @@ main {
 .check-grid {
   display: grid;
   gap: 7px;
-  max-height: 180px;
-  overflow: auto;
-  padding: 8px 10px;
+  max-height: 220px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 9px 11px;
   border-radius: 8px;
   background: var(--surface);
   border: 1px solid var(--line);
@@ -1188,6 +1235,8 @@ label.check-item {
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
+  line-height: 1.45;
+  min-height: 22px;
   cursor: pointer;
 }
 
@@ -1399,7 +1448,7 @@ dialog::backdrop {
 
 @media (max-width: 520px) {
   #shell {
-    padding: 14px 12px 28px;
+    padding: 14px 12px 56px;
   }
   .setting-row {
     padding: 12px 13px;

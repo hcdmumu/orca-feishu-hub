@@ -136,7 +136,7 @@ const resolveMemberMode = (f: Feature): MemberAccessMode => {
   ) {
     return f.memberAccessMode
   }
-  return f.members.length ? 'selected' : 'owner_only'
+  return f.members.length ? 'selected' : 'owner_and_group_members'
 }
 
 const resolveConfirmMode = (f: Feature): GroupConfirmMode => {
@@ -254,10 +254,15 @@ let qr: HTMLCanvasElement | undefined
 let selectedPermGroups = new Set<string>(defaultScopeGroupIds)
 let copiedTag = ''
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
+type MemberFeedback = { tone: 'ok' | 'info' | 'err'; text: string }
+
 let expandedWatchRule = ''
-let watchChatSearch: Record<string, string> = {}
 let watchSenderSearch: Record<string, string> = {}
 let watchRoomByRule: Record<string, string> = {}
+let memberLoading = false
+let memberFeedback: MemberFeedback | null = null
+let watchMemberLoadingRule = ''
+let watchMemberFeedback: Record<string, MemberFeedback> = {}
 
 const current = () => draft?.features.find((f) => f.key === selected)
 const apps = (): AppChoice[] => state?.apps || []
@@ -345,6 +350,10 @@ function changeView(s: any) {
   const active = current()
   botGroupScopeMode = active?.groups.length ? 'selected' : 'all'
   room = ''
+  memberLoading = false
+  memberFeedback = null
+  watchMemberLoadingRule = ''
+  watchMemberFeedback = {}
   chats = []
   chatsBot = ''
   wizard = !s.app
@@ -796,6 +805,7 @@ function editorView(f: Feature) {
   const confirmMode = resolveConfirmMode(f)
   const confirmModeInfo =
     GROUP_CONFIRM_MODES.find((m) => m.id === confirmMode) || GROUP_CONFIRM_MODES[0]
+  const selectedRoom = resolveMemberRoom(f)
   const dmDesc =
     memberMode === 'selected'
       ? '允许已配对主人及指定人员在飞书私聊直接提问，结果回复在原私聊话题'
@@ -991,12 +1001,22 @@ function editorView(f: Feature) {
             memberMode === 'selected'
               ? `<div class="setting-sub">
                   <div class="line nowrap">
-                    <select id="room" class="grow" aria-label="选择群聊以读取成员">
-                      ${option('', '选择群聊读取成员…', room)}
-                      ${state.groups.map((g: Named) => option(g.id, g.name, room)).join('')}
+                    <select id="room" class="grow" aria-label="选择群聊以读取成员" ${memberLoading ? 'disabled' : ''}>
+                      ${
+                        state.groups.length
+                          ? state.groups.map((g: Named) => option(g.id, g.name, selectedRoom)).join('')
+                          : option('', '请先点击上方「读取群聊」…', '')
+                      }
                     </select>
-                    ${button('members', '读取成员', 'sm')}
+                    ${button('members', memberLoading ? '读取中…' : '读取成员', 'sm', '', memberLoading || !selectedRoom ? 'disabled' : '')}
                   </div>
+                  ${
+                    memberLoading
+                      ? `<div class="member-feedback loading" id="member-feedback" role="status">正在读取群成员…</div>`
+                      : memberFeedback
+                        ? `<div class="member-feedback ${memberFeedback.tone}" id="member-feedback" role="${memberFeedback.tone === 'err' ? 'alert' : 'status'}">${e(memberFeedback.text)}</div>`
+                        : ''
+                  }
                   ${
                     allPeople.length
                       ? `<div class="check-grid">${allPeople
@@ -1005,7 +1025,9 @@ function editorView(f: Feature) {
                               `<label class="check-item"><input type="checkbox" data-list="members" data-id="${e(p.id)}" ${f.members.includes(p.id) ? 'checked' : ''}><span>${e(p.name)}</span></label>`
                           )
                           .join('')}</div>`
-                      : `<small>已配对主人始终包含在内。选择群聊并点击「读取成员」后可勾选额外允许的成员。</small>`
+                      : !memberLoading && !memberFeedback
+                        ? `<small class="setting-hint">已配对主人始终包含在内。选择群聊并点击「读取成员」后可勾选额外允许的成员。</small>`
+                        : ''
                   }
                 </div>`
               : ''
@@ -1052,6 +1074,14 @@ function editorView(f: Feature) {
   </div>`
 }
 
+function resolveMemberRoom(f?: Feature): string {
+  const groups: Named[] = state?.groups || []
+  if (room && groups.some((g) => g.id === room)) return room
+  const fromFeature = f?.groups.find((gid) => groups.some((g) => g.id === gid))
+  if (fromFeature) return fromFeature
+  return groups[0]?.id || ''
+}
+
 function resolveWatchRoom(rule: AutoWatchRule): string {
   const groups: Named[] = state.groups || []
   const picked = watchRoomByRule[rule.id]
@@ -1071,13 +1101,11 @@ function autoWatchSection(f: Feature) {
     if (ab !== bb) return ab - bb
     return a.name.localeCompare(b.name, 'zh-CN')
   })
-  const missingGroupMsg = Array.isArray(state.diff?.missing) && state.diff.missing.includes('im:message.group_msg')
   const senderModeLabel = (mode: SenderMode) =>
     SENDER_MODES.find((m) => m.id === mode)?.short || '指定发送者 + 外部机器人'
 
-  const permHint = missingGroupMsg
-    ? `<div class="banner warn" style="margin: 0;">提示：群消息监听（免@监听）需要飞书可选权限「读取群聊历史与群消息」（<code>im:message.group_msg</code>），当前应用尚未授予，可在主页面点击「重新授权」按需补开。</div>`
-    : `<small>无需 @ 机器人即可监听指定群消息；系统永久跳过己方及 Feishu Hub 管理的全部机器人消息以杜绝回环。启用免@监听与扫描外部机器人需开启飞书可选权限 <code>im:message.group_msg</code>。</small>`
+  const watchIntro =
+    '<small class="setting-hint">无需 @ 机器人即可监听指定群消息；系统永久跳过己方及 Feishu Hub 管理的全部机器人消息以杜绝回环。</small>'
 
   const ruleRows = watchRules.length
     ? watchRules
@@ -1088,25 +1116,28 @@ function autoWatchSection(f: Feature) {
             senderModeLabel(rule.senderMode),
             `防抖 ${rule.debounceSec}s / 冷却 ${rule.cooldownMin}m`
           ]
-          const chatQuery = watchChatSearch[rule.id] || ''
-          const chatNeedle = chatQuery.trim().toLowerCase()
-          const filteredGroups = chatNeedle
-            ? groups.filter((g) => g.name.toLowerCase().includes(chatNeedle))
-            : groups
-          const watchRoom = resolveWatchRoom(rule)
-          const senderQuery = watchSenderSearch[rule.id] || ''
-          const senderNeedle = senderQuery.trim().toLowerCase()
-          const filteredSenders = senderNeedle
-            ? sortedSenders.filter((p) => p.name.toLowerCase().includes(senderNeedle))
-            : sortedSenders
           const unknownChatLabel = (cid: string) => {
             const suffix = cid.length > 6 ? cid.slice(-6) : cid
             return '历史群 · ' + suffix
           }
           const unknownSenderLabel = (sid: string) => {
             const suffix = sid.length > 6 ? sid.slice(-6) : sid
-            return '手动 ID · ' + suffix
+            return '历史发送者 · ' + suffix
           }
+          const ruleGroups: Named[] = [
+            ...groups,
+            ...rule.chatIds
+              .filter((cid) => !groups.some((g) => g.id === cid))
+              .map((cid) => ({ id: cid, name: unknownChatLabel(cid) }))
+          ]
+          const watchRoom = resolveWatchRoom(rule)
+          const isRuleLoading = watchMemberLoadingRule === rule.id
+          const ruleFeedback = watchMemberFeedback[rule.id]
+          const senderQuery = watchSenderSearch[rule.id] || ''
+          const senderNeedle = senderQuery.trim().toLowerCase()
+          const filteredSenders = senderNeedle
+            ? sortedSenders.filter((p) => p.name.toLowerCase().includes(senderNeedle))
+            : sortedSenders
           return `<div class="watch-rule" data-watch-rule="${e(rule.id)}">
             <div class="watch-rule-head">
               <button type="button" class="watch-rule-toggle" data-act="toggleWatchExpand" data-value="${e(rule.id)}" aria-expanded="${isOpen}">
@@ -1130,39 +1161,20 @@ function autoWatchSection(f: Feature) {
                       <input type="text" maxlength="40" data-watch-field="name" data-rule="${e(rule.id)}" value="${e(rule.name)}">
                     </label>
 
-                    <div class="watch-picker">
+                    <div class="watch-picker" data-watch-chats-picker="${e(rule.id)}">
                       <div class="between">
                         <span class="picker-label">监听群聊</span>
                         ${button('groups', ICONS.refresh + '读取群聊', 'ghost sm')}
                       </div>
                       ${
-                        rule.chatIds.length
-                          ? `<div class="chip-list">${rule.chatIds
-                              .map((cid) => {
-                                const hit = groups.find((g) => g.id === cid)
-                                const titleText = hit ? hit.name : unknownChatLabel(cid)
-                                return `<span class="chip${hit ? '' : ' warn'}" title="${e(cid)}"><span>${e(titleText)}</span><button type="button" class="chip-x" data-act="removeWatchChat" data-rule="${e(rule.id)}" data-value="${e(cid)}" aria-label="移除 ${e(titleText)}">×</button></span>`
-                              })
+                        ruleGroups.length
+                          ? `<div class="check-grid">${ruleGroups
+                              .map(
+                                (g) =>
+                                  `<label class="check-item"><input type="checkbox" data-watch-chat="${e(g.id)}" data-rule="${e(rule.id)}" ${rule.chatIds.includes(g.id) ? 'checked' : ''}><span>${e(g.name)}</span></label>`
+                              )
                               .join('')}</div>`
-                          : ''
-                      }
-                      ${
-                        groups.length
-                          ? `<input type="search" class="picker-search" data-watch-chat-search="${e(rule.id)}" value="${e(chatQuery)}" placeholder="搜索群聊名称…" aria-label="搜索监听群聊">
-                             <div class="check-grid">${
-                               filteredGroups.length
-                                 ? filteredGroups
-                                     .map(
-                                       (g) =>
-                                         `<label class="check-item"><input type="checkbox" data-watch-chat="${e(g.id)}" data-rule="${e(rule.id)}" ${rule.chatIds.includes(g.id) ? 'checked' : ''}><span>${e(g.name)}</span></label>`
-                                     )
-                                     .join('')
-                                 : '<small>未找到匹配的群聊</small>'
-                             }</div>`
-                          : `<div class="picker-empty">
-                               <small>尚未读取已加入的群聊，请点击「读取群聊」后勾选。</small>
-                               ${button('groups', ICONS.refresh + '读取群聊', 'sm')}
-                             </div>`
+                          : `<small class="setting-hint">尚未读取到已加入群，请点击右侧「读取群聊」后勾选。</small>`
                       }
                     </div>
 
@@ -1194,7 +1206,7 @@ function autoWatchSection(f: Feature) {
                                 : ''
                             }
                             <div class="line nowrap">
-                              <select class="grow" data-watch-room="${e(rule.id)}" aria-label="选择群聊以读取成员与机器人">
+                              <select class="grow" data-watch-room="${e(rule.id)}" aria-label="选择群聊以读取成员与机器人" ${isRuleLoading ? 'disabled' : ''}>
                                 ${
                                   groups.length
                                     ? groups
@@ -1209,9 +1221,16 @@ function autoWatchSection(f: Feature) {
                                     : option('', '请先读取群聊…', '')
                                 }
                               </select>
-                              ${button('watchMembers', '读取成员与机器人', 'sm', rule.id, watchRoom ? '' : 'disabled')}
+                              ${button('watchMembers', isRuleLoading ? '读取中…' : '读取成员与机器人', 'sm', rule.id, isRuleLoading || !watchRoom ? 'disabled' : '')}
                             </div>
-                            ${state.botScanWarning ? `<small class="warn">${e(state.botScanWarning)}</small>` : ''}
+                            ${
+                              isRuleLoading
+                                ? `<div class="member-feedback loading" data-watch-feedback="${e(rule.id)}" role="status">正在读取群成员与外部机器人…</div>`
+                                : ruleFeedback
+                                  ? `<div class="member-feedback ${ruleFeedback.tone}" data-watch-feedback="${e(rule.id)}" role="${ruleFeedback.tone === 'err' ? 'alert' : 'status'}">${e(ruleFeedback.text)}</div>`
+                                  : ''
+                            }
+                            ${state.botScanWarning ? `<small class="warn setting-hint">${e(state.botScanWarning)}</small>` : ''}
                             ${
                               sortedSenders.length
                                 ? `<input type="search" class="picker-search" data-watch-sender-search="${e(rule.id)}" value="${e(senderQuery)}" placeholder="搜索成员或机器人名称…" aria-label="搜索成员或机器人">
@@ -1225,17 +1244,12 @@ function autoWatchSection(f: Feature) {
                                            .join('')
                                        : '<small>未找到匹配的成员或机器人</small>'
                                    }</div>`
-                                : `<small>选择群聊并点击「读取成员与机器人」，即可直接勾选普通成员与近期发言过的外部机器人（已自动排除己方机器人）。</small>`
+                                : !isRuleLoading && !ruleFeedback
+                                  ? `<small class="setting-hint">选择群聊并点击「读取成员与机器人」，即可直接勾选普通成员与近期发言过的外部机器人（已自动排除己方机器人）。</small>`
+                                  : ''
                             }
-                            <details class="subtle-fold watch-manual-fold" id="watch-manual-${e(rule.id)}">
-                              <summary>手动添加单个 ID（可选）</summary>
-                              <div class="line nowrap" style="margin-top: 6px;">
-                                <input type="text" class="grow" id="watch-manual-input-${e(rule.id)}" placeholder="输入单个成员或未发言外部机器人的 ID" aria-label="手动输入单个发送者 ID">
-                                ${button('addManualWatchSender', '添加', 'sm', rule.id)}
-                              </div>
-                            </details>
                           </div>`
-                        : `<small>将监听所选群内任意外部机器人发送的消息，并自动排除己方及 Feishu Hub 管理的全部机器人。</small>`
+                        : `<small class="setting-hint">将监听所选群内任意外部机器人发送的消息，并自动排除己方及 Feishu Hub 管理的全部机器人。</small>`
                     }
 
                     <div class="fields">
@@ -1304,7 +1318,7 @@ function autoWatchSection(f: Feature) {
       ${button('addWatchRule', ICONS.plus + '添加规则', 'ghost sm')}
     </div>
     <div class="card">
-      <div class="setting-row">${permHint}</div>
+      <div class="setting-row">${watchIntro}</div>
       ${ruleRows}
     </div>
   </section>`
@@ -1580,11 +1594,6 @@ async function change(el: HTMLInputElement) {
     return
   }
 
-  if (el.dataset.watchChatSearch) {
-    watchChatSearch[el.dataset.watchChatSearch] = el.value
-    render()
-    return
-  }
   if (el.dataset.watchSenderSearch) {
     watchSenderSearch[el.dataset.watchSenderSearch] = el.value
     render()
@@ -1592,6 +1601,8 @@ async function change(el: HTMLInputElement) {
   }
   if (el.dataset.watchRoom) {
     watchRoomByRule[el.dataset.watchRoom] = el.value
+    delete watchMemberFeedback[el.dataset.watchRoom]
+    render()
     return
   }
 
@@ -1682,6 +1693,8 @@ async function change(el: HTMLInputElement) {
   switch (el.id) {
     case 'room':
       room = v
+      memberFeedback = null
+      render()
       return
     case 'botGroupScopeMode':
       botGroupScopeMode = v === 'selected' ? 'selected' : 'all'
@@ -1793,7 +1806,7 @@ async function save() {
         return
       }
       if (rule.enabled && rule.senderMode === 'specific_senders' && !rule.senderIds.length) {
-        notice('规则「' + rule.name + '」已设为仅指定人员或机器人，请至少勾选或添加一个发送者')
+        notice('规则「' + rule.name + '」已设为仅指定人员或机器人，请至少勾选一个发送者')
         return
       }
     }
@@ -1847,9 +1860,12 @@ async function act(a: string, v: string, ruleRef = '') {
     case 'back':
       selected = ''
       expandedWatchRule = ''
-      watchChatSearch = {}
       watchSenderSearch = {}
       watchRoomByRule = {}
+      memberLoading = false
+      memberFeedback = null
+      watchMemberLoadingRule = ''
+      watchMemberFeedback = {}
       chats = []
       chatsBot = ''
       render(true)
@@ -1857,9 +1873,12 @@ async function act(a: string, v: string, ruleRef = '') {
     case 'edit':
       selected = v
       expandedWatchRule = ''
-      watchChatSearch = {}
       watchSenderSearch = {}
       watchRoomByRule = {}
+      memberLoading = false
+      memberFeedback = null
+      watchMemberLoadingRule = ''
+      watchMemberFeedback = {}
       botGroupScopeMode = current()?.groups.length ? 'selected' : 'all'
       chats = []
       chatsBot = ''
@@ -1913,18 +1932,10 @@ async function act(a: string, v: string, ruleRef = '') {
       if (!(await confirmAction('删除群消息监听规则「' + target.name + '」？'))) return
       f.autoWatch = f.autoWatch.filter((r) => r.id !== v)
       if (expandedWatchRule === v) expandedWatchRule = ''
-      delete watchChatSearch[v]
       delete watchSenderSearch[v]
       delete watchRoomByRule[v]
-      mark()
-      render()
-      return
-    }
-    case 'removeWatchChat': {
-      const f = current()
-      const target = f?.autoWatch?.find((r) => r.id === ruleRef)
-      if (!target) return
-      target.chatIds = target.chatIds.filter((cid) => cid !== v)
+      delete watchMemberFeedback[v]
+      if (watchMemberLoadingRule === v) watchMemberLoadingRule = ''
       mark()
       render()
       return
@@ -1941,37 +1952,58 @@ async function act(a: string, v: string, ruleRef = '') {
     case 'watchMembers': {
       const f = current()
       const target = f?.autoWatch?.find((r) => r.id === v)
-      const targetRoom = target ? resolveWatchRoom(target) : ''
+      const selectEl = app.querySelector<HTMLSelectElement>(
+        'select[data-watch-room="' + v.replace(/["\\]/g, '\\$&') + '"]'
+      )
+      const targetRoom = (selectEl?.value || (target ? resolveWatchRoom(target) : '')).trim()
       if (!targetRoom) {
-        notice('请先读取并选择一个群聊')
+        watchMemberFeedback[v] = { tone: 'err', text: '请先点击「读取群聊」并选择一个群聊' }
+        render()
         return
       }
       watchRoomByRule[v] = targetRoom
-      update(await bridge('members', { room: targetRoom, includeBots: true }))
-      notice('已读取群内成员与外部机器人')
-      break
-    }
-    case 'addManualWatchSender': {
-      const f = current()
-      const target = f?.autoWatch?.find((r) => r.id === v)
-      if (!target) return
-      const input = document.getElementById('watch-manual-input-' + v) as HTMLInputElement | null
-      const raw = (input?.value || '').trim()
-      if (!raw) {
-        notice('请输入单个成员或外部机器人的 ID')
-        return
-      }
-      if (/[\s,，;；]/.test(raw) || !/^[\w:.~-]+$/.test(raw)) {
-        notice('请一次仅输入单个有效 ID（不含空格或逗号）')
-        return
-      }
-      if (!target.senderIds.includes(raw)) {
-        target.senderIds.push(raw)
-        mark()
-      }
-      if (input) input.value = ''
+      watchMemberLoadingRule = v
+      delete watchMemberFeedback[v]
       render()
-      notice('已添加到发送者列表')
+      try {
+        const next = await bridge('members', { room: targetRoom, includeBots: true })
+        update(next)
+        const fetched = next.lastMemberFetch
+        const rName =
+          fetched?.roomName ||
+          (state.groups || []).find((g: Named) => g.id === targetRoom)?.name ||
+          '该群'
+        const memberCount = fetched?.selectableMembers ?? 0
+        const botCount = fetched?.selectableBots ?? 0
+        if (memberCount === 0 && botCount === 0) {
+          watchMemberFeedback[v] = {
+            tone: 'info',
+            text: fetched?.ownerIncluded
+              ? '已读取「' + rName + '」成员与外部机器人：当前仅包含已配对主人本人，暂无其他可勾选成员或外部机器人。'
+              : '已读取「' + rName + '」成员与外部机器人：当前暂无可勾选成员或外部机器人。'
+          }
+        } else {
+          watchMemberFeedback[v] = {
+            tone: 'ok',
+            text:
+              '已从「' +
+              rName +
+              '」读取到 ' +
+              memberCount +
+              ' 位成员、' +
+              botCount +
+              ' 个外部机器人（已自动排除己方机器人）。'
+          }
+        }
+      } catch (err) {
+        watchMemberFeedback[v] = {
+          tone: 'err',
+          text: err instanceof Error ? err.message : '读取群成员与外部机器人失败，请稍后重试'
+        }
+      } finally {
+        watchMemberLoadingRule = ''
+        render()
+      }
       return
     }
     case 'add': {
@@ -2152,13 +2184,72 @@ async function act(a: string, v: string, ruleRef = '') {
       await enrolled(await bridge('manual', { app: appId, secret }))
       return
     }
+    case 'groups': {
+      update(await bridge('groups', {}))
+      memberFeedback = null
+      watchMemberFeedback = {}
+      notice(
+        state.groups.length
+          ? '已读取 ' + state.groups.length + ' 个已加入群聊'
+          : '当前尚未读取到已加入群聊'
+      )
+      break
+    }
+    case 'members': {
+      const selectEl = document.getElementById('room') as HTMLSelectElement | null
+      const targetRoom = (selectEl?.value || resolveMemberRoom(current())).trim()
+      if (!targetRoom) {
+        memberFeedback = { tone: 'err', text: '请先点击上方「读取群聊」并选择一个群聊' }
+        render()
+        return
+      }
+      room = targetRoom
+      memberLoading = true
+      memberFeedback = null
+      render()
+      try {
+        const next = await bridge('members', { room: targetRoom })
+        update(next)
+        const fetched = next.lastMemberFetch
+        const rName =
+          fetched?.roomName ||
+          (state.groups || []).find((g: Named) => g.id === targetRoom)?.name ||
+          '该群'
+        const memberCount = fetched?.selectableMembers ?? 0
+        if (memberCount === 0) {
+          memberFeedback = {
+            tone: 'info',
+            text: fetched?.ownerIncluded
+              ? '已读取「' + rName + '」成员：当前仅包含已配对主人本人，暂无其他可勾选成员。'
+              : '已读取「' + rName + '」成员：当前暂无其他可勾选成员。'
+          }
+        } else {
+          memberFeedback = {
+            tone: 'ok',
+            text:
+              '已从「' +
+              rName +
+              '」读取到 ' +
+              memberCount +
+              ' 位可勾选成员（已配对主人始终包含在内）。'
+          }
+        }
+      } catch (err) {
+        memberFeedback = {
+          tone: 'err',
+          text: err instanceof Error ? err.message : '读取群成员失败，请稍后重试'
+        }
+      } finally {
+        memberLoading = false
+        render()
+      }
+      return
+    }
     case 'open':
     case 'close':
-    case 'groups':
-    case 'members':
     case 'refreshPair':
     case 'refreshInfo':
-      update(await bridge(a, { room }))
+      update(await bridge(a, {}))
       if (a === 'refreshInfo') notice('已同步机器人头像与名称')
       if (a === 'refreshPair') notice('已刷新配对码')
       break

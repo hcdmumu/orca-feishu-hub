@@ -382,6 +382,7 @@ try {
       bot: 'same',
       dm: false,
       groupAt: true,
+      memberAccessMode: 'owner_only',
       delegate: false,
       members: [],
       groups: ['shared'],

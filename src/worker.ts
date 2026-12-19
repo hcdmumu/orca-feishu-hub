@@ -4,7 +4,7 @@ import { NativeBots } from './orca'
 import { Engine } from './engine'
 import { Store, Serial, credentialKey, selectionKey } from './store'
 import { Accounts, emptyApp, reserved } from './accounts'
-import { click, message, connect, dispatcher, Feishu, register } from './feishu'
+import { click, message, connect, dispatcher, Feishu, FeishuApiError, register } from './feishu'
 import {
   diagnostic,
   log,
@@ -207,6 +207,16 @@ class Robot {
   private groups: Named[] = []
   private people: Named[] = []
   private botScanWarning = ''
+  private lastMemberFetch: {
+    room: string
+    roomName: string
+    includeBots: boolean
+    totalMembers: number
+    selectableMembers: number
+    selectableBots: number
+    ownerIncluded: boolean
+    at: number
+  } | null = null
   private count = 0
   private previous = 0
   private syncedAt = 0
@@ -854,6 +864,7 @@ class Robot {
       groups: this.groups,
       people: this.people,
       botScanWarning: this.botScanWarning,
+      lastMemberFetch: this.lastMemberFetch,
       checks: s.checks,
       logs: s.logs.map((x) => ({ ...x, note: diagnostic(x.note) })),
       diff: scopeDiff(s.grants, s.checks),
@@ -964,9 +975,32 @@ class Robot {
           if (this.io instanceof Feishu) this.io.cacheGroups(this.groups)
           break
         case 'members': {
-          requireThat(this.io && this.groups.some((v) => v.id === x.room), '请先选择群')
-          const members = await this.io.list(x.room)
-          if (this.io instanceof Feishu) this.io.cacheMembers(x.room, members)
+          requireThat(this.io, '请先绑定应用')
+          const targetRoom = typeof x.room === 'string' ? x.room.trim() : ''
+          const roomEntry = this.groups.find((v) => v.id === targetRoom)
+          requireThat(roomEntry, '请先选择群聊（若列表为空请先点击「读取群聊」）')
+          let members: Named[]
+          try {
+            members = await this.io.list(targetRoom)
+          } catch (error) {
+            if (error instanceof FeishuApiError) {
+              if (error.code === 99991672) {
+                throw new Issue(
+                  '读取群成员失败：缺少飞书群成员读取权限，请在主页面点击「重新授权」开启「群与成员列表」权限后重试'
+                )
+              }
+              if (error.code === 232001 || error.code === 230002) {
+                throw new Issue('读取群成员失败：当前机器人不在该群聊中或群聊已解散')
+              }
+              throw new Issue('读取群成员失败（飞书错误码 ' + error.code + '）')
+            }
+            if (error instanceof Issue) throw error
+            throw new Issue('读取群成员失败：网络连接超时或服务暂不可用，请稍后重试')
+          }
+          if (this.io instanceof Feishu) this.io.cacheMembers(targetRoom, members)
+          const ownerIncluded = Boolean(
+            this.s.identity.owner && members.some((v) => v.id === this.s.identity.owner)
+          )
           const ownerEntry = this.s.identity.owner
             ? members.find((v) => v.id === this.s.identity.owner && v.name && v.name !== '未命名')
             : undefined
@@ -980,16 +1014,22 @@ class Robot {
           if (x.includeBots) {
             this.botScanWarning = ''
             if (typeof (this.io as any).listRoomBots === 'function') {
-              const scanned = await (this.io as any).listRoomBots(x.room, managed)
+              const scanned = await (this.io as any).listRoomBots(targetRoom, managed)
               botEntries = (scanned?.bots || [])
                 .filter((v: Named) => v?.id && !managed.has(v.id))
                 .map((v: Named) => ({ id: v.id, name: v.name || '外部机器人', kind: 'bot' as const }))
               if (scanned?.warning) this.botScanWarning = scanned.warning
             }
           }
+          const selectableRoomMembers = members.filter(
+            (v) => v.id !== this.s.identity.owner && v.id !== this.s.identity.self && !managed.has(v.id)
+          )
+          const selectableRoomBots = botEntries.filter(
+            (v) => v.id !== this.s.identity.owner && v.id !== this.s.identity.self && !managed.has(v.id)
+          )
           const merged = new Map<string, Named>()
           for (const v of this.people) merged.set(v.id, v)
-          for (const v of [...members, ...botEntries]) {
+          for (const v of [...selectableRoomMembers, ...selectableRoomBots]) {
             const prev = merged.get(v.id)
             if (!prev || (v.name && v.name !== '未命名') || (v.kind && !prev.kind)) {
               merged.set(v.id, { ...prev, ...v })
@@ -998,6 +1038,16 @@ class Robot {
           this.people = [...merged.values()].filter(
             (v) => v.id !== this.s.identity.owner && v.id !== this.s.identity.self && !managed.has(v.id)
           )
+          this.lastMemberFetch = {
+            room: targetRoom,
+            roomName: roomEntry.name,
+            includeBots: Boolean(x.includeBots),
+            totalMembers: members.length,
+            selectableMembers: selectableRoomMembers.length,
+            selectableBots: selectableRoomBots.length,
+            ownerIncluded,
+            at: Date.now()
+          }
           break
         }
         case 'grants': {

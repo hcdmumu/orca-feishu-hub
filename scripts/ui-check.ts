@@ -66,7 +66,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.2/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.3/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -75,8 +75,31 @@ const goto = async (path: string) => {
   await command('wait', '--selector', '[data-act]')
 }
 
+const assertNotClipped = async (selector: string) => {
+  const ok = await evaluate(
+    `(()=>{
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (r.height < 12 || r.width < 20) return false;
+      if (el.scrollHeight > el.clientHeight + 2) return false;
+      let p = el.parentElement;
+      while (p && p !== document.body) {
+        const s = getComputedStyle(p);
+        if (s.overflowY === 'hidden' || s.overflowY === 'clip') {
+          const pr = p.getBoundingClientRect();
+          if (r.bottom > pr.bottom + 1 || r.top < pr.top - 1) return false;
+        }
+        p = p.parentElement;
+      }
+      return true;
+    })()`
+  )
+  assert.equal(ok, true, 'Element appears clipped or collapsed: ' + selector)
+}
+
 try {
-  await mkdir('evidence/2.6.0-rc.2', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.3', { recursive: true })
   const url = await ready
   page = (await command('tab', 'create', '--url', url + '/')).browserPageId
   assert(page)
@@ -158,15 +181,49 @@ try {
   await theme('light')
   await shot('07-editor-stream-582-light', '群内待确认卡片')
 
-  // Expand 仅限指定人员 -> member picker appears cleanly; switch 群内待确认卡片 -> 仅私发给主人
+  // Expand 仅限指定人员 -> verify default first group is pre-selected & clicking 读取成员 directly WITHOUT changing dropdown works!
   await select('#memberAccessMode', 'selected')
   await command('wait', '--selector', '#room')
+  assert.equal(
+    await evaluate('document.querySelector("#room")?.value === "project"'),
+    true,
+    'Default first group must be pre-selected in #room without requiring manual change'
+  )
+  // Click 读取成员 directly without touching #room dropdown first
+  await act('members')
+  await wait('已从「产品测试群」读取到 2 位可勾选成员')
+  await wait('同事小林')
+  await assertNotClipped('#member-feedback')
+  await assertNotClipped('.setting-sub .check-grid')
   await select('#groupConfirmMode', 'owner_dm')
   await size(582, 860)
   await theme('dark')
-  await shot('08-editor-access-selected-582-dark', '仅私发给主人')
+  await shot('08-editor-access-selected-582-dark', '已从「产品测试群」读取到 2 位可勾选成员')
   await theme('light')
-  await shot('08b-editor-access-selected-582-light', '读取成员')
+  await shot('08b-editor-access-selected-582-light', '同事小林')
+
+  // Select owner-only group (Test For Super Agent) -> clicking 读取成员 must show clear 0-other-members feedback (never look dead!)
+  await select('#room', 'super-agent-test')
+  await act('members')
+  await wait('已读取「Test For Super Agent」成员：当前仅包含已配对主人本人，暂无其他可勾选成员。')
+  await assertNotClipped('#member-feedback')
+  await size(582, 860)
+  await theme('dark')
+  await shot('08d-editor-members-empty-582-dark', '当前仅包含已配对主人本人，暂无其他可勾选成员')
+
+  // Select permission-denied group -> clicking 读取成员 must show clear inline error feedback (never clipped!)
+  await select('#room', 'perm-denied-room')
+  await act('members')
+  await wait('读取群成员失败：缺少飞书群成员读取权限')
+  await assertNotClipped('#member-feedback')
+  await size(582, 860)
+  await theme('dark')
+  await shot('08e-editor-members-error-582-dark', '读取群成员失败：缺少飞书群成员读取权限')
+
+  // Switch back to project & re-read cleanly for subsequent shots
+  await select('#room', 'project')
+  await act('members')
+  await wait('已从「产品测试群」读取到 2 位可勾选成员')
   await size(1080, 900)
   await theme('dark')
   await shot('08c-editor-access-selected-1080-dark', '允许人员范围')
@@ -203,7 +260,11 @@ try {
   await theme('light')
   await shot('12-editor-fold-bind-1080-light', '复用固定会话')
 
-  // Verify 群消息监听（免@监听）section + checkbox pickers for groups & members/external bots (zero comma inputs)
+  // Verify 群消息监听（免@监听）section:
+  // - NO im:message.group_msg permission hint copy
+  // - 监听群聊 has ONLY checkbox list (NO group chips, NO search input)
+  // - NO 手动添加单个 ID（可选）fold
+  // - 读取成员与机器人 works directly on default group and shows clear inline feedback
   await size(582, 860)
   await theme('dark')
   await wait('群消息监听（免@监听）')
@@ -213,23 +274,30 @@ try {
   await wait('读取成员与机器人')
   assert.equal(
     await evaluate(
-      '!document.querySelector("[data-watch-list]") && !document.querySelector(".watch-manual-fold[open]")'
+      '!document.body.innerText.includes("im:message.group_msg") && !document.body.innerText.includes("手动添加单个 ID") && !document.querySelector("[data-watch-list]") && !document.querySelector(".watch-manual-fold") && !document.querySelector("[data-watch-chat-search]") && !document.querySelector("[data-watch-chats-picker] .chip")'
     ),
     true,
-    'Must not render comma-separated list inputs and manual fallback must be collapsed by default'
+    'Auto-watch section must omit im:message.group_msg hint, watch-chat chips/search, and manual single-ID entry'
   )
   await click('input[data-watch-chat="ops-alert"]')
+  assert.equal(
+    await evaluate('!document.querySelector("[data-watch-chats-picker] .chip")'),
+    true,
+    'Checking a watch group must NOT render chip tags above the group checkbox list'
+  )
   await act('watchMembers')
+  await wait('已从「线上监控告警群」读取到 2 位成员、2 个外部机器人')
   await wait('告警机器人')
+  await assertNotClipped('[data-watch-feedback]')
   await click('input[data-watch-sender="ext-alert-bot"]')
   await click('input[data-watch-sender="colleague"]')
   await click('input[data-watch-bool="enabled"]')
   assert.equal(
     await evaluate(
-      'document.querySelectorAll(".chip").length >= 3 && document.body.innerText.includes("机器人") && document.body.innerText.includes("成员")'
+      'document.querySelectorAll(".chip").length === 2 && document.body.innerText.includes("机器人") && document.body.innerText.includes("成员")'
     ),
     true,
-    'Selected group, member and external bot chips with badges must render cleanly'
+    'Selected member and external bot chips with badges must render cleanly (without group chips)'
   )
   await shot('12b-editor-watch-582-dark', '群消息监听（免@监听）')
   await theme('light')
@@ -318,7 +386,7 @@ try {
   await shot('21-empty-582-dark', '添加飞书机器人')
   await theme('light')
   await shot('22-empty-582-light', '添加飞书机器人')
-  console.log('PASS 全部 25 张亮暗色多尺寸视觉验收截图完成')
+  console.log('PASS 全部 27 张亮暗色多尺寸视觉验收截图完成')
 } catch (err) {
   if (page) {
     console.error(

@@ -773,16 +773,20 @@ export class Feishu implements Transport {
     let page = ''
     do {
       const { data } = await this.request(path + '&page_size=100' + page)
-      for (const x of data.items || []) {
-        const id = room ? x.member_id : x.chat_id
+      for (const x of data?.items || []) {
+        const id = room ? x.member_id || x.open_id : x.chat_id
         if (!id) continue
+        const cleanName = typeof x.name === 'string' ? x.name.trim() : ''
         if (room && x.member_id_type === 'app') {
-          appBots.push({ id, name: x.name || '外部机器人', kind: 'bot' })
+          appBots.push({ id, name: cleanName || '外部机器人', kind: 'bot' })
         } else {
-          rows.push({ id, name: x.name || '未命名' })
+          rows.push({ id, name: cleanName || '未命名' })
         }
       }
-      page = data.has_more && data.page_token ? '&page_token=' + encodeURIComponent(data.page_token) : ''
+      page =
+        data?.has_more && data?.page_token
+          ? '&page_token=' + encodeURIComponent(data.page_token)
+          : ''
     } while (page && rows.length < 2000)
     if (!room) {
       this.groupListAt = Date.now()

@@ -802,7 +802,7 @@ test('7. 旧配置无损向后兼容与正则校验', async () => {
   const migrated = migrateLegacyState(legacy)
   assert.deepEqual(migrated.rules.features[0].autoWatch, [])
   assert.equal(migrated.rules.features[0].needsYouToOwnerDm, false)
-  assert.equal(migrated.rules.features[0].memberAccessMode, 'owner_only')
+  assert.equal(migrated.rules.features[0].memberAccessMode, 'owner_and_group_members')
   assert.equal(migrated.rules.features[0].groupConfirmMode, 'group_owner_and_requester')
 
   // Invalid regex pattern rejected on validate()

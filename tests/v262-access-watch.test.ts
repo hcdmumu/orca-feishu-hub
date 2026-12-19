@@ -12,7 +12,7 @@ import {
   type AutoWatchRule
 } from '../src/model'
 import { matchAutoWatchRule } from '../src/autowatch'
-import { Feishu, message } from '../src/feishu'
+import { Feishu, FeishuApiError, message } from '../src/feishu'
 import { Controller } from '../src/worker'
 import { Accounts } from '../src/accounts'
 import { credentialKey } from '../src/store'
@@ -88,9 +88,9 @@ test('1. memberAccessMode 三种模式鉴权矩阵：本人及群内全员放行
   assert.equal(featureAllowed(s, { room: 'oc_dm', dm: true, actor: 'ou_random_member' }, f), false)
 })
 
-test('2. 旧配置无损迁移：无 memberAccessMode 时空名单迁 owner_only、非空名单迁 selected；groupConfirmMode 双向兼容且消除互斥冲突', () => {
+test('2. 旧配置无损迁移：无 memberAccessMode 时空名单默认 owner_and_group_members、非空名单迁 selected、显式 owner_only 保持不变；groupConfirmMode 双向兼容且消除互斥冲突', () => {
   const raw: any = structuredClone(config().rules)
-  // Legacy bot 0: empty members, delegate=false, needsYouToOwnerDm=false -> owner_only + group_owner_and_requester
+  // Legacy bot 0: missing memberAccessMode & empty members -> owner_and_group_members + group_owner_and_requester
   raw.features[0].members = []
   raw.features[0].delegate = false
   raw.features[0].needsYouToOwnerDm = false
@@ -118,8 +118,26 @@ test('2. 旧配置无损迁移：无 memberAccessMode 时空名单迁 owner_only
   delete raw.features[2].memberAccessMode
   delete raw.features[2].groupConfirmMode
 
+  // Bot 3: explicitly saved as owner_only -> MUST respect owner_only
+  raw.features.push({
+    ...structuredClone(raw.features[0]),
+    key: 'bot4',
+    bot: 'bot4',
+    name: '私人总管',
+    alias: 'private',
+    members: [],
+    memberAccessMode: 'owner_only',
+    delegate: false,
+    needsYouToOwnerDm: false
+  })
+  delete raw.features[3].groupConfirmMode
+
   const migrated = validate(raw)
-  assert.equal(migrated.features[0].memberAccessMode, 'owner_only', 'Must NEVER silently widen empty legacy whitelist')
+  assert.equal(
+    migrated.features[0].memberAccessMode,
+    'owner_and_group_members',
+    'Missing memberAccessMode with empty whitelist defaults to owner_and_group_members'
+  )
   assert.equal(migrated.features[0].groupConfirmMode, 'group_owner_and_requester')
   assert.equal(migrated.features[0].delegate, false)
   assert.equal(migrated.features[0].needsYouToOwnerDm, false)
@@ -134,6 +152,12 @@ test('2. 旧配置无损迁移：无 memberAccessMode 时空名单迁 owner_only
   assert.equal(migrated.features[2].groupConfirmMode, 'owner_dm')
   assert.equal(migrated.features[2].delegate, false)
   assert.equal(migrated.features[2].needsYouToOwnerDm, true)
+
+  assert.equal(
+    migrated.features[3].memberAccessMode,
+    'owner_only',
+    'Explicitly saved owner_only must be respected'
+  )
 
   // Explicit groupConfirmMode synchronizes legacy booleans on validate()
   const edited = structuredClone(migrated)
@@ -151,9 +175,10 @@ test('2. 旧配置无损迁移：无 memberAccessMode 时空名单迁 owner_only
   const legacyState: any = config()
   legacyState.rules = raw
   const migratedState = migrateLegacyState(legacyState)
-  assert.equal(migratedState.rules.features[0].memberAccessMode, 'owner_only')
+  assert.equal(migratedState.rules.features[0].memberAccessMode, 'owner_and_group_members')
   assert.equal(migratedState.rules.features[1].memberAccessMode, 'selected')
   assert.equal(migratedState.rules.features[2].groupConfirmMode, 'owner_dm')
+  assert.equal(migratedState.rules.features[3].memberAccessMode, 'owner_only')
 })
 
 test('3. 群内待确认卡片三选一行为：仅主人与发起人 / 同群已授权成员（配合群内全员）/ 仅私发主人', async () => {
@@ -469,8 +494,9 @@ test('5. Controller 读取成员与机器人持久化目录缓存，并与群消
   await c2.shutdown()
 })
 
-test('6. 面板源码文案合规核查：去黑话、统一改名群消息监听（免@监听）、彻底去除逗号分隔输入框', () => {
+test('6. 面板源码文案合规核查：去黑话、移除免@权限提示/监听群chip与搜索框/手动添加ID、保留读取成员反馈与加载态', () => {
   const panelSrc = readFileSync('src/panel.ts', 'utf8')
+  const scopesSrc = readFileSync('src/scopes.json', 'utf8')
   assert(panelSrc.includes('允许人员范围'))
   assert(panelSrc.includes('本人及允许群内所有成员'))
   assert(panelSrc.includes('群内待确认卡片'))
@@ -479,10 +505,110 @@ test('6. 面板源码文案合规核查：去黑话、统一改名群消息监�
   assert(panelSrc.includes('仅私发给主人 · 不发到公开群'))
   assert(panelSrc.includes('群消息监听（免@监听）'))
   assert(panelSrc.includes('读取成员与机器人'))
-  assert(panelSrc.includes('手动添加单个 ID（可选）'))
+  assert(panelSrc.includes('读取中…'))
+  assert(panelSrc.includes('当前仅包含已配对主人本人，暂无其他可勾选成员'))
+  assert(panelSrc.includes('resolveMemberRoom'))
+  assert(scopesSrc.includes('im:message.group_msg'), 'Backend scopes.json must retain im:message.group_msg')
+  assert(
+    !panelSrc.includes('im:message.group_msg'),
+    'Panel must remove im:message.group_msg hint copy from 群消息监听（免@监听）'
+  )
+  assert(
+    !panelSrc.includes('手动添加单个 ID（可选）') && !panelSrc.includes('addManualWatchSender'),
+    'Manual single-ID input must be completely removed'
+  )
+  assert(
+    !panelSrc.includes('data-watch-chat-search') && !panelSrc.includes('removeWatchChat'),
+    'Watch chat search input and chat chip tags must be removed'
+  )
   assert(!panelSrc.includes('群内自动关注'), 'Old term 群内自动关注 must be removed')
   assert(!panelSrc.includes('飞书代答'), 'Jargon 飞书代答 must be removed from UI')
   assert(!panelSrc.includes('人员白名单与飞书代答'), 'Old section title must be removed')
   assert(!panelSrc.includes('data-watch-list'), 'Comma-separated list textarea must be removed')
   assert(!panelSrc.includes('逗号或换行分隔'), 'Comma-separated input placeholder must be removed')
+})
+
+test('7. 读取成员端到端边界：仅含主人的群返回明确 0 可选成员元数据；缺权限与超时报错返回可读错误而非静默吞错', async () => {
+  const h = testHost()
+  const accounts = new Accounts(h.host)
+  await accounts.read()
+  const scope = uid()
+  const st = config()
+  st.identity.app = 'cli_member0000000001'
+  st.identity.self = 'ou_member_self_1'
+  await accounts.save(scope, st)
+  await h.secrets.set(credentialKey(scope), 'secret-member-1')
+
+  const botPort = new Bot()
+  const c = new Controller(h.host, botPort as any, {
+    create: () =>
+      ({
+        identify: async () => ({
+          app: 'cli_member0000000001',
+          self: 'ou_member_self_1',
+          name: '云帆助手',
+          tenant: 'tenant'
+        }),
+        grants: async () => [],
+        list: async (room?: string) => {
+          if (!room) {
+            return [
+              { id: 'oc_owner_only', name: 'Test For Super Agent' },
+              { id: 'oc_denied', name: '无权限测试群' },
+              { id: 'oc_timeout', name: '网络超时群' }
+            ]
+          }
+          if (room === 'oc_owner_only') {
+            return [{ id: 'me', name: '主人' }]
+          }
+          if (room === 'oc_denied') {
+            throw new FeishuApiError(99991672, 'no im:chat.members:read permission')
+          }
+          if (room === 'oc_timeout') {
+            throw new Error('AbortError: signal timed out')
+          }
+          return []
+        },
+        listRoomBots: async () => ({ bots: [] })
+      }) as any,
+    register: async () => {
+      throw new Error('unused')
+    },
+    connect: () => () => {}
+  })
+
+  await c.init()
+  await c.handle('groups', { scope })
+
+  // 7a. Owner-only group (like Test For Super Agent): returns lastMemberFetch metadata so UI can render explicit feedback
+  const emptySnap = await c.handle('members', { scope, room: 'oc_owner_only' })
+  assert.deepEqual(emptySnap.people, [])
+  assert.equal(emptySnap.lastMemberFetch.room, 'oc_owner_only')
+  assert.equal(emptySnap.lastMemberFetch.roomName, 'Test For Super Agent')
+  assert.equal(emptySnap.lastMemberFetch.totalMembers, 1)
+  assert.equal(emptySnap.lastMemberFetch.selectableMembers, 0)
+  assert.equal(emptySnap.lastMemberFetch.ownerIncluded, true)
+
+  // 7b. Missing scope error -> readable Chinese error message (not swallowed)
+  await assert.rejects(
+    () => c.handle('members', { scope, room: 'oc_denied' }),
+    /读取群成员失败：缺少飞书群成员读取权限/
+  )
+
+  // 7c. Network timeout -> readable Chinese error message (not swallowed)
+  await assert.rejects(
+    () => c.handle('members', { scope, room: 'oc_timeout' }),
+    /读取群成员失败：网络连接超时或服务暂不可用/
+  )
+
+  // 7d. Feishu.list handles missing/empty data.items defensively
+  const emptyClient = new Feishu('cli_member0000000001', 'secret', (async (url: string) => {
+    if (url.includes('tenant_access_token')) {
+      return new Response(JSON.stringify({ code: 0, tenant_access_token: 'tok', expire: 7200 }))
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }))
+  }) as typeof fetch)
+  assert.deepEqual(await emptyClient.list('oc_empty_data'), [])
+
+  await c.shutdown()
 })

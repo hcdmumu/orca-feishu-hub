@@ -112,7 +112,7 @@ const feature = z.object({
   groupAt: z.boolean().default(true),
   members: ids,
   groups: ids,
-  memberAccessMode: z.enum(memberAccessModes).default('owner_only'),
+  memberAccessMode: z.enum(memberAccessModes).default('owner_and_group_members'),
   groupConfirmMode: z.enum(groupConfirmModes).default('group_owner_and_requester'),
   delegate: z.boolean().default(false),
   needsYouToOwnerDm: z.boolean().default(false),
@@ -410,7 +410,7 @@ export function effectiveMemberAccessMode(
   if (f.memberAccessMode && (memberAccessModes as readonly string[]).includes(f.memberAccessMode)) {
     return f.memberAccessMode
   }
-  return Array.isArray(f.members) && f.members.length > 0 ? 'selected' : 'owner_only'
+  return Array.isArray(f.members) && f.members.length > 0 ? 'selected' : 'owner_and_group_members'
 }
 export function effectiveGroupConfirmMode(
   f: Pick<Feature, 'delegate' | 'needsYouToOwnerDm'> & { groupConfirmMode?: GroupConfirmMode }
@@ -429,7 +429,7 @@ function migrateFeatureAccessModes(f: any): any {
     ? f.memberAccessMode
     : Array.isArray(f.members) && f.members.length > 0
       ? 'selected'
-      : 'owner_only'
+      : 'owner_and_group_members'
   const hasValidConfirmMode = (groupConfirmModes as readonly string[]).includes(f.groupConfirmMode)
   const groupConfirmMode: GroupConfirmMode = hasValidConfirmMode
     ? f.groupConfirmMode

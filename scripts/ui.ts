@@ -6,6 +6,7 @@ import { Bot, config, fixture, incoming, testHost } from '../tests/fixture'
 import { Accounts } from '../src/accounts'
 import { credentialKey } from '../src/store'
 import { scopes, reason, uid } from '../src/model'
+import { FeishuApiError } from '../src/feishu'
 import { NativeBots } from '../src/orca'
 
 const { PNG } = createRequire(import.meta.url)('pngjs')
@@ -146,23 +147,37 @@ const controller = new Controller(host, panelBot as unknown as NativeBots, {
         avatar: app === 'cli_second0000000002' ? undefined : demoAvatar
       }),
       grants: async () => s.grants,
-      list: async (room?: string) =>
-        room
-          ? [
-              { id: 'colleague', name: '同事小林' },
-              { id: 'pm', name: '产品小周' }
-            ]
-          : [
-              { id: 'project', name: '产品测试群' },
-              { id: 'design', name: '设计协作群' },
-              { id: 'ops-alert', name: '线上监控告警群' }
-            ],
-      listRoomBots: async () => ({
-        bots: [
-          { id: 'ext-alert-bot', name: '告警机器人', kind: 'bot' as const },
-          { id: 'ext-ci-bot', name: '发布通知机器人', kind: 'bot' as const }
+      list: async (room?: string) => {
+        if (!room) {
+          return [
+            { id: 'project', name: '产品测试群' },
+            { id: 'design', name: '设计协作群' },
+            { id: 'ops-alert', name: '线上监控告警群' },
+            { id: 'super-agent-test', name: 'Test For Super Agent' },
+            { id: 'perm-denied-room', name: '权限受限测试群' }
+          ]
+        }
+        if (room === 'super-agent-test') {
+          return [{ id: 'me', name: '主人' }]
+        }
+        if (room === 'perm-denied-room') {
+          throw new FeishuApiError(99991672, 'no im:chat.members:read permission')
+        }
+        return [
+          { id: 'me', name: '主人' },
+          { id: 'colleague', name: '同事小林' },
+          { id: 'pm', name: '产品小周' }
         ]
-      })
+      },
+      listRoomBots: async (room: string) =>
+        room === 'super-agent-test'
+          ? { bots: [] }
+          : {
+              bots: [
+                { id: 'ext-alert-bot', name: '告警机器人', kind: 'bot' as const },
+                { id: 'ext-ci-bot', name: '发布通知机器人', kind: 'bot' as const }
+              ]
+            }
     }) as any,
   register: async (signal, ready) => {
     ready('https://example.invalid/offline', Date.now() + 120000)
@@ -182,7 +197,6 @@ const controller = new Controller(host, panelBot as unknown as NativeBots, {
 await host.secrets.set(credentialKey(scope), 'test-only-primary')
 await controller.init()
 await controller.handle('groups', { scope })
-await controller.handle('members', { scope, room: 'project' })
 await Promise.all([scope, secondary].map((id) => controller.handle('open', { scope: id })))
 
 const blank = new Controller(testHost().host, panelBot as any, {
