@@ -118,6 +118,16 @@ export async function fetchAvatar(
     return undefined
   }
 }
+const firstNonEmpty = (...vals: unknown[]): string => {
+  for (const v of vals) {
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  }
+  return ''
+}
+const isGenericBotName = (name?: string): boolean => {
+  const n = (name || '').trim()
+  return !n || n === '未命名' || n === '外部机器人' || n.startsWith('外部机器人 · ')
+}
 export type Attachment = {
   type: 'image' | 'file'
   content: { image_key: string } | { file_key: string }
@@ -129,12 +139,23 @@ export type CardKit = {
   close: (id: string, seq: number, summary?: string) => Promise<void>
 }
 export type Delivery = { id: string; thread?: string; room?: string }
+export type PollBotMessagesOptions = {
+  pageSize?: number
+  tenant?: string
+  managedIds?: ReadonlySet<string>
+  knownIdentities?: readonly Named[]
+}
 export interface Transport {
   cardkit?: CardKit
   hydrate?(m: Incoming): Promise<Incoming>
   senderName?(m: Incoming): Promise<string | undefined>
   roomName?(room: string): Promise<string | undefined>
   resolveName?(room: string, dm: boolean, userId: string): Promise<string | undefined>
+  pollRoomBotMessages?(
+    room: string,
+    startTimeSec: number,
+    opts?: PollBotMessagesOptions
+  ): Promise<Incoming[]>
   react(m: Incoming, emoji: string): Promise<void>
   reply(m: Incoming, body: Card | string | Attachment, key: string): Promise<Delivery>
   sendDirect?(openId: string, body: Card | string, key: string): Promise<Delivery>
@@ -331,14 +352,30 @@ export function parseMessage(raw: any, self: string, app: string): Msg {
       text = text.replaceAll(mention.key, '@' + mention.name.trim())
     }
   }
-  const senderId =
-    typeof raw.sender?.id === 'string' && raw.sender.id.trim() ? raw.sender.id.trim() : undefined
+  const senderId = firstNonEmpty(
+    raw.sender?.id,
+    raw.sender?.open_id,
+    raw.sender?.open_bot_id,
+    raw.sender?.app_id
+  ) || undefined
   const senderName =
     typeof raw.sender?.name === 'string' && raw.sender.name.trim() ? raw.sender.name.trim() : undefined
   const senderType =
     typeof raw.sender?.sender_type === 'string' && raw.sender.sender_type.trim()
       ? raw.sender.sender_type.trim()
       : 'user'
+  const rawOwnIds = [
+    raw.sender?.id,
+    raw.sender?.open_id,
+    raw.sender?.open_bot_id,
+    raw.sender?.app_id,
+    raw.sender?.sender_id?.open_id,
+    raw.sender?.sender_id?.open_bot_id,
+    raw.sender?.sender_id?.app_id
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim())
+  const isOwn = Boolean((self && rawOwnIds.includes(self)) || (app && rawOwnIds.includes(app)))
   return {
     id: raw.message_id,
     root: raw.root_id || undefined,
@@ -349,7 +386,7 @@ export function parseMessage(raw: any, self: string, app: string): Msg {
     files,
     mediaWarning,
     removed: !!raw.deleted,
-    own: raw.sender?.id === self || raw.sender?.id === app || raw.sender?.sender_type === 'app',
+    own: isOwn,
     forward: type === 'merge_forward',
     ...(senderId ? { senderId } : {}),
     ...(senderName ? { senderName } : {}),
@@ -399,10 +436,12 @@ export function message(
 
   const rawSenderIds = [
     a.sender_id?.open_id,
+    a.sender_id?.open_bot_id,
     a.sender_id?.user_id,
     a.sender_id?.union_id,
     a.sender_id?.app_id,
     a.open_id,
+    a.open_bot_id,
     a.id,
     a.app_id
   ]
@@ -411,13 +450,16 @@ export function message(
   const senderIds = [...new Set(rawSenderIds)]
   const actor = isUser
     ? a.sender_id.open_id
-    : a.sender_id?.open_id ||
-      a.open_id ||
-      a.sender_id?.app_id ||
-      a.sender_id?.user_id ||
-      a.id ||
-      a.app_id ||
-      'external_bot'
+    : firstNonEmpty(
+        a.sender_id?.open_id,
+        a.sender_id?.open_bot_id,
+        a.open_id,
+        a.open_bot_id,
+        a.sender_id?.app_id,
+        a.sender_id?.user_id,
+        a.id,
+        a.app_id
+      ) || 'external_bot'
   const senderUserId =
     typeof a.sender_id?.user_id === 'string' && a.sender_id.user_id.trim()
       ? a.sender_id.user_id.trim()
@@ -461,16 +503,19 @@ export function message(
   // A different explicit mention must not look like a plain continuation unless auto-watch inspects it.
   if (mentionsOther && !allowAutoWatch) return
   const parsed = parseMessage(m, self, e.app_id)
+  const eventSenderName = firstNonEmpty(a.name, parsed.senderName)
   const isSelf = senderIds.includes(self) || senderIds.includes(e.app_id)
   return {
     ...parsed,
     own: isSelf,
     senderType,
+    ...(eventSenderName ? { senderName: eventSenderName } : {}),
     ...(senderUserId ? { senderUserId } : {}),
     ...(senderAppId ? { senderAppId } : {}),
     ...(senderIds.length ? { senderIds } : {}),
     ...(!isUser ? { isBotSender: true } : {}),
     ...(mentionsOther ? { mentionsOther: true } : {}),
+    source: 'ws',
     hydrate: isUser && m.message_type === 'post' && !hasAttachmentZone(m.content),
     room: m.chat_id,
     actor,
@@ -787,10 +832,7 @@ export class Feishu implements Transport {
         users.push({ id, name: cleanName || '未命名' })
       }
       for (const x of data?.bots || []) {
-        const openId =
-          typeof (x?.member_id || x?.open_id) === 'string'
-            ? String(x.member_id || x.open_id).trim()
-            : ''
+        const openId = firstNonEmpty(x?.member_id, x?.open_id, x?.open_bot_id)
         const appId = typeof x?.app_id === 'string' ? x.app_id.trim() : ''
         const id = openId || appId
         if (!id) continue
@@ -837,11 +879,7 @@ export class Feishu implements Transport {
         const cleanName = typeof x.name === 'string' ? x.name.trim() : ''
         if (room && x.member_id_type === 'app') {
           const openId =
-            typeof x.open_id === 'string' && x.open_id.trim()
-              ? x.open_id.trim()
-              : id.startsWith('ou_')
-                ? id
-                : undefined
+            firstNonEmpty(x.open_id, x.open_bot_id) || (id.startsWith('ou_') ? id : undefined)
           const appId =
             typeof x.app_id === 'string' && x.app_id.trim()
               ? x.app_id.trim()
@@ -956,11 +994,13 @@ export class Feishu implements Transport {
           if (!senderType || senderType === 'user') continue
           const rawId = typeof sender?.id === 'string' ? sender.id.trim() : ''
           const openId =
-            typeof sender?.open_id === 'string' && sender.open_id.trim()
-              ? sender.open_id.trim()
-              : sender?.id_type === 'open_id' && rawId
+            firstNonEmpty(
+              sender?.open_id,
+              sender?.open_bot_id,
+              (sender?.id_type === 'open_id' || sender?.id_type === 'open_bot_id') && rawId
                 ? rawId
-                : undefined
+                : ''
+            ) || undefined
           const appId =
             typeof sender?.app_id === 'string' && sender.app_id.trim()
               ? sender.app_id.trim()
@@ -980,6 +1020,102 @@ export class Feishu implements Transport {
         '暂未能扫描群内近期消息中的自定义机器人（如需补全自定义 Webhook 机器人，请授予「读取群聊历史与群消息」权限）'
     }
     return { bots, ...(warning ? { warning } : {}) }
+  }
+  async pollRoomBotMessages(
+    room: string,
+    startTimeSec: number,
+    opts?: PollBotMessagesOptions
+  ): Promise<Incoming[]> {
+    const q = new URLSearchParams({
+      container_id_type: 'chat',
+      container_id: room,
+      start_time: String(Math.max(0, Math.floor(startTimeSec))),
+      sort_type: 'ByCreateTimeDesc',
+      page_size: String(opts?.pageSize ?? 20)
+    })
+    const { data } = await this.request('im/v1/messages?' + q)
+    const knownBots: Named[] = [
+      ...(this.appMemberCache.get(room)?.bots || []),
+      ...(opts?.knownIdentities || [])
+    ]
+    const managed = opts?.managedIds
+    const isManagedId = (id?: string) =>
+      Boolean(id && (id === this.self || id === this.app || managed?.has(id)))
+    const rows: Incoming[] = []
+    for (const x of data?.items || []) {
+      if (!x?.message_id || x.deleted) continue
+      if (x.chat_id && x.chat_id !== room) continue
+      if (opts?.tenant && x.sender?.tenant_key && x.sender.tenant_key !== opts.tenant) continue
+      const sender = x.sender || {}
+      const senderType =
+        typeof sender.sender_type === 'string' ? sender.sender_type.trim().toLowerCase() : ''
+      if (senderType !== 'app' && senderType !== 'bot') continue
+
+      const rawId = typeof sender.id === 'string' ? sender.id.trim() : ''
+      const idType = typeof sender.id_type === 'string' ? sender.id_type.trim().toLowerCase() : ''
+      const rawOpenBotId = firstNonEmpty(
+        sender.open_id,
+        sender.open_bot_id,
+        (idType === 'open_id' || idType === 'open_bot_id') ? rawId : '',
+        rawId.startsWith('ou_') ? rawId : ''
+      )
+      const rawAppId = firstNonEmpty(
+        sender.app_id,
+        idType === 'app_id' ? rawId : '',
+        rawId.startsWith('cli_') ? rawId : ''
+      )
+      const probeIds = new Set([rawAppId, rawOpenBotId, rawId].filter(Boolean))
+      let matchedBot: Named | undefined
+      for (const entry of knownBots) {
+        const entryIds = [entry.id, entry.openId, entry.appId]
+          .map((v) => (typeof v === 'string' ? v.trim() : ''))
+          .filter(Boolean)
+        if (entryIds.some((id) => probeIds.has(id))) {
+          matchedBot = entry
+          if (!isGenericBotName(entry.name)) break
+        }
+      }
+      const resolvedOpenBotId = firstNonEmpty(
+        rawOpenBotId,
+        matchedBot?.openId,
+        matchedBot?.id?.startsWith('ou_') ? matchedBot.id : ''
+      )
+      const resolvedAppId = firstNonEmpty(
+        rawAppId,
+        matchedBot?.appId,
+        matchedBot?.id?.startsWith('cli_') ? matchedBot.id : ''
+      )
+      const senderIds = [...new Set([resolvedAppId, resolvedOpenBotId, rawId].filter(Boolean))]
+      if (senderIds.some((id) => isManagedId(id))) continue
+
+      const parsed = parseMessage(x, this.self, this.app)
+      if (parsed.removed || parsed.own) continue
+      const resolvedName = !isGenericBotName(parsed.senderName)
+        ? parsed.senderName!.trim()
+        : matchedBot && !isGenericBotName(matchedBot.name)
+          ? matchedBot.name.trim()
+          : undefined
+      const actor = resolvedOpenBotId || resolvedAppId || rawId || 'external_bot'
+      rows.push({
+        ...parsed,
+        own: false,
+        senderType,
+        ...(resolvedName ? { senderName: resolvedName } : {}),
+        ...(resolvedAppId ? { senderAppId: resolvedAppId } : {}),
+        ...(senderIds.length ? { senderIds } : {}),
+        isBotSender: true,
+        source: 'poll',
+        room,
+        actor,
+        app: this.app,
+        tenant: opts?.tenant || x.sender?.tenant_key || '',
+        event: 'poll:' + x.message_id,
+        dm: false,
+        at: false
+      })
+    }
+    rows.sort((a, b) => a.time - b.time || a.id.localeCompare(b.id))
+    return rows
   }
   async react(m: Incoming, emoji: string) {
     await this.request('im/v1/messages/' + enc(m.id) + '/reactions', 'POST', {

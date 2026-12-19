@@ -142,19 +142,24 @@ export function matchesSender(
 ): boolean {
   // Non-disableable anti-loop redline: never trigger on self or any Feishu Hub managed bot.
   if (isManagedSelfMessage(m, managedIds)) return false
-  const ids = extractSenderIdentifiers(m)
-  const targetIds = new Set(rule.senderIds)
-  if (targetIds.size > 0 && knownIdentities.length > 0) {
+  const ids = new Set(extractSenderIdentifiers(m))
+  const targetIds = new Set(
+    rule.senderIds.map((v) => (typeof v === 'string' ? v.trim() : '')).filter(Boolean)
+  )
+  if ((targetIds.size > 0 || ids.size > 0) && knownIdentities.length > 0) {
     for (const entry of knownIdentities) {
-      const aliases = [entry.id, entry.openId, entry.appId].filter(
-        (v): v is string => typeof v === 'string' && v.trim().length > 0
-      )
+      const aliases = [entry.id, entry.openId, entry.appId]
+        .map((v) => (typeof v === 'string' ? v.trim() : ''))
+        .filter(Boolean)
       if (aliases.some((a) => targetIds.has(a))) {
         for (const a of aliases) targetIds.add(a)
       }
+      if (aliases.some((a) => ids.has(a))) {
+        for (const a of aliases) ids.add(a)
+      }
     }
   }
-  const hitSpecific = targetIds.size > 0 && ids.some((id) => targetIds.has(id))
+  const hitSpecific = targetIds.size > 0 && [...ids].some((id) => targetIds.has(id))
   const hitExternalBot = isExternalBotMessage(m, managedIds)
   switch (rule.senderMode) {
     case 'specific_senders':
@@ -180,25 +185,79 @@ export function matchesContent(m: Incoming, rule: AutoWatchRule): boolean {
   return true
 }
 
-export function matchAutoWatchRule(
+export function collectPollableAutoWatchChatIds(s: State): string[] {
+  const rooms = new Set<string>()
+  for (const feature of s.rules.features) {
+    if (!feature.enabled || !feature.autoWatch?.length) continue
+    for (const rule of feature.autoWatch) {
+      if (!rule.enabled || !rule.chatIds.length) continue
+      const mayMatchExternalBot =
+        rule.senderMode === 'any_external_bot' ||
+        rule.senderMode === 'specific_or_external_bot' ||
+        (rule.senderMode === 'specific_senders' && rule.senderIds.length > 0)
+      if (!mayMatchExternalBot) continue
+      for (const chatId of rule.chatIds) {
+        if (chatId && chatId.trim()) rooms.add(chatId.trim())
+      }
+    }
+  }
+  return [...rooms]
+}
+
+export type AutoWatchMatchDiagnosis =
+  | { matched: { feature: Feature; rule: AutoWatchRule }; watched: true }
+  | {
+      matched?: undefined
+      watched: boolean
+      reason: 'not_watched' | 'managed_bot' | 'sender_mismatch' | 'content_mismatch'
+      ruleName?: string
+    }
+
+export function diagnoseAutoWatchMatch(
   s: State,
   m: Incoming,
-  managedIds: ReadonlySet<string>
-): { feature: Feature; rule: AutoWatchRule } | undefined {
-  if (m.dm || !m.room) return undefined
-  if (isManagedSelfMessage(m, managedIds)) return undefined
-  const knownIdentities = s.directory?.people || []
+  managedIds: ReadonlySet<string>,
+  extraKnownIdentities: readonly Named[] = []
+): AutoWatchMatchDiagnosis {
+  if (m.dm || !m.room) return { watched: false, reason: 'not_watched' }
+  const knownIdentities = extraKnownIdentities.length
+    ? [...(s.directory?.people || []), ...extraKnownIdentities]
+    : s.directory?.people || []
+  const candidates: { feature: Feature; rule: AutoWatchRule }[] = []
   for (const feature of s.rules.features) {
     if (!feature.enabled || !feature.autoWatch?.length) continue
     for (const rule of feature.autoWatch) {
       if (!rule.enabled) continue
       if (!rule.chatIds.includes(m.room)) continue
-      if (!matchesSender(m, rule, managedIds, knownIdentities)) continue
-      if (!matchesContent(m, rule)) continue
-      return { feature, rule }
+      candidates.push({ feature, rule })
     }
   }
-  return undefined
+  if (!candidates.length) return { watched: false, reason: 'not_watched' }
+  if (isManagedSelfMessage(m, managedIds)) {
+    return { watched: true, reason: 'managed_bot', ruleName: candidates[0].rule.name }
+  }
+  let contentMismatchRule: string | undefined
+  for (const { feature, rule } of candidates) {
+    if (!matchesSender(m, rule, managedIds, knownIdentities)) continue
+    if (!matchesContent(m, rule)) {
+      contentMismatchRule ||= rule.name
+      continue
+    }
+    return { matched: { feature, rule }, watched: true }
+  }
+  if (contentMismatchRule) {
+    return { watched: true, reason: 'content_mismatch', ruleName: contentMismatchRule }
+  }
+  return { watched: true, reason: 'sender_mismatch', ruleName: candidates[0].rule.name }
+}
+
+export function matchAutoWatchRule(
+  s: State,
+  m: Incoming,
+  managedIds: ReadonlySet<string>,
+  extraKnownIdentities: readonly Named[] = []
+): { feature: Feature; rule: AutoWatchRule } | undefined {
+  return diagnoseAutoWatchMatch(s, m, managedIds, extraKnownIdentities).matched
 }
 
 export function normalizeForFingerprint(text: string): string {

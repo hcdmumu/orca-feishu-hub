@@ -48,6 +48,13 @@ export const scopeGroups: readonly ScopeGroup[] = [
     scopes: ['im:message.group_msg']
   },
   {
+    id: 'group_bot_messages',
+    title: '获取群组中用户和机器人消息',
+    description: '通过长连接实时接收群内外部机器人消息（未开启时插件会自动启用轻量轮询兜底）',
+    required: false,
+    scopes: ['im:message.group_msg.include_bot:read']
+  },
+  {
     id: 'media_resources',
     title: '图片与文件附件',
     description: '读取飞书截图、文档、CSV 等',

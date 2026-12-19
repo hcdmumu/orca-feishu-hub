@@ -197,6 +197,7 @@ export type Incoming = IdentityEvent &
     senderIds?: string[]
     isBotSender?: boolean
     mentionsOther?: boolean
+    source?: 'ws' | 'poll'
   }
 export type IdentityEvent = { app: string; tenant: string; event: string }
 export type Click = IdentityEvent &

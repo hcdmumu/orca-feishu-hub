@@ -1,9 +1,12 @@
 import { historyPage } from './scoped-history'
 import {
+  collectPollableAutoWatchChatIds,
+  diagnoseAutoWatchMatch,
   extractFingerprint,
+  extractSenderIdentifiers,
   feishuMessageLink,
   isLowNoiseAllowed,
-  matchAutoWatchRule,
+  isManagedSelfMessage,
   matchesAnyPattern,
   parseLowNoiseReaction,
   shouldRedirectNeedsYouToOwnerDm,
@@ -35,7 +38,8 @@ import {
   type IdentityEvent,
   type Feature,
   type Question,
-  type Msg
+  type Msg,
+  type Named
 } from './model'
 import { Store } from './store'
 import { buildBridgeRules, clean, context, fileType } from './context'
@@ -53,7 +57,7 @@ import {
   type BotPort,
   type ChatEntry
 } from './orca'
-import type { Delivery, Transport } from './feishu'
+import { FeishuApiError, type Delivery, type Transport } from './feishu'
 import { decode, statusCard, summaryFromMarkdown, ticketCard, type Card } from './cards'
 
 const minute = 60000
@@ -61,6 +65,52 @@ const ACTIVE_WINDOW_MS = 30 * minute
 const WATCH_EXPIRE_MS = 24 * 60 * minute
 const ACTIVE_POLL_MS = 4000
 const QUIET_POLL_MS = 20000
+const AUTO_WATCH_POLL_INTERVAL_MS = 10000
+const AUTO_WATCH_POLL_OVERLAP_SEC = 5
+const AUTO_WATCH_POLL_BACKOFF_BASE_MS = 30000
+const AUTO_WATCH_POLL_BACKOFF_MAX_MS = 60000
+const AUTO_WATCH_POLL_SEEN_TTL_MS = 5 * minute
+
+type AutoWatchPollRoomState = {
+  watchStartedAtMs: number
+  watermarkMs: number
+  nextPollAt: number
+  inFlight: boolean
+  consecutiveErrors: number
+}
+
+const isGenericBotName = (name?: string) => {
+  const n = (name || '').trim()
+  return !n || n === '未命名' || n === '外部机器人' || n.startsWith('外部机器人 · ')
+}
+
+export function formatAutoWatchLog(params: {
+  source: 'ws' | 'poll'
+  result: string
+  messageId?: string
+  chatId?: string
+  senderType?: string
+  ruleName?: string
+  detail?: string
+}): string {
+  const cleanToken = (v?: string, max = 64) => {
+    const s = (v || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, max)
+    return s && safe(s) ? s : ''
+  }
+  const parts = ['群消息监听', `source=${params.source}`]
+  const messageId = cleanToken(params.messageId, 64)
+  if (messageId) parts.push(`message_id=${messageId}`)
+  const chatId = cleanToken(params.chatId, 64)
+  if (chatId) parts.push(`chat_id=${chatId}`)
+  const senderType = cleanToken(params.senderType, 24)
+  if (senderType) parts.push(`senderType=${senderType}`)
+  const ruleName = cleanToken(params.ruleName, 40)
+  if (ruleName) parts.push(`ruleName=${ruleName}`)
+  parts.push(`result=${cleanToken(params.result, 64) || 'unknown'}`)
+  const detail = cleanToken(params.detail, 48)
+  if (detail) parts.push(detail)
+  return parts.join(' ')
+}
 const cards = (s: State, j: Job) => Object.values(s.cards).filter((c) => c.job === j.id)
 function claim(s: State, m: Incoming, chosen?: string, id = uid() as string) {
   const r = route(s, m, chosen)
@@ -303,13 +353,16 @@ export class Engine {
   private botHasPendingAsync = new Map<string, boolean>()
   private chatPending = new Set<string>()
   private debounceBuckets = new Map<string, DebounceBucket>()
+  private autoWatchPollRooms = new Map<string, AutoWatchPollRoomState>()
+  private polledMessageIds = new Map<string, number>()
   constructor(
     readonly db: Store,
     readonly bot: BotPort,
     readonly io: Transport,
     private rulesProvider: () => { text: string; hash: string } = () => buildBridgeRules(),
     private managedIdsProvider?: () => ReadonlySet<string>,
-    private clock: () => number = () => Date.now()
+    private clock: () => number = () => Date.now(),
+    private knownIdentitiesProvider?: () => readonly Named[]
   ) {}
   private managedIds(): ReadonlySet<string> {
     const ids = new Set<string>()
@@ -320,12 +373,31 @@ export class Engine {
     }
     return ids
   }
+  private knownIdentities(): Named[] {
+    const base = this.s.directory?.people || []
+    const extra = this.knownIdentitiesProvider ? this.knownIdentitiesProvider() : []
+    return extra.length ? [...base, ...extra] : [...base]
+  }
+  private async logAutoWatch(params: {
+    source: 'ws' | 'poll'
+    result: string
+    messageId?: string
+    chatId?: string
+    senderType?: string
+    ruleName?: string
+    detail?: string
+  }) {
+    const note = formatAutoWatchLog(params)
+    await this.db.edit((s) => log(s, note)).catch(() => {})
+  }
   get s() {
     return this.db.state
   }
   stop() {
     this.closing = true
     this.debounceBuckets.clear()
+    this.autoWatchPollRooms.clear()
+    this.polledMessageIds.clear()
   }
   private assert(j: Job, actor?: string) {
     const t = this.s.topics[j.topic]
@@ -514,11 +586,7 @@ export class Engine {
     }
     const normalEligible = isHuman && !m.mentionsOther && allowed(this.s, m)
     if (!normalEligible) {
-      if (!m.dm) {
-        const matched = matchAutoWatchRule(this.s, m, this.managedIds())
-        if (matched) return this.enqueueAutoWatch(m, matched.feature, matched.rule)
-      }
-      return
+      return this.handleAutoWatchCandidate(m)
     }
     let result
     try {
@@ -563,11 +631,7 @@ export class Engine {
     }
     if (!result) return
     if ('tryAutoWatch' in result) {
-      if (!m.dm) {
-        const matched = matchAutoWatchRule(this.s, m, this.managedIds())
-        if (matched) return this.enqueueAutoWatch(m, matched.feature, matched.rule)
-      }
-      return
+      return this.handleAutoWatchCandidate(m)
     }
     if (result.stop) {
       if (result.hint && allowed(this.s, m))
@@ -588,8 +652,33 @@ export class Engine {
     }
     return result.id
   }
+  private async handleAutoWatchCandidate(m: Incoming) {
+    if (m.dm || !m.room) return
+    const diagnosis = diagnoseAutoWatchMatch(
+      this.s,
+      m,
+      this.managedIds(),
+      this.knownIdentities()
+    )
+    if (diagnosis.matched) {
+      return this.enqueueAutoWatch(m, diagnosis.matched.feature, diagnosis.matched.rule)
+    }
+    if (diagnosis.watched || m.source === 'poll') {
+      await this.logAutoWatch({
+        source: m.source === 'poll' ? 'poll' : 'ws',
+        messageId: m.id,
+        chatId: m.room,
+        senderType: m.senderType || (m.isBotSender ? 'app' : 'user'),
+        ruleName: diagnosis.ruleName,
+        result: 'skipped:' + diagnosis.reason
+      })
+    }
+    return undefined
+  }
   private async enqueueAutoWatch(m: Incoming, feature: Feature, rule: AutoWatchRule) {
     const now = this.clock()
+    const source: 'ws' | 'poll' = m.source === 'poll' ? 'poll' : 'ws'
+    const senderType = m.senderType || (m.isBotSender ? 'app' : 'user')
     const contentSource = m.text.trim() || m.files.map((f) => f.name).join(' ')
     const fp = extractFingerprint(m.room, contentSource)
     const bucketKey = hash('aw-bucket', feature.key, rule.id, fp)
@@ -598,7 +687,17 @@ export class Engine {
     const existingBucket = this.debounceBuckets.get(bucketKey)
     if (existingBucket) {
       const freshEvent = await this.db.edit((s) => this.mark(s, m, m.id))
-      if (!freshEvent) return
+      if (!freshEvent) {
+        await this.logAutoWatch({
+          source,
+          messageId: m.id,
+          chatId: m.room,
+          senderType,
+          ruleName: rule.name,
+          result: 'skipped:duplicate'
+        })
+        return
+      }
       existingBucket.count++
       existingBucket.lastAt = Math.max(existingBucket.lastAt, m.time)
       existingBucket.lastMsg = m
@@ -606,6 +705,14 @@ export class Engine {
       if (m.text.trim() && existingBucket.samples.length < 3) {
         existingBucket.samples.push(m.text.trim().slice(0, 400))
       }
+      await this.logAutoWatch({
+        source,
+        messageId: m.id,
+        chatId: m.room,
+        senderType,
+        ruleName: rule.name,
+        result: 'merged'
+      })
       return
     }
 
@@ -617,21 +724,53 @@ export class Engine {
         brokeCooldown = true
         suppressedBefore = cd.suppressedCount || 0
       } else {
-        await this.db.edit((s) => {
-          if (!this.mark(s, m, m.id)) return
+        const freshCooldownEvent = await this.db.edit((s) => {
+          if (!this.mark(s, m, m.id)) return false
           s.autoWatchState ||= { cooldowns: {}, hourly: {} }
           const cur = s.autoWatchState.cooldowns[bucketKey]
           if (cur) {
             cur.suppressedCount = (cur.suppressedCount || 0) + 1
             cur.lastSuppressedAt = now
           }
+          log(
+            s,
+            formatAutoWatchLog({
+              source,
+              messageId: m.id,
+              chatId: m.room,
+              senderType,
+              ruleName: rule.name,
+              result: 'skipped:cooldown'
+            })
+          )
+          return true
         })
+        if (!freshCooldownEvent) {
+          await this.logAutoWatch({
+            source,
+            messageId: m.id,
+            chatId: m.room,
+            senderType,
+            ruleName: rule.name,
+            result: 'skipped:duplicate'
+          })
+        }
         return
       }
     }
 
     const freshEvent = await this.db.edit((s) => this.mark(s, m, m.id))
-    if (!freshEvent) return
+    if (!freshEvent) {
+      await this.logAutoWatch({
+        source,
+        messageId: m.id,
+        chatId: m.room,
+        senderType,
+        ruleName: rule.name,
+        result: 'skipped:duplicate'
+      })
+      return
+    }
 
     const bucket: DebounceBucket = {
       key: bucketKey,
@@ -652,11 +791,126 @@ export class Engine {
       samples: m.text.trim() ? [m.text.trim().slice(0, 400)] : []
     }
     this.debounceBuckets.set(bucketKey, bucket)
+    await this.logAutoWatch({
+      source,
+      messageId: m.id,
+      chatId: m.room,
+      senderType,
+      ruleName: rule.name,
+      result: 'enqueued'
+    })
     if (rule.debounceSec === 0) {
       this.debounceBuckets.delete(bucketKey)
       return this.triggerAutoWatchBucket(bucket, now)
     }
     return undefined
+  }
+  async pollAutoWatch(now = this.clock()) {
+    if (
+      this.closing ||
+      !this.io.pollRoomBotMessages ||
+      !this.s.identity.owner ||
+      !this.s.identity.tenant ||
+      !this.s.identity.app
+    ) {
+      return
+    }
+    const chatIds = collectPollableAutoWatchChatIds(this.s)
+    const activeSet = new Set(chatIds)
+    for (const [room, st] of this.autoWatchPollRooms) {
+      if (!activeSet.has(room) && !st.inFlight) this.autoWatchPollRooms.delete(room)
+    }
+    if (this.polledMessageIds.size > 0) {
+      for (const [msgId, ts] of this.polledMessageIds) {
+        if (now - ts > AUTO_WATCH_POLL_SEEN_TTL_MS || this.polledMessageIds.size > 500) {
+          this.polledMessageIds.delete(msgId)
+        }
+      }
+    }
+    if (!chatIds.length) return
+
+    const managed = this.managedIds()
+    const known = this.knownIdentities()
+    for (const chatId of chatIds) {
+      if (this.closing) return
+      let roomState = this.autoWatchPollRooms.get(chatId)
+      if (!roomState) {
+        // Establish startup/enable baseline watermark so pre-existing historical messages are never replayed.
+        roomState = {
+          watchStartedAtMs: now,
+          watermarkMs: now,
+          nextPollAt: now + AUTO_WATCH_POLL_INTERVAL_MS,
+          inFlight: false,
+          consecutiveErrors: 0
+        }
+        this.autoWatchPollRooms.set(chatId, roomState)
+        continue
+      }
+      if (roomState.inFlight || now < roomState.nextPollAt) continue
+      roomState.inFlight = true
+      try {
+        const startTimeSec = Math.max(
+          0,
+          Math.floor(roomState.watermarkMs / 1000) - AUTO_WATCH_POLL_OVERLAP_SEC
+        )
+        const fetched = await this.io.pollRoomBotMessages(chatId, startTimeSec, {
+          pageSize: 20,
+          tenant: this.s.identity.tenant,
+          managedIds: managed,
+          knownIdentities: known
+        })
+        roomState.consecutiveErrors = 0
+        roomState.nextPollAt = this.clock() + AUTO_WATCH_POLL_INTERVAL_MS
+        const ordered = [...fetched].sort((a, b) => a.time - b.time || a.id.localeCompare(b.id))
+        let maxTime = roomState.watermarkMs
+        for (const msg of ordered) {
+          if (this.closing) break
+          if (!Number.isFinite(msg.time) || msg.time < roomState.watchStartedAtMs) continue
+          maxTime = Math.max(maxTime, msg.time)
+          if (this.polledMessageIds.has(msg.id)) continue
+          this.polledMessageIds.set(msg.id, now)
+          if (isManagedSelfMessage(msg, managed)) {
+            await this.logAutoWatch({
+              source: 'poll',
+              messageId: msg.id,
+              chatId,
+              senderType: msg.senderType || 'app',
+              result: 'skipped:managed_bot'
+            })
+            continue
+          }
+          if (this.s.seen[hash('msg', msg.id)]) {
+            await this.logAutoWatch({
+              source: 'poll',
+              messageId: msg.id,
+              chatId,
+              senderType: msg.senderType || 'app',
+              result: 'skipped:duplicate'
+            })
+            continue
+          }
+          await this.receive(msg.source === 'poll' ? msg : { ...msg, source: 'poll' })
+        }
+        roomState.watermarkMs = maxTime
+      } catch (err) {
+        roomState.consecutiveErrors++
+        const backoffMs =
+          roomState.consecutiveErrors === 1
+            ? AUTO_WATCH_POLL_BACKOFF_BASE_MS
+            : AUTO_WATCH_POLL_BACKOFF_MAX_MS
+        roomState.nextPollAt = this.clock() + backoffMs
+        const code = err instanceof FeishuApiError ? String(err.code) : 'network'
+        await this.logAutoWatch({
+          source: 'poll',
+          chatId,
+          result: 'poll_error',
+          detail: 'code=' + code
+        })
+      } finally {
+        roomState.inFlight = false
+        if (!activeSet.has(chatId)) this.autoWatchPollRooms.delete(chatId)
+      }
+    }
   }
   async flushAutoWatch(now = this.clock()) {
     if (this.closing || !this.debounceBuckets.size) return
@@ -675,11 +929,27 @@ export class Engine {
     }
   }
   private async triggerAutoWatchBucket(bucket: DebounceBucket, now = this.clock()) {
+    const source: 'ws' | 'poll' = bucket.firstMsg.source === 'poll' ? 'poll' : 'ws'
+    const senderType =
+      bucket.firstMsg.senderType || (bucket.firstMsg.isBotSender ? 'app' : 'user')
     const result = await this.db.edit((s) => {
       if (this.closing) return undefined
       const f = s.rules.features.find((x) => x.key === bucket.featureKey && x.enabled)
       const rule = f?.autoWatch?.find((r) => r.id === bucket.ruleId && r.enabled)
-      if (!f || !rule || !rule.chatIds.includes(bucket.room)) return undefined
+      if (!f || !rule || !rule.chatIds.includes(bucket.room)) {
+        log(
+          s,
+          formatAutoWatchLog({
+            source,
+            messageId: bucket.firstMsg.id,
+            chatId: bucket.room,
+            senderType,
+            ruleName: bucket.ruleName,
+            result: 'skipped:rule_disabled'
+          })
+        )
+        return undefined
+      }
 
       const activeInRoom = Object.values(s.jobs).filter(
         (j) =>
@@ -689,7 +959,18 @@ export class Engine {
           j.stage !== 'review'
       ).length
       if (activeInRoom >= rule.maxConcurrent) {
-        log(s, `群消息监听「${rule.name}」已达单群并发上限（${rule.maxConcurrent}），已跳过触发`)
+        log(
+          s,
+          formatAutoWatchLog({
+            source,
+            messageId: bucket.firstMsg.id,
+            chatId: bucket.room,
+            senderType,
+            ruleName: rule.name,
+            result: 'skipped:max_concurrent',
+            detail: `单群并发上限(${rule.maxConcurrent})`
+          })
+        )
         return undefined
       }
 
@@ -699,7 +980,18 @@ export class Engine {
       )
       if (recentHourly.length >= rule.maxPerHour) {
         s.autoWatchState.hourly[bucket.room] = recentHourly
-        log(s, `群消息监听「${rule.name}」已达单群每小时上限（${rule.maxPerHour}），已跳过触发`)
+        log(
+          s,
+          formatAutoWatchLog({
+            source,
+            messageId: bucket.firstMsg.id,
+            chatId: bucket.room,
+            senderType,
+            ruleName: rule.name,
+            result: 'skipped:max_per_hour',
+            detail: `每小时上限(${rule.maxPerHour})`
+          })
+        )
         return undefined
       }
       s.autoWatchState.hourly[bucket.room] = [...recentHourly, now]
@@ -728,8 +1020,20 @@ export class Engine {
         needsYouToOwnerDm: rule.needsYouToOwnerDm,
         ...(bucket.samples.length > 1 ? { samples: bucket.samples } : {})
       }
+      const claimed = claimAutoWatch(s, bucket.firstMsg, f, rule, aw, now)
+      log(
+        s,
+        formatAutoWatchLog({
+          source,
+          messageId: bucket.firstMsg.id,
+          chatId: bucket.room,
+          senderType,
+          ruleName: rule.name,
+          result: 'dispatched'
+        })
+      )
       return {
-        ...claimAutoWatch(s, bucket.firstMsg, f, rule, aw, now),
+        ...claimed,
         allowLowNoiseReaction: rule.allowLowNoiseReaction
       }
     })
@@ -1383,6 +1687,12 @@ export class Engine {
       if (msg.own || msg.senderId === this.s.identity.self || msg.senderId === this.s.identity.app) {
         return this.s.identity.name || '机器人'
       }
+      if (msg.senderId) {
+        const known = this.knownIdentities().find((p) =>
+          [p.id, p.openId, p.appId].includes(msg.senderId)
+        )
+        if (known && !isGenericBotName(known.name)) return known.name.trim().slice(0, 24)
+      }
       return '机器人'
     }
     const uidKey = msg.senderId
@@ -1411,8 +1721,16 @@ export class Engine {
   }
   private async resolveSenderName(m: Incoming): Promise<string> {
     if (m.isBotSender || (m.senderType && m.senderType !== 'user')) {
-      if (m.senderName && m.senderName.trim() && m.senderName !== '未命名') {
-        return m.senderName.trim().slice(0, 24)
+      if (!isGenericBotName(m.senderName)) {
+        return m.senderName!.trim().slice(0, 24)
+      }
+      const ids = new Set(extractSenderIdentifiers(m))
+      if (ids.size > 0) {
+        const known = this.knownIdentities().find((p) =>
+          [p.id, p.openId, p.appId].some((id) => Boolean(id && ids.has(id.trim()))) &&
+          !isGenericBotName(p.name)
+        )
+        if (known) return known.name.trim().slice(0, 24)
       }
       return '外部机器人'
     }

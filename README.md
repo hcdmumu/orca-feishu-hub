@@ -1,4 +1,4 @@
-# Feishu Hub 2.6.0-rc.5
+# Feishu Hub 2.6.0-rc.6
 
 **多飞书应用同时在线，Orca Bot 独立访问与安全管控（允许人员范围三选一、群内待确认卡片三选一），泛化群消息监听（免@监听 + 防风暴 + 群/成员/外部机器人复选框勾选）、群内低扰标记协议，以及原生 Markdown 渲染与私聊自动开话题。** 底层插件标识保持 `local.feishu-topics` 不变，升级安装自动继承已有凭据、头像、配置与会话映射。
 
@@ -28,9 +28,11 @@
    - 参照 `go-bots` 重构上下文格式：显式置顶 `[被引用消息]`、本地时间 + 实名 + `[bot]` + `↳` 缩进时间线并包裹于 `<UNTRUSTED_CHAT_HISTORY>`；持久化话题增量游标（`seen` / `lastSeenMessageId` / `lastSeenAtMs`），后续追问仅发游标后新消息，无新消息/无附件/无异常时完全省略空块；引用消息空 `@机器人` 不再误填「请检查随附资料」。
    - 按会话维度持久化桥接规则指纹（`syncedRulesHash` / `syncedChatId` / `chatRules`），首轮注入一次简洁规则，同一会话后续追问仅发增量消息体与单行回执标记。
    - 持久化每个绑定话题的已回传游标（`lastDeliveredAt` / `lastDeliveredTextHash` / `lastObservedActivityAt` / `watchActive`），为已连接且已验证主人的飞书应用维护轻量后台异步监听（活跃话题 4 秒、静默话题 20 秒、24 小时自动停止），同步支持独立会话与固定会话安全隔离。
-7. **泛化群消息监听（免@监听 + 分层卡片 + 防风暴 + 未发言外部机器人发现）**：
+7. **泛化群消息监听（免@监听 + 分层卡片 + 防风暴 + 外部机器人双保险闭环）**：
    - 每个 Orca Bot 绑定下支持配置多条「群消息监听规则」（默认关闭），规则卡片支持折叠/展开与左缩进层级对齐；主层聚焦 **规则名称**、**监听群聊**（复选框列表）、**监听人员范围**（`群内任意外部机器人` / `仅指定人员或机器人` / `指定人员 + 任意外部机器人`，单群勾选自动联动免重复选群）、**包含关键词 / 正则** 与 **场景附加提示词** 五项核心配置；次层通过默认折叠的 **防刷屏与高级过滤（高级）** 收纳排除词、防抖/冷却/并发/每小时上限、破冷却词与规则级低频开关，并实时展示生效参数摘要。
-   - 点击「读取成员与机器人」优先调用飞书 `GET /open-apis/im/v1/chats/{chat_id}/members/list`（返回 `users[]` 与 `bots[]`，无需机器人发言即可发现群内所有外部应用机器人，接口不可用时自动改用 `/members` 接口），同时保留近期群消息扫描补充自定义 Webhook 机器人；自动按 `open_id` 与 `app_id` 双维排除本插件内已绑定的机器人，并在规则匹配时同时兼容 `open_id` 与 `app_id`。
+   - 点击「读取成员与机器人」优先调用飞书 `GET /open-apis/im/v1/chats/{chat_id}/members/list`（返回 `users[]` 与 `bots[]`，无需机器人发言即可发现群内所有外部应用机器人，接口不可用时自动改用 `/members` 接口），同时保留近期群消息扫描补充自定义 Webhook 机器人；完整提取 `open_id` / `open_bot_id` 与 `app_id`，自动双维排除本插件内已绑定的机器人，并在规则匹配时实现 `app_id` 与 `open_id` / `open_bot_id` 双向无损兼容（升级前仅保存 `app_id` 的旧规则无需重新勾选即可立即命中）。
+   - **长连接 + 轻量增量轮询双保险**：在飞书未开启 `im:message.group_msg.include_bot:read` 权限导致长连接收不到外部机器人推送时，对已配对且在线的已启用监听群以约 10 秒周期自动增量轮询 `GET /open-apis/im/v1/messages`（带启动水位线基线防历史回放、并发防重入锁与 30–60 秒异常退避），并与长连接共用 `s.seen` 去重与防抖管线，确保未来开通推送权限后仍绝对零重复触发。
+   - **外部机器人上下文与真实名称 + 脱敏诊断日志**：历史上下文仅过滤当前应用自身发出的消息，不再误滤外部机器人告警历史；优先从消息与目录缓存展示外部机器人真实名称，并在「排障与日志」中记录脱敏监听事件（仅含来源、消息/群标识、发送者类型、规则名与处理结果，严禁记录正文或密钥）。
    - 0-Token 内容提取与预筛：解析 `text`、`post` 与飞书 `interactive` 卡片（含 Card 1.0/2.0）正文，支持可选 `includePatterns` 与 `excludePatterns` 关键词/正则过滤。
    - 0-Token 防风暴三件套：剥离时间戳、UUID/TraceID/ReqID、URL 查询参数、级别标签与波动数值生成稳定指纹；支持防抖合并（默认 `30s`）、同指纹冷却期（默认 `20m`）静默累加与可选升级词破冷却、单群并发上限（默认 `2`）及每小时触发上限（默认 `60`），并支持可选场景附加提示词 `instructionPrompt`。
 8. **群内低扰输出协议 & 群内待确认卡片定向私发主人**：
@@ -40,17 +42,17 @@
 ## 数据与权限
 
 1. 本机执行级别为 `trusted-worker`，Orca 授权仅 `storage:own` 与 `secrets:own`。
-2. [飞书权限清单](src/scopes.json)包含 12 项应用权限（2 组必选 + 5 组可选），个人身份权限为空；其中 `im:message.group_msg` 属于可选权限组「读取群聊历史与群消息」，仅在需要群历史预取、群消息监听（免@监听）或扫描群内外部机器人时按需开启；事件为 `im.message.receive_v1`，卡片回调为 `card.action.trigger`。
+2. [飞书权限清单](src/scopes.json)包含 13 项应用权限（2 组必选 + 6 组可选），个人身份权限为空；其中 `im:message.group_msg` 属于可选权限组「读取群聊历史与群消息」，`im:message.group_msg.include_bot:read` 属于可选权限组「获取群组中用户和机器人消息」，供后续新建应用按需勾选；事件为 `im.message.receive_v1`，卡片回调为 `card.action.trigger`。
 3. 机器人头像通过 `GET /open-apis/bot/v3/info` 同步，在后台校验飞书官方图片域名、大小与图片魔数后转为安全内嵌数据保存，获取失败时自动使用首字母圆标。
 
 ## 本地安装
 
-1. 需要 macOS 和 Orca 1.4.306 或更高版本。解压安装包，核对 `shasum -a 256 -c feishu-topics-2.6.0-rc.5.zip.sha256` 与 `orca plugin inspect ./feishu-topics-2.6.0-rc.5 --json`。
-2. 本机安装入口为 `orca plugin install ./feishu-topics-2.6.0-rc.5 --json`。请勿转发密钥、配对码、授权链接或二维码。
+1. 需要 macOS 和 Orca 1.4.306 或更高版本。解压安装包，核对 `shasum -a 256 -c feishu-topics-2.6.0-rc.6.zip.sha256` 与 `orca plugin inspect ./feishu-topics-2.6.0-rc.6 --json`。
+2. 本机安装入口为 `orca plugin install ./feishu-topics-2.6.0-rc.6 --json`。请勿转发密钥、配对码、授权链接或二维码。
 
 ## 在工作区复验
 
 1. 使用 Node 22 执行 `npm run typecheck`、`npm test`、`npm run package`。
-2. 执行 `npm run test:transport -- release/feishu-topics-2.6.0-rc.5` 验证多应用 SDK 长连接并发收发、无缝配对与故障隔离。
+2. 执行 `npm run test:transport -- release/feishu-topics-2.6.0-rc.6` 验证多应用 SDK 长连接并发收发、无缝配对与故障隔离。
 3. 执行 `npm run ui:check` 对真实编译面板进行多尺寸亮暗色交互与视觉验收。
 4. 执行 `orca plugin validate`、`orca plugin inspect`、`orca plugin test` 与 `orca plugin check` 核验可安装目录。

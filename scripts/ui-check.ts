@@ -66,7 +66,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.5/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.6/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -99,7 +99,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.5', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.6', { recursive: true })
   const url = await ready
   page = (await command('tab', 'create', '--url', url + '/')).browserPageId
   assert(page)
@@ -422,10 +422,10 @@ try {
   // Verify required checkboxes are checked & disabled, optional are checked & enabled
   assert.equal(
     await evaluate(
-      'document.querySelectorAll("input[data-perm][disabled][checked]").length===2 && document.querySelectorAll("input[data-perm]:not([disabled])").length===5'
+      'document.querySelectorAll("input[data-perm][disabled][checked]").length===2 && document.querySelectorAll("input[data-perm]:not([disabled])").length===6'
     ),
     true,
-    'Permission checkboxes must have 2 locked required + 5 toggleable optional'
+    'Permission checkboxes must have 2 locked required + 6 toggleable optional'
   )
   // Uncheck one optional permission and open scope names fold
   await click('input[data-perm="emoji_reaction"]')

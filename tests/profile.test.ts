@@ -120,7 +120,7 @@ const raw = (data: any = {}) => ({
   content: '@' + robot + ' /销量 周报',
   ...data
 })
-test('真实权限组合回归 · 两个逐字缺项已由群读取覆盖，实测状态单列，申请表仍为 12 项', () => {
+test('真实权限组合回归 · 两个逐字缺项已由群读取覆盖，实测状态单列，申请表仍为 13 项', () => {
   const d = scopeDiff(sample)
   assert.equal(d.literal?.length, 2)
   assert.deepEqual(d.missing, [])
@@ -134,7 +134,7 @@ test('真实权限组合回归 · 两个逐字缺项已由群读取覆盖，实�
     'im:chat:readonly',
     'im:chat.group_info:readonly'
   ])
-  assert.equal(addons.scopes.tenant.length, 12)
+  assert.equal(addons.scopes.tenant.length, 13)
   assert(!addons.scopes.tenant.includes('im:message'))
 })
 test('命名配置 · 显式身份、群归属、限定成员与历史、回复、原卡更新、消息和文件', async () => {

@@ -1,7 +1,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { randomBytes } from 'node:crypto'
 import { NativeBots } from './orca'
-import { Engine } from './engine'
+import { Engine, formatAutoWatchLog } from './engine'
 import { Store, Serial, credentialKey, selectionKey } from './store'
 import { Accounts, emptyApp, reserved } from './accounts'
 import { click, message, connect, dispatcher, Feishu, FeishuApiError, register } from './feishu'
@@ -354,6 +354,9 @@ class Robot {
         this.notify()
       })
       void this.track(engine.watch()).catch(() => {})
+      if (this.status === '在线') {
+        void this.track(engine.pollAutoWatch()).catch(() => {})
+      }
       if (++this.count % 30 === 0) void this.track(engine.maintain()).catch(() => {})
     }, 2500)
   }
@@ -599,8 +602,14 @@ class Robot {
     requireThat(secret, '请重新绑定凭据')
     const app = this.s.identity.app
     const initiallyPaired = this.paired
-    const engine = new Engine(this.db, this.bots, this.io, undefined, () =>
-      this.owner.managedBotIds()
+    const engine = new Engine(
+      this.db,
+      this.bots,
+      this.io,
+      undefined,
+      () => this.owner.managedBotIds(),
+      undefined,
+      () => this.people
     )
     if (initiallyPaired) await engine.recover()
     requireThat(!this.stopped, '插件正在关闭')
@@ -647,8 +656,22 @@ class Robot {
         }
         if (/^(?:ORCA-[A-Z0-9]{6}|配对-)/i.test(m.text.trim())) return
         await engine.receive(m)
-      } catch (e) {
-        await this.db.edit((s) => log(s, reason(e))).catch(() => {})
+      } catch (err) {
+        const msgId = typeof e?.message?.message_id === 'string' ? e.message.message_id : undefined
+        const chatId = typeof e?.message?.chat_id === 'string' ? e.message.chat_id : undefined
+        const senderType =
+          typeof e?.sender?.sender_type === 'string' ? e.sender.sender_type : undefined
+        const note =
+          senderType && senderType !== 'user'
+            ? formatAutoWatchLog({
+                source: 'ws',
+                messageId: msgId,
+                chatId,
+                senderType,
+                result: 'skipped:ws_error'
+              })
+            : reason(err)
+        await this.db.edit((s) => log(s, note)).catch(() => {})
       }
     }
 
@@ -681,6 +704,9 @@ class Robot {
       if (this.engine !== engine || this.stopped) return
       const mapped = s === '在线' && !this.paired ? '待验证主人' : s
       this.change(mapped)
+      if (mapped === '在线') {
+        void this.track(engine.pollAutoWatch()).catch(() => {})
+      }
       if (s === '在线' && Date.now() - this.syncedAt > 5000) {
         void this.track(this.syncInfo(engine).catch(() => {}))
       }
@@ -829,6 +855,9 @@ class Robot {
         }
       }
     })
+    if (this.engine && this.paired && this.status === '在线') {
+      void this.track(this.engine.pollAutoWatch()).catch(() => {})
+    }
   }
   private async removeFeature(input: any) {
     const key = typeof input?.key === 'string' ? input.key : ''

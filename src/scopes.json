@@ -10,6 +10,7 @@
       "im:chat.group_info:readonly",
       "im:chat.members:read",
       "im:message.group_msg",
+      "im:message.group_msg.include_bot:read",
       "im:resource",
       "cardkit:card:write",
       "im:message.reactions:write_only"

@@ -149,7 +149,7 @@ test('Feishu.identify 同步头像与名称，头像获取失败不影响身份�
 })
 
 test('权限勾选：必选锁定不可取消，可选开关同步影响注册 payload 与权限 JSON，缺可选权温和运行', async () => {
-  assert.equal(scopeGroups.length, 7)
+  assert.equal(scopeGroups.length, 8)
   assert.deepEqual(requiredScopeGroupIds, ['core_messaging', 'message_read'])
 
   // Even when passing empty array, required scopes remain locked

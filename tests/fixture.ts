@@ -142,6 +142,7 @@ export class IO implements Transport {
   reactions: string[] = []
   rows: Msg[] = []
   roomName?: (room: string) => Promise<string | undefined>
+  pollRoomBotMessages?: Transport['pollRoomBotMessages']
   async react(m: Incoming, emoji: string) {
     this.reactions.push(emoji)
   }

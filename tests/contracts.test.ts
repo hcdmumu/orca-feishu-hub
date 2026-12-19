@@ -123,7 +123,8 @@ test('富文本图片与文件引用解析、删除标记与转发识别', () =>
   )
 })
 test('权限清单同源，缺权与未知分开，事件不混入范围', () => {
-  assert.equal(scopes.length, 12)
+  assert.equal(scopes.length, 13)
+  assert(scopes.includes('im:message.group_msg.include_bot:read'))
   assert.deepEqual(addons.scopes.tenant, scopes)
   assert.deepEqual(addons.scopes.user, [])
   assert.equal(addons.preset, false)
@@ -187,7 +188,7 @@ test('历史分页过滤其他群、撤回、自身卡片、未来时间和其�
           { ...row, thread_id: 'x' },
           { ...row, deleted: true },
           { ...row, create_time: '6001' },
-          { ...row, sender: { sender_type: 'app' } }
+          { ...row, sender: { id: 'demo', sender_type: 'app' } }
         ],
         has_more: true,
         page_token: 'two'
