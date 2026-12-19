@@ -66,7 +66,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.5.0-rc.4/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.1/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -76,7 +76,7 @@ const goto = async (path: string) => {
 }
 
 try {
-  await mkdir('evidence/2.5.0-rc.4', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.1', { recursive: true })
   const url = await ready
   page = (await command('tab', 'create', '--url', url + '/')).browserPageId
   assert(page)
@@ -177,12 +177,30 @@ try {
   await theme('light')
   await shot('12-editor-fold-bind-1080-light', '复用固定会话')
 
+  // Verify Auto-Watch section + add & expand rule + im:message.group_msg hint + Needs you DM redirect toggle
+  await size(582, 860)
+  await theme('dark')
+  await wait('群内自动关注（免 @ 监听）')
+  await wait('群会话 Needs you 定向推送主人私聊')
+  await act('addWatchRule')
+  await wait('发送者匹配模式')
+  await wait('允许群内低扰表情协议')
+  await click('input[data-watch-chat="project"]')
+  await click('input[data-watch-bool="enabled"]')
+  await shot('12b-editor-autowatch-582-dark', '群内自动关注（免 @ 监听）')
+  await theme('light')
+  await shot('12c-editor-autowatch-582-light', '群内自动关注（免 @ 监听）')
+  await size(1080, 900)
+  await theme('dark')
+  await shot('12d-editor-autowatch-1080-dark', '发送者匹配模式')
+
   // Save editor changes & verify persistence across reload
   await act('save')
   await wait('已保存「云帆助手」')
   await command('reload')
   await wait('复用固定会话')
-  console.log('PASS Bot 编辑页 3 种回复样式预览 + 2 种原生新话题模式（含 Home 当前主会话）保存与重载')
+  await wait('自动关注 1 条')
+  console.log('PASS Bot 编辑页 3 种回复样式预览 + 2 种原生新话题模式 + 群内自动关注规则保存与重载')
 
   // 3. Add Robot & Permission Checkboxes + Auth Link & QR Code
   await size(582, 860)

@@ -31,7 +31,8 @@ test('1. 品牌更名为 Feishu Hub，保持插件标识 local.feishu-topics 与
   const manifest = JSON.parse(readFileSync('plugin/orca-plugin.json', 'utf8'))
   assert.equal(manifest.id, 'feishu-topics')
   assert.equal(manifest.name, 'Feishu Hub')
-  assert.equal(manifest.version, '2.5.0-rc.4')
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+  assert.equal(manifest.version, pkg.version)
   assert.equal(manifest.contributes.panels[0].title, 'Feishu Hub')
   assert.equal(manifest.contributes.statusBarItems[0].text, 'Feishu Hub')
   assert.deepEqual(

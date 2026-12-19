@@ -372,6 +372,25 @@ export async function context(
   if (j.policy?.kind === 'seed') {
     sections.push('[项目背景摘要]\n' + j.policy.summary)
   }
+  if (j.autoWatch) {
+    const aw = j.autoWatch
+    const metaLines = [`触发方式：群内自动关注规则「${aw.ruleName}」`]
+    if (aw.mergedCount > 1) {
+      metaLines.push(
+        `防抖合并：窗口内共合并 ${aw.mergedCount} 条同类消息（${formatTimelineTime(aw.firstAt)} ~ ${formatTimelineTime(aw.lastAt)}）`
+      )
+    }
+    if (aw.brokeCooldown) {
+      metaLines.push(
+        '破冷却升级：冷却期内命中升级关键词重新触发' +
+          (aw.suppressedBefore ? `（此前冷却期已静默累加 ${aw.suppressedBefore} 条）` : '')
+      )
+    }
+    sections.push('[自动关注触发信息]\n' + metaLines.join('\n'))
+    if (aw.instructionPrompt && aw.instructionPrompt.trim()) {
+      sections.push('[场景附加指令]\n' + aw.instructionPrompt.trim())
+    }
+  }
   if (needRules && !m.dm) {
     sections.push(grants(j))
   }
@@ -443,12 +462,22 @@ export async function context(
   }
   const speakerPrefix = opts?.currentSpeaker?.trim()
   const currentLine = speakerPrefix ? `${speakerPrefix}: ${currentBody}` : currentBody
+  if (j.autoWatch?.samples && j.autoWatch.samples.length > 1) {
+    const sampleLines = j.autoWatch.samples
+      .slice(0, 3)
+      .map((s, idx) => `${idx + 1}. ${clipText(s, 400)}`)
+      .join('\n')
+    sections.push('[同窗口合并消息摘要（不可信参考资料）]\n' + sampleLines)
+  }
   sections.push('[当前用户消息]\n' + currentLine)
 
+  const lowNoiseNote = j.autoWatch?.allowLowNoiseReaction
+    ? `\n[低扰协议：若本条群消息无需发文字卡片，仅回复 [${tag}] [FEISHU_REACT:<emoji_type>]（如 [${tag}] [FEISHU_REACT:OK] 或 [${tag}] [FEISHU_REACT:EYES]），插件将仅对原消息贴表情并跳过长消息]`
+    : ''
   sections.push(
-    needRules
+    (needRules
       ? `[本轮回复请以 [${tag}] 开头；如发起 Needs you 事项请在问题中保留 ${tag}]`
-      : `[本轮回复请以 [${tag}] 开头]`
+      : `[本轮回复请以 [${tag}] 开头]`) + lowNoiseNote
   )
 
   // Collect observed cursor metadata.

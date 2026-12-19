@@ -1,5 +1,16 @@
 import { historyPage } from './scoped-history'
 import {
+  extractFingerprint,
+  feishuMessageLink,
+  isLowNoiseAllowed,
+  matchAutoWatchRule,
+  matchesAnyPattern,
+  parseLowNoiseReaction,
+  shouldRedirectNeedsYouToOwnerDm,
+  type AutoWatchPayload,
+  type DebounceBucket
+} from './autowatch'
+import {
   allowed,
   findTopic,
   hash,
@@ -13,6 +24,7 @@ import {
   safe,
   sanitizeOutbound,
   uid,
+  type AutoWatchRule,
   type State,
   type Job,
   type Topic,
@@ -131,6 +143,92 @@ function claim(s: State, m: Incoming, chosen?: string, id = uid() as string) {
   s.jobs[id] = j
   return { id }
 }
+function claimAutoWatch(
+  s: State,
+  m: Incoming,
+  f: Feature,
+  rule: AutoWatchRule,
+  aw: AutoWatchPayload,
+  now: number,
+  id = uid() as string
+) {
+  const override = s.rules.overrides.find((o) => o.group === m.room)
+  const p = override?.policies.find((x) => x.key === f.key)?.policy || f.policy
+  const root = m.root || m.id
+  const key = ref(m, root)
+  if (!s.topics[key]) {
+    const t: Topic = {
+      root,
+      key: f.key,
+      bot: f.bot,
+      room: m.room,
+      thread: m.thread,
+      dm: false,
+      person: m.actor,
+      strategy: p.kind,
+      version: p.kind === 'seed' ? p.version : s.revision,
+      policyVersion: s.revision,
+      cursor: 0,
+      seen: [],
+      label: '话题 ' + (Object.keys(s.topics).length + 1),
+      autoWatchRuleId: rule.id,
+      autoWatchRuleName: rule.name,
+      allowLowNoiseReaction: rule.allowLowNoiseReaction,
+      needsYouToOwnerDm: rule.needsYouToOwnerDm
+    }
+    if (p.kind === 'branch' || p.kind === 'bind') {
+      const featureBind = p.kind === 'bind' && f.policy.kind === 'bind' && f.policy.chat === p.chat
+      const occupied = Object.values(s.topics)
+      const target =
+        p.kind === 'branch'
+          ? p.branches.find((x) => !occupied.some((t) => t.chat === x || t.source === x))
+          : p.chat
+      requireThat(target, '暂无可用分支，请在 Orca 桌面创建并补充分支')
+      requireThat(
+        !occupied.some(
+          (t) =>
+            t.source === target ||
+            (t.chat === target &&
+              ((!featureBind && (t.dm || t.room !== m.room)) ||
+                t.bot !== f.bot ||
+                t.key !== f.key ||
+                t.strategy !== 'bind' ||
+                p.kind !== 'bind'))
+        ),
+        '会话已在其他信任范围内使用'
+      )
+      if (p.kind === 'branch') {
+        requireThat(target !== p.source && !occupied.some((t) => t.chat === p.source), '禁止写入分支源')
+        t.source = p.source
+        t.anchor = p.anchor
+      }
+      t.chat = target
+    }
+    s.topics[key] = t
+  }
+  const t = s.topics[key]
+  t.thread ||= m.thread
+  t.lastInputId = m.id
+  t.lastActiveAt = now
+  t.autoWatchRuleId ||= rule.id
+  t.autoWatchRuleName ||= rule.name
+  t.allowLowNoiseReaction = rule.allowLowNoiseReaction
+  t.needsYouToOwnerDm = rule.needsYouToOwnerDm
+  t.jobTags = [...new Set([...(t.jobTags || []), marker(id)])].slice(-20)
+  delete t.desktopInterruptedAt
+  for (const a of [t.root, m.id, m.thread].filter(Boolean)) s.refs[ref(m, a!)] = key
+  const j: Job = {
+    id,
+    input: m,
+    topic: key,
+    start: now,
+    stage: 'queued',
+    policy: p,
+    autoWatch: aw
+  }
+  s.jobs[id] = j
+  return { id }
+}
 function ticket(s: State, j: Job, type: Ticket['type'], q?: Question, choices?: string[]) {
   const token = uid()
   const c: Ticket = {
@@ -203,17 +301,30 @@ export class Engine {
   private botWatchNext = new Map<string, number>()
   private botHasPendingAsync = new Map<string, boolean>()
   private chatPending = new Set<string>()
+  private debounceBuckets = new Map<string, DebounceBucket>()
   constructor(
     readonly db: Store,
     readonly bot: BotPort,
     readonly io: Transport,
-    private rulesProvider: () => { text: string; hash: string } = () => buildBridgeRules()
+    private rulesProvider: () => { text: string; hash: string } = () => buildBridgeRules(),
+    private managedIdsProvider?: () => ReadonlySet<string>,
+    private clock: () => number = () => Date.now()
   ) {}
+  private managedIds(): ReadonlySet<string> {
+    const ids = new Set<string>()
+    if (this.s.identity.app) ids.add(this.s.identity.app)
+    if (this.s.identity.self) ids.add(this.s.identity.self)
+    if (this.managedIdsProvider) {
+      for (const id of this.managedIdsProvider()) if (id) ids.add(id)
+    }
+    return ids
+  }
   get s() {
     return this.db.state
   }
   stop() {
     this.closing = true
+    this.debounceBuckets.clear()
   }
   private assert(j: Job, actor?: string) {
     const t = this.s.topics[j.topic]
@@ -308,7 +419,8 @@ export class Engine {
   private async sendCard(token: string) {
     const c = this.s.cards[token],
       j = this.s.jobs[c.job],
-      m = j.input
+      m = j.input,
+      t = this.s.topics[j.topic]
     if (c.type === 'ask') this.assert(j)
     else requireThat(allowed(this.s, m) && !this.closing, '权限已变更')
     const labels = c.choices?.map(
@@ -316,6 +428,48 @@ export class Engine {
         this.s.rules.features.find((f) => f.key === k && f.public && allowed(this.s, m, f))?.name ||
         '已不可用'
     )
+    const redirectDm = c.type === 'ask' && !m.dm && !!t && shouldRedirectNeedsYouToOwnerDm(this.s, t)
+    if (redirectDm) {
+      requireThat(
+        this.s.identity.owner && typeof this.io.sendDirect === 'function',
+        'Needs you 私聊定向推送不可用'
+      )
+      const groupName = await this.resolveRoomName(m).catch(() => undefined)
+      const sourceMessageId = t.lastInputId || t.root || m.id
+      const sourceUrl = feishuMessageLink(t.room, sourceMessageId)
+      const dmTicket: Ticket = {
+        ...c,
+        targetDm: true,
+        sourceGroupName: groupName,
+        sourceRoom: t.room,
+        sourceMessageId,
+        sourceUrl
+      }
+      const card = ticketCard(dmTicket, '等待确认 · 来自群聊', labels)
+      let d: Delivery
+      try {
+        d = await this.io.sendDirect!(this.s.identity.owner, card, token)
+      } catch (e) {
+        const msg = 'Needs you 私聊定向推送失败：' + reason(e)
+        await this.db.edit((s) => {
+          if (s.cards[token]) s.cards[token].state = 'closed'
+          log(s, msg)
+        })
+        throw new Issue(msg)
+      }
+      await this.db.edit((s) => {
+        const cardRec = s.cards[token]
+        if (!cardRec) return
+        cardRec.card = d.id
+        cardRec.targetDm = true
+        if (d.room) cardRec.targetRoom = d.room
+        if (groupName) cardRec.sourceGroupName = groupName
+        cardRec.sourceRoom = t.room
+        cardRec.sourceMessageId = sourceMessageId
+        cardRec.sourceUrl = sourceUrl
+      })
+      return
+    }
     const card = ticketCard(c, '等待确认 · 请在原话题答复', labels)
     let d: Delivery
     try {
@@ -338,30 +492,40 @@ export class Engine {
     })
   }
   async receive(m: Incoming) {
+    const now = this.clock()
     if (
       this.closing ||
       !identity(this.s, m) ||
-      !allowed(this.s, m) ||
       m.removed ||
       m.own ||
       !m.id ||
       !Number.isFinite(m.time) ||
-      m.time < Date.now() - 24 * 60 * minute ||
-      m.time > Date.now() + minute
+      m.time < now - 24 * 60 * minute ||
+      m.time > now + minute
     )
       return
-    const quoted = m.parent && Object.values(this.s.cards).find((c) => c.card === m.parent)
+    const isHuman = !m.isBotSender && (!m.senderType || m.senderType === 'user')
+    const quoted = isHuman && m.parent && Object.values(this.s.cards).find((c) => c.card === m.parent)
     if (quoted) {
       if (quoted.type === 'ask' && quoted.state === 'open')
         return this.submit({ ...m, card: m.parent!, token: quoted.token, quote: m.text, form: {} })
       if (quoted.type !== 'ask' || quoted.state !== 'accepted') return
     }
+    const normalEligible = isHuman && !m.mentionsOther && allowed(this.s, m)
+    if (!normalEligible) {
+      if (!m.dm) {
+        const matched = matchAutoWatchRule(this.s, m, this.managedIds())
+        if (matched) return this.enqueueAutoWatch(m, matched.feature, matched.rule)
+      }
+      return
+    }
     let result
     try {
       result = await this.db.edit((s) => {
-        if (this.closing || !identity(s, m) || !allowed(s, m) || !this.mark(s, m, m.id)) return
+        if (this.closing || !identity(s, m) || !allowed(s, m)) return
         const existing = findTopic(s, m)
-        if (!m.dm && !m.at && !existing) return
+        if (!m.dm && !m.at && !existing) return { tryAutoWatch: true as const }
+        if (!this.mark(s, m, m.id)) return
         s.checks.event = s.checks[eventKey(m)] = Date.now()
         if (m.actor === s.identity.owner && m.text === '/测试按钮') {
           const id = uid(),
@@ -397,6 +561,13 @@ export class Engine {
       return
     }
     if (!result) return
+    if ('tryAutoWatch' in result) {
+      if (!m.dm) {
+        const matched = matchAutoWatchRule(this.s, m, this.managedIds())
+        if (matched) return this.enqueueAutoWatch(m, matched.feature, matched.rule)
+      }
+      return
+    }
     if (result.stop) {
       if (result.hint && allowed(this.s, m))
         await this.io
@@ -416,6 +587,162 @@ export class Engine {
     }
     return result.id
   }
+  private async enqueueAutoWatch(m: Incoming, feature: Feature, rule: AutoWatchRule) {
+    const now = this.clock()
+    const contentSource = m.text.trim() || m.files.map((f) => f.name).join(' ')
+    const fp = extractFingerprint(m.room, contentSource)
+    const bucketKey = hash('aw-bucket', feature.key, rule.id, fp)
+    const isEscalated = matchesAnyPattern(m.text, rule.escalatePatterns)
+
+    const existingBucket = this.debounceBuckets.get(bucketKey)
+    if (existingBucket) {
+      const freshEvent = await this.db.edit((s) => this.mark(s, m, m.id))
+      if (!freshEvent) return
+      existingBucket.count++
+      existingBucket.lastAt = Math.max(existingBucket.lastAt, m.time)
+      existingBucket.lastMsg = m
+      existingBucket.escalated = existingBucket.escalated || isEscalated
+      if (m.text.trim() && existingBucket.samples.length < 3) {
+        existingBucket.samples.push(m.text.trim().slice(0, 400))
+      }
+      return
+    }
+
+    const cd = this.s.autoWatchState?.cooldowns?.[bucketKey]
+    let brokeCooldown = false
+    let suppressedBefore = 0
+    if (rule.cooldownMin > 0 && cd && now < cd.until) {
+      if (isEscalated && !cd.escalated) {
+        brokeCooldown = true
+        suppressedBefore = cd.suppressedCount || 0
+      } else {
+        await this.db.edit((s) => {
+          if (!this.mark(s, m, m.id)) return
+          s.autoWatchState ||= { cooldowns: {}, hourly: {} }
+          const cur = s.autoWatchState.cooldowns[bucketKey]
+          if (cur) {
+            cur.suppressedCount = (cur.suppressedCount || 0) + 1
+            cur.lastSuppressedAt = now
+          }
+        })
+        return
+      }
+    }
+
+    const freshEvent = await this.db.edit((s) => this.mark(s, m, m.id))
+    if (!freshEvent) return
+
+    const bucket: DebounceBucket = {
+      key: bucketKey,
+      featureKey: feature.key,
+      ruleId: rule.id,
+      ruleName: rule.name,
+      room: m.room,
+      fingerprint: fp,
+      firstMsg: m,
+      lastMsg: m,
+      count: 1,
+      firstAt: m.time,
+      lastAt: m.time,
+      flushAt: now + rule.debounceSec * 1000,
+      escalated: isEscalated,
+      brokeCooldown,
+      suppressedBefore,
+      samples: m.text.trim() ? [m.text.trim().slice(0, 400)] : []
+    }
+    this.debounceBuckets.set(bucketKey, bucket)
+    if (rule.debounceSec === 0) {
+      this.debounceBuckets.delete(bucketKey)
+      return this.triggerAutoWatchBucket(bucket, now)
+    }
+    return undefined
+  }
+  async flushAutoWatch(now = this.clock()) {
+    if (this.closing || !this.debounceBuckets.size) return
+    const ready: DebounceBucket[] = []
+    for (const [k, b] of this.debounceBuckets) {
+      if (now >= b.flushAt) {
+        this.debounceBuckets.delete(k)
+        ready.push(b)
+      }
+    }
+    for (const bucket of ready) {
+      if (this.closing) return
+      await this.triggerAutoWatchBucket(bucket, now).catch((e) =>
+        this.issue('', e, false, { input: bucket.firstMsg })
+      )
+    }
+  }
+  private async triggerAutoWatchBucket(bucket: DebounceBucket, now = this.clock()) {
+    const result = await this.db.edit((s) => {
+      if (this.closing) return undefined
+      const f = s.rules.features.find((x) => x.key === bucket.featureKey && x.enabled)
+      const rule = f?.autoWatch?.find((r) => r.id === bucket.ruleId && r.enabled)
+      if (!f || !rule || !rule.chatIds.includes(bucket.room)) return undefined
+
+      const activeInRoom = Object.values(s.jobs).filter(
+        (j) =>
+          !!j.autoWatch &&
+          j.input.room === bucket.room &&
+          j.stage !== 'done' &&
+          j.stage !== 'review'
+      ).length
+      if (activeInRoom >= rule.maxConcurrent) {
+        log(s, `自动关注「${rule.name}」已达单群并发上限（${rule.maxConcurrent}），已跳过触发`)
+        return undefined
+      }
+
+      s.autoWatchState ||= { cooldowns: {}, hourly: {} }
+      const recentHourly = (s.autoWatchState.hourly[bucket.room] || []).filter(
+        (ts) => ts > now - 60 * minute
+      )
+      if (recentHourly.length >= rule.maxPerHour) {
+        s.autoWatchState.hourly[bucket.room] = recentHourly
+        log(s, `自动关注「${rule.name}」已达单群每小时上限（${rule.maxPerHour}），已跳过触发`)
+        return undefined
+      }
+      s.autoWatchState.hourly[bucket.room] = [...recentHourly, now]
+      if (rule.cooldownMin > 0) {
+        s.autoWatchState.cooldowns[bucket.key] = {
+          until: now + rule.cooldownMin * minute,
+          escalated: bucket.escalated,
+          suppressedCount: 0,
+          lastTriggeredAt: now
+        }
+      } else {
+        delete s.autoWatchState.cooldowns[bucket.key]
+      }
+      s.checks.event = now
+      const aw: AutoWatchPayload = {
+        ruleId: rule.id,
+        ruleName: rule.name,
+        fingerprint: bucket.fingerprint,
+        mergedCount: bucket.count,
+        firstAt: bucket.firstAt,
+        lastAt: bucket.lastAt,
+        ...(bucket.suppressedBefore ? { suppressedBefore: bucket.suppressedBefore } : {}),
+        ...(bucket.brokeCooldown ? { brokeCooldown: true } : {}),
+        ...(rule.instructionPrompt ? { instructionPrompt: rule.instructionPrompt } : {}),
+        allowLowNoiseReaction: rule.allowLowNoiseReaction,
+        needsYouToOwnerDm: rule.needsYouToOwnerDm,
+        ...(bucket.samples.length > 1 ? { samples: bucket.samples } : {})
+      }
+      return {
+        ...claimAutoWatch(s, bucket.firstMsg, f, rule, aw, now),
+        allowLowNoiseReaction: rule.allowLowNoiseReaction
+      }
+    })
+    if (!result?.id) return undefined
+    if (!result.allowLowNoiseReaction) {
+      const j = this.s.jobs[result.id]
+      try {
+        this.assert(j)
+        if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only'))
+          await this.io.react(bucket.firstMsg, 'OK')
+      } catch {}
+    }
+    return result.id
+  }
   private mark(s: State, x: IdentityEvent, msg?: string) {
     const keys = [hash('event', x.event), ...(msg ? [hash('msg', msg)] : [])]
     if (keys.some((k) => s.seen[k])) return false
@@ -427,6 +754,22 @@ export class Engine {
       m = j?.input,
       t = j ? s.topics[j.topic] : undefined,
       f = t ? s.rules.features.find((v) => v.key === t.key && v.bot === t.bot) : undefined
+    if (c.type === 'ask' && c.targetDm) {
+      return !!(
+        m &&
+        t &&
+        f &&
+        x.actor &&
+        x.actor === s.identity.owner &&
+        x.dm &&
+        x.card &&
+        x.card === c.card &&
+        (!c.targetRoom || x.room === c.targetRoom) &&
+        identity(s, x) &&
+        c.expires > this.clock() &&
+        permitted(s, t, { room: t.room, dm: t.dm, actor: s.identity.owner })
+      )
+    }
     const askAllowed =
       c.type === 'ask' &&
       !!t &&
@@ -443,7 +786,7 @@ export class Engine {
       (!m.dm || m.actor === x.actor) &&
       identity(s, x) &&
       allowed(s, x) &&
-      c.expires > Date.now() &&
+      c.expires > this.clock() &&
       (!x.thread || x.thread === (t?.thread || m.thread)) &&
       (c.type === 'ask' ? askAllowed : m.actor === x.actor)
     )
@@ -514,6 +857,11 @@ export class Engine {
           s.jobs[j.id].stage = 'running'
           log(s, '问题版本已改变，旧卡失效')
         })
+        if (c.targetDm && c.card && !c.sent) {
+          await this.io
+            .patch(c.card, ticketCard({ ...c, receipt: '该轮待确认已更新，旧卡片已失效' }, '状态更新'))
+            .catch(() => {})
+        }
         return
       }
       if (!this.check(c, x) || this.closing) {
@@ -539,7 +887,7 @@ export class Engine {
     const c = this.s.cards[token],
       j = this.s.jobs[c.job]
     if (!c.card || !c.receipt || c.sent || this.closing) return
-    if (c.type === 'ask') this.assert(j, c.actor)
+    if (c.type === 'ask') this.assert(j, c.targetDm ? this.s.identity.owner : c.actor)
     else if (!allowed(this.s, j.input)) return
     await this.io.patch(c.card, ticketCard(c, '处理回执'))
     await this.db.edit((s) => {
@@ -550,7 +898,8 @@ export class Engine {
   // Exactly one active job for each topic and for each dedicated Chat. A deferred poll holds its place.
   async tick() {
     if (this.closing) return
-    const now = Date.now(),
+    await this.flushAutoWatch()
+    const now = this.clock(),
       topics = new Set<string>(),
       chats = new Set<string>(),
       batch: Promise<void>[] = []
@@ -596,6 +945,16 @@ export class Engine {
           delete j.replay
         }
       }
+      if (s.autoWatchState) {
+        for (const [k, cd] of Object.entries(s.autoWatchState.cooldowns)) {
+          if (cd.until < now - 60 * minute) delete s.autoWatchState.cooldowns[k]
+        }
+        for (const [room, list] of Object.entries(s.autoWatchState.hourly)) {
+          const kept = list.filter((ts) => ts > now - 60 * minute)
+          if (kept.length) s.autoWatchState.hourly[room] = kept
+          else delete s.autoWatchState.hourly[room]
+        }
+      }
     })
   }
   private async step(id: string) {
@@ -628,7 +987,11 @@ export class Engine {
             s.checks.answer = Date.now()
           })
           await this.ack(locked.token).catch(() => this.issue('', new Issue('答复已确认，原卡待修复')))
-          if (permitted(this.s, t, j.input))
+          if (
+            permitted(this.s, t, j.input) &&
+            !isLowNoiseAllowed(this.s, t) &&
+            !shouldRedirectNeedsYouToOwnerDm(this.s, t)
+          )
             await this.progress(this.s.jobs[id], t, '已收到答复，继续处理…')
         } else if (Date.now() - locked.at! > 10 * minute)
           await this.issue(id, new Issue('未确认写入，请在 Orca 核对'))
@@ -636,14 +999,14 @@ export class Engine {
       }
       if (j.stage === 'asking') {
         const c = cards(this.s, j).find((c) => c.state === 'open')
-        if (c && c.expires > Date.now()) {
+        let permValid = false
+        if (c && c.expires > this.clock()) {
           const active = this.s.rules.features.find((f) => f.key === t.key && f.bot === t.bot)
-          if (
+          permValid = !!(
             active?.enabled &&
-            permitted(this.s, t, { ...j.input, actor: t.dm ? t.person : this.s.identity.owner }) &&
-            (await this.bot.current(t, c.q!))
+            permitted(this.s, t, { ...j.input, actor: t.dm ? t.person : this.s.identity.owner })
           )
-            return
+          if (permValid && (await this.bot.current(t, c.q!))) return
         }
         await this.db.edit((s) => {
           if (c && s.cards[c.token].state !== 'open') return
@@ -658,7 +1021,17 @@ export class Engine {
             }
           }
         })
-        if (this.s.jobs[id].stage === 'running' && permitted(this.s, t, j.input))
+        if (permValid && c?.targetDm && c.card && !c.sent) {
+          await this.io
+            .patch(c.card, ticketCard({ ...c, receipt: '该轮待确认已更新或已在 Orca 处理' }, '状态更新'))
+            .catch(() => {})
+        }
+        if (
+          this.s.jobs[id].stage === 'running' &&
+          permitted(this.s, t, j.input) &&
+          !isLowNoiseAllowed(this.s, t) &&
+          !shouldRedirectNeedsYouToOwnerDm(this.s, t)
+        )
           await this.progress(this.s.jobs[id], t, '正在核对状态…')
         return
       }
@@ -878,7 +1251,9 @@ export class Engine {
           if (alreadySent) return
           const waiting = hash(q.uid, q.event, q.version)
           if (j.waitingFor !== waiting && !result.answer) {
-            await this.progress(j, t, '等待答复，请查看下方确认卡')
+            if (!shouldRedirectNeedsYouToOwnerDm(this.s, t) && !isLowNoiseAllowed(this.s, t)) {
+              await this.progress(j, t, '等待答复，请查看下方确认卡')
+            }
             await this.db.edit((s) => {
               s.jobs[id].waitingFor = waiting
               s.jobs[id].noted = false
@@ -1028,6 +1403,12 @@ export class Engine {
     return '群成员'
   }
   private async resolveSenderName(m: Incoming): Promise<string> {
+    if (m.isBotSender || (m.senderType && m.senderType !== 'user')) {
+      if (m.senderName && m.senderName.trim() && m.senderName !== '未命名') {
+        return m.senderName.trim().slice(0, 24)
+      }
+      return '外部机器人'
+    }
     const isOwner = m.actor === this.s.identity.owner
     const known = this.s.directory?.people.find((p) => p.id === m.actor)?.name
     if (known && known !== '未命名') return known
@@ -1135,7 +1516,7 @@ export class Engine {
   }
   private async progress(j: Job, t: Topic, status: string) {
     const f = this.assert(j)
-    if (f.mode === '简洁文本') return
+    if (f.mode === '简洁文本' || isLowNoiseAllowed(this.s, t)) return
     const card = statusCard(f, t, j, status)
     try {
       const kit = this.io.cardkit
@@ -1203,6 +1584,37 @@ export class Engine {
       '结果含受限内部标记（' + (out.blocked || '未通过校验') + '），仅在 Orca 核对'
     )
     const answer = out.text
+    const reactionEmoji = isLowNoiseAllowed(this.s, t) ? parseLowNoiseReaction(answer) : undefined
+    if (reactionEmoji) {
+      this.assert(j)
+      if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only')) {
+        await this.io.react(j.input, reactionEmoji)
+      }
+      await this.db.edit((s) => {
+        const topic = s.topics[j.topic]
+        const actAt = s.jobs[j.id].activityAt
+        const sHash = s.jobs[j.id].saidHash
+        s.jobs[j.id].parts = 1
+        finish(s.jobs[j.id])
+        const now = this.clock()
+        s.checks.delivered = now
+        if (topic) {
+          const ansHash = hash(answer)
+          topic.lastDeliveredAt = now
+          topic.lastActiveAt = now
+          topic.lastDeliveredTextHash = ansHash
+          topic.lastDeliveredTurnId = actAt ? String(actAt) : hash(j.id, answer)
+          if (actAt !== undefined)
+            topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, actAt)
+          if (sHash) topic.lastObservedSaidHash = sHash
+          topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(-30)
+          topic.watchActive = true
+          delete topic.desktopInterruptedAt
+        }
+        log(s, '低扰表情反馈：' + reactionEmoji)
+      })
+      return
+    }
     const parts = Array.from(answer).reduce<string[]>((a, v, n) => {
       if (n % 3000 === 0) a.push('')
       a[a.length - 1] += v
@@ -1431,6 +1843,36 @@ export class Engine {
     const cleanHash = hash(answer)
     if (t.lastDeliveredTextHash === cleanHash) return
     const input = this.syntheticInput(t, now)
+    const reactionEmoji = isLowNoiseAllowed(this.s, t) ? parseLowNoiseReaction(answer) : undefined
+    if (reactionEmoji) {
+      if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only')) {
+        await this.io.react(input, reactionEmoji)
+      }
+      await this.db.edit((s) => {
+        const topic = s.topics[topicKey]
+        if (topic) {
+          topic.lastDeliveredAt = now
+          topic.lastActiveAt = now
+          topic.lastDeliveredTextHash = cleanHash
+          topic.lastDeliveredTurnId =
+            chatInfo.lastActivityAt !== undefined
+              ? String(chatInfo.lastActivityAt)
+              : hash('async', cleanHash, now)
+          if (chatInfo.lastActivityAt !== undefined)
+            topic.lastObservedActivityAt = Math.max(
+              topic.lastObservedActivityAt || 0,
+              chatInfo.lastActivityAt
+            )
+          if (chatInfo.lastSaid) topic.lastObservedSaidHash = hash(chatInfo.lastSaid)
+          topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), cleanHash])].slice(-30)
+          topic.watchActive = true
+          delete topic.desktopInterruptedAt
+        }
+        s.checks.delivered = now
+        log(s, '异步低扰表情反馈：' + reactionEmoji)
+      })
+      return
+    }
     const parts = Array.from(answer).reduce<string[]>((a, v, n) => {
       if (n % 3000 === 0) a.push('')
       a[a.length - 1] += v

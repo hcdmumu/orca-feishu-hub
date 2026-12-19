@@ -128,7 +128,7 @@ export type CardKit = {
   update: (id: string, seq: number, text: string) => Promise<void>
   close: (id: string, seq: number, summary?: string) => Promise<void>
 }
-export type Delivery = { id: string; thread?: string }
+export type Delivery = { id: string; thread?: string; room?: string }
 export interface Transport {
   cardkit?: CardKit
   hydrate?(m: Incoming): Promise<Incoming>
@@ -137,6 +137,7 @@ export interface Transport {
   resolveName?(room: string, dm: boolean, userId: string): Promise<string | undefined>
   react(m: Incoming, emoji: string): Promise<void>
   reply(m: Incoming, body: Card | string | Attachment, key: string): Promise<Delivery>
+  sendDirect?(openId: string, body: Card | string, key: string): Promise<Delivery>
   upload?(b: Buffer, ext: string, image: boolean): Promise<Attachment>
   patch(id: string, body: Card): Promise<void>
   history(m: Incoming, thread: boolean, after: number, limit: number, guard?: () => void): Promise<Msg[]>
@@ -197,6 +198,10 @@ function extractInteractive(
     extractInteractive(node.header.title, parts, add, self, depth + 1)
     extractInteractive(node.header.subtitle, parts, add, self, depth + 1)
   }
+  if (node.i18n_header && typeof node.i18n_header === 'object') {
+    const h = node.i18n_header.zh_cn || node.i18n_header.en_us
+    if (h) extractInteractive(h, parts, add, self, depth + 1)
+  }
 
   const tag = node.tag
   if (tag === 'markdown' || tag === 'lark_md' || tag === 'plain_text' || tag === 'md') {
@@ -234,6 +239,10 @@ function extractInteractive(
   }
   if (Array.isArray(node.elements)) {
     extractInteractive(node.elements, parts, add, self, depth + 1)
+  }
+  if (node.i18n_elements && typeof node.i18n_elements === 'object') {
+    const els = node.i18n_elements.zh_cn || node.i18n_elements.en_us
+    if (els) extractInteractive(els, parts, add, self, depth + 1)
   }
   if (node.body && typeof node.body === 'object') {
     extractInteractive(node.body, parts, add, self, depth + 1)
@@ -359,14 +368,17 @@ function hasAttachmentZone(content: string) {
     return false
   }
 }
-export function message(e: any, self: string): Incoming | undefined {
+export function message(
+  e: any,
+  self: string,
+  opts?: { allowAutoWatch?: boolean }
+): Incoming | undefined {
   const a = e.sender,
     m = e.message
+  const allowAutoWatch = opts?.allowAutoWatch === true
   if (
     !a ||
     !m ||
-    a.sender_type !== 'user' ||
-    !a.sender_id?.open_id ||
     !m.message_id ||
     !m.chat_id ||
     !['group', 'p2p'].includes(m.chat_type) ||
@@ -376,35 +388,88 @@ export function message(e: any, self: string): Incoming | undefined {
   )
     return
   const dm = m.chat_type === 'p2p'
+  const senderType =
+    typeof a.sender_type === 'string' && a.sender_type.trim() ? a.sender_type.trim() : 'user'
+  const isUser = senderType === 'user'
+  if (isUser) {
+    if (!a.sender_id?.open_id) return
+  } else {
+    if (!allowAutoWatch || dm) return
+  }
+
+  const rawSenderIds = [
+    a.sender_id?.open_id,
+    a.sender_id?.user_id,
+    a.sender_id?.union_id,
+    a.sender_id?.app_id,
+    a.id,
+    a.app_id
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim())
+  const senderIds = [...new Set(rawSenderIds)]
+  const actor = isUser
+    ? a.sender_id.open_id
+    : a.sender_id?.open_id ||
+      a.sender_id?.app_id ||
+      a.sender_id?.user_id ||
+      a.id ||
+      a.app_id ||
+      'external_bot'
+  const senderUserId =
+    typeof a.sender_id?.user_id === 'string' && a.sender_id.user_id.trim()
+      ? a.sender_id.user_id.trim()
+      : undefined
+  const senderAppId =
+    typeof a.sender_id?.app_id === 'string' && a.sender_id.app_id.trim()
+      ? a.sender_id.app_id.trim()
+      : !isUser && typeof (a.app_id || a.id) === 'string' && String(a.app_id || a.id).trim()
+        ? String(a.app_id || a.id).trim()
+        : undefined
+
   const at = !!m.mentions?.some((x: any) => {
     if (x.id?.open_id !== self || !x.key) return false
-    if (m.message_type === 'text') {
-      const text = JSON.parse(m.content).text
-      return (
-        typeof text === 'string' &&
-        text
-          .split(x.key)
-          .slice(1)
-          .some((rest) => !/^\d/.test(rest))
-      )
-    }
-    if (m.message_type === 'post') {
-      const data = JSON.parse(m.content),
-        body = data.zh_cn || data.en_us || data
-      return body.content?.some(
-        (row: any) =>
-          Array.isArray(row) && row.some((o) => o.tag === 'at' && [x.key, self].includes(o.user_id))
-      )
+    try {
+      if (m.message_type === 'text') {
+        const text = JSON.parse(m.content).text
+        return (
+          typeof text === 'string' &&
+          text
+            .split(x.key)
+            .slice(1)
+            .some((rest) => !/^\d/.test(rest))
+        )
+      }
+      if (m.message_type === 'post') {
+        const data = JSON.parse(m.content),
+          body = data.zh_cn || data.en_us || data
+        return body.content?.some(
+          (row: any) =>
+            Array.isArray(row) && row.some((o) => o.tag === 'at' && [x.key, self].includes(o.user_id))
+        )
+      }
+    } catch {
+      return false
     }
     return true
   })
-  // A different explicit mention must not look like a plain continuation.
-  if (!dm && m.mentions?.length && !at) return
+  const mentionsOther = !dm && !!m.mentions?.length && !at
+  // A different explicit mention must not look like a plain continuation unless auto-watch inspects it.
+  if (mentionsOther && !allowAutoWatch) return
+  const parsed = parseMessage(m, self, e.app_id)
+  const isSelf = senderIds.includes(self) || senderIds.includes(e.app_id)
   return {
-    ...parseMessage(m, self, e.app_id),
-    hydrate: m.message_type === 'post' && !hasAttachmentZone(m.content),
+    ...parsed,
+    own: isSelf,
+    senderType,
+    ...(senderUserId ? { senderUserId } : {}),
+    ...(senderAppId ? { senderAppId } : {}),
+    ...(senderIds.length ? { senderIds } : {}),
+    ...(!isUser ? { isBotSender: true } : {}),
+    ...(mentionsOther ? { mentionsOther: true } : {}),
+    hydrate: isUser && m.message_type === 'post' && !hasAttachmentZone(m.content),
     room: m.chat_id,
-    actor: a.sender_id.open_id,
+    actor,
     app: e.app_id,
     tenant: e.tenant_key,
     event: e.event_id,
@@ -845,6 +910,47 @@ export class Feishu implements Transport {
     )
     return { id: data.message_id, thread: data.thread_id || undefined }
   }
+  async sendDirect(openId: string, body: Card | string, key: string): Promise<Delivery> {
+    requireThat(/^[\w-]+$/.test(openId), '无效收件人标识')
+    let res: any
+    if (typeof body === 'string') {
+      const postBody = { zh_cn: { title: '', content: [[{ tag: 'md', text: body }]] } }
+      try {
+        res = await this.request('im/v1/messages?receive_id_type=open_id', 'POST', {
+          receive_id: openId,
+          msg_type: 'post',
+          content: JSON.stringify(postBody),
+          uuid: key
+        })
+      } catch (error) {
+        if (error instanceof FeishuApiError) {
+          this.logger?.('私聊富文本消息未通过，已改用纯文本发送')
+          res = await this.request('im/v1/messages?receive_id_type=open_id', 'POST', {
+            receive_id: openId,
+            msg_type: 'text',
+            content: JSON.stringify({ text: body }),
+            uuid: key.slice(0, 44) + '_tx'
+          })
+        } else {
+          throw error
+        }
+      }
+    } else {
+      res = await this.request('im/v1/messages?receive_id_type=open_id', 'POST', {
+        receive_id: openId,
+        msg_type: 'interactive',
+        content: JSON.stringify(body),
+        uuid: key
+      })
+    }
+    const { data } = res
+    requireThat(data?.message_id, '私聊消息未获确认')
+    return {
+      id: data.message_id,
+      room: data.chat_id || undefined,
+      thread: data.thread_id || undefined
+    }
+  }
   async patch(id: string, body: Card) {
     await this.request('im/v1/messages/' + enc(id), 'PATCH', { content: JSON.stringify(body) })
   }
@@ -909,7 +1015,7 @@ export class Feishu implements Transport {
       const { data } = await this.request('im/v1/messages?' + q)
       for (const x of data.items || []) {
         if (
-          (x.sender?.tenant_key && x.sender.tenant_key !== m.tenant) ||
+          !this.inScope(x, m) ||
           x.chat_id !== m.room ||
           (thread && x.thread_id !== m.thread) ||
           (!thread && x.thread_id && x.root_id)

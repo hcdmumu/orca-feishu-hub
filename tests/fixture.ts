@@ -31,6 +31,8 @@ export function config() {
     groups: [],
     members: [],
     delegate: false,
+    needsYouToOwnerDm: false,
+    autoWatch: [],
     mode: '流式卡片',
     policy: { kind: 'new' }
   })
@@ -126,10 +128,14 @@ export class Bot implements BotPort {
   async confirmed(t: Topic, q: Question, nonce: string) {
     return this.done
   }
+  inspectChat?: BotPort['inspectChat']
+  listNeedsYou?: BotPort['listNeedsYou']
+  showItem?: BotPort['showItem']
 }
 export class IO implements Transport {
   reads: string[] = []
   sends: { m: Incoming; body: Card | string | Attachment; key: string; id: string; thread?: string }[] = []
+  directSends: { openId: string; body: Card | string; key: string; id: string; room: string }[] = []
   edits: { id: string; body: Card }[] = []
   reactions: string[] = []
   rows: Msg[] = []
@@ -143,6 +149,12 @@ export class IO implements Transport {
     const thread = m.thread || parentThread || 'th-' + (m.root || m.id)
     this.sends.push({ m, body, key, id, thread })
     return { id, thread }
+  }
+  async sendDirect(openId: string, body: Card | string, key: string) {
+    const id = uid()
+    const room = 'dm-' + openId
+    this.directSends.push({ openId, body, key, id, room })
+    return { id, room }
   }
   async patch(id: string, body: Card) {
     this.edits.push({ id, body })
@@ -159,11 +171,14 @@ export class IO implements Transport {
     return Buffer.from('report')
   }
 }
-export function fixture(s = config()) {
+export function fixture(
+  s = config(),
+  opts?: { managedIds?: () => ReadonlySet<string>; clock?: () => number }
+) {
   const db = new Store(s, async () => {}),
     bot = new Bot(),
     io = new IO(),
-    engine = new Engine(db, bot, io)
+    engine = new Engine(db, bot, io, undefined, opts?.managedIds, opts?.clock)
   const ticks = async (n = 1) => {
     for (let i = 0; i < n; i++) await engine.tick()
   }

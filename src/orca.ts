@@ -343,6 +343,8 @@ export function readQuestion(
     )
     if (askEvent) {
       decisions = parseDecisionList(askEvent.data.ask.questions, cleanQuestion, publicQuestion || '请确认')
+    } else if (Array.isArray(q.options) || Array.isArray(q.replies)) {
+      decisions = parseDecisionList([q], cleanQuestion, publicQuestion || '请确认')
     } else {
       decisions = [
         {
@@ -356,7 +358,7 @@ export function readQuestion(
 
   requireThat(
     decisions.length <= 5 &&
-      decisions.every((d) => safe(d.prompt) && d.options.every(safe) && d.options.length <= 8) &&
+      decisions.every((d) => safe(d.prompt) && d.options.every(safe) && d.options.length <= 12) &&
       (!publicQuestion || safe(publicQuestion)) &&
       !/(授权插件|--approve|登陆|登录|系统权限|平台授权|批准执行|permission request|授权指纹)/i.test(
         rawText

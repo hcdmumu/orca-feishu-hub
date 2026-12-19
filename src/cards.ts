@@ -61,7 +61,17 @@ function frame(title: string, elements: unknown[], tone = 'blue', summary?: stri
 }
 
 export function ticketCard(c: Ticket, title: string, labels: string[] = []) {
-  if (c.receipt) return frame(title, [md(c.receipt)], 'green', c.receipt)
+  const sourceLabel = c.sourceGroupName || c.sourceRoom || ''
+  const sourceLine =
+    c.targetDm && sourceLabel
+      ? c.sourceUrl
+        ? `**来源群**：${sourceLabel} · [查看原群消息](${c.sourceUrl})`
+        : `**来源群**：${sourceLabel}`
+      : ''
+  if (c.receipt) {
+    const els = sourceLine ? [md(sourceLine), md(c.receipt)] : [md(c.receipt)]
+    return frame(title, els, 'green', c.receipt)
+  }
   if (c.type === 'probe')
     return frame(
       '按钮验证',
@@ -84,6 +94,9 @@ export function ticketCard(c: Ticket, title: string, labels: string[] = []) {
   const cardTitle = q.title ? '待确认 · ' + q.title : title
   const summarySource = q.decisions[0]?.prompt || q.body || q.title || title
   const bodyElements: unknown[] = []
+  if (sourceLine) {
+    bodyElements.push(md(sourceLine))
+  }
   if (q.body && q.body.trim() && q.body.trim() !== q.decisions[0]?.prompt?.trim()) {
     bodyElements.push(md(q.body.trim()))
   }
@@ -134,7 +147,13 @@ export function ticketCard(c: Ticket, title: string, labels: string[] = []) {
     bodyElements.push({ tag: 'form', name: 'answer', elements })
   }
 
-  bodyElements.push(md('提问和代答共用当前 Bot 白名单。也可直接引用此卡逐行作答。'))
+  bodyElements.push(
+    md(
+      c.targetDm
+        ? '已定向推送至主人私聊。点击按钮或直接引用此卡答复，结果将写回对应 Orca 事项。'
+        : '提问和代答共用当前 Bot 白名单。也可直接引用此卡逐行作答。'
+    )
+  )
   return frame(cardTitle, bodyElements, 'orange', summarySource)
 }
 
@@ -176,7 +195,10 @@ export function decode(c: Ticket, x: Click) {
         text ||
         values
           .map((v) => {
-            requireThat(typeof v === 'string' && /^[0-7]$/.test(v) && d.options[+v], '无效选项')
+            requireThat(
+              typeof v === 'string' && /^\d{1,2}$/.test(v) && Number(v) < d.options.length && !!d.options[+v],
+              '无效选项'
+            )
             return d.options[+v]
           })
           .join('、')

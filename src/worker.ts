@@ -66,6 +66,14 @@ export class Controller {
   contains(entry: Robot) {
     return this.entries.get(entry.key) === entry
   }
+  managedBotIds(): ReadonlySet<string> {
+    const ids = new Set<string>()
+    for (const entry of this.entries.values()) {
+      if (entry.s.identity.app) ids.add(entry.s.identity.app)
+      if (entry.s.identity.self) ids.add(entry.s.identity.self)
+    }
+    return ids
+  }
   private selected() {
     return this.entries.get(this.last) || [...this.entries.values()].find((r) => r.s.identity.app)
   }
@@ -513,14 +521,21 @@ class Robot {
     requireThat(secret, '请重新绑定凭据')
     const app = this.s.identity.app
     const initiallyPaired = this.paired
-    const engine = new Engine(this.db, this.bots, this.io)
+    const engine = new Engine(this.db, this.bots, this.io, undefined, () =>
+      this.owner.managedBotIds()
+    )
     if (initiallyPaired) await engine.recover()
     requireThat(!this.stopped, '插件正在关闭')
 
     const receive = async (e: any) => {
       try {
         if (this.engine !== engine || e.app_id !== app) return
-        const m: Incoming | undefined = message(e, this.s.identity.self)
+        const allowAutoWatch =
+          this.paired &&
+          this.s.rules.features.some(
+            (f) => f.enabled && Array.isArray(f.autoWatch) && f.autoWatch.some((r) => r.enabled)
+          )
+        const m: Incoming | undefined = message(e, this.s.identity.self, { allowAutoWatch })
         if (!m || m.app !== app) return
         if (!this.paired) {
           const pair = this.ensurePairing()
@@ -564,7 +579,7 @@ class Robot {
       const c = this.s.cards[e.action?.value?.token]
       const job = c && this.s.jobs[c.job]
       if (!job || job.input.app !== app) return false
-      const x = click(e, job.input.dm)
+      const x = click(e, c.targetDm ?? job.input.dm)
       if (!x || !engine.check(c, x) || c.state !== 'open') return false
       void this.track(engine.submit(x)).catch(() => {})
       return true
@@ -703,9 +718,14 @@ class Robot {
       const groupIds = new Set([
         ...r.groups,
         ...r.features.flatMap((f) => f.groups),
+        ...r.features.flatMap((f) => (f.autoWatch || []).flatMap((w) => w.chatIds)),
         ...r.overrides.map((o) => o.group)
       ])
-      const memberIds = new Set([...r.people, ...r.features.flatMap((f) => f.members)])
+      const memberIds = new Set([
+        ...r.people,
+        ...r.features.flatMap((f) => f.members),
+        ...r.features.flatMap((f) => (f.autoWatch || []).flatMap((w) => w.senderIds))
+      ])
       s.directory = {
         groups: this.groups.filter((g) => groupIds.has(g.id)),
         people: this.people.filter((p) => memberIds.has(p.id))
@@ -716,13 +736,16 @@ class Robot {
         const j = s.jobs[c.job],
           t = s.topics[j.topic]
         const f = t && r.features.find((f) => f.key === t.key)
-        if (
-          c.type === 'ask' &&
-          (!f?.enabled ||
+        const stillValid = t?.autoWatchRuleId
+          ? !!f?.enabled &&
+            !!f.autoWatch?.some(
+              (w) => w.id === t.autoWatchRuleId && w.enabled && w.chatIds.includes(t.room)
+            )
+          : !!f?.enabled &&
             (j.input.dm
-              ? !f.dm
-              : !f.groupAt || (f.groups.length && !f.groups.includes(j.input.room))))
-        ) {
+              ? f.dm
+              : f.groupAt && (!f.groups.length || f.groups.includes(j.input.room)))
+        if (c.type === 'ask' && !stillValid) {
           c.state = 'closed'
           j.stage = 'running'
         }
@@ -794,9 +817,14 @@ class Robot {
       const groupIds = new Set([
         ...s.rules.groups,
         ...s.rules.features.flatMap((f) => f.groups),
+        ...s.rules.features.flatMap((f) => (f.autoWatch || []).flatMap((w) => w.chatIds)),
         ...s.rules.overrides.map((o) => o.group)
       ])
-      const memberIds = new Set([...s.rules.people, ...s.rules.features.flatMap((f) => f.members)])
+      const memberIds = new Set([
+        ...s.rules.people,
+        ...s.rules.features.flatMap((f) => f.members),
+        ...s.rules.features.flatMap((f) => (f.autoWatch || []).flatMap((w) => w.senderIds))
+      ])
       s.directory = {
         groups: this.groups.filter((g) => groupIds.has(g.id)),
         people: this.people.filter((p) => memberIds.has(p.id))

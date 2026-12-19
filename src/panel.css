@@ -1008,6 +1008,74 @@ main {
   color: var(--muted);
 }
 
+/* Auto-watch rule cards */
+.watch-rule {
+  border-top: 1px solid var(--line);
+}
+
+.watch-rule-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 16px;
+}
+
+.watch-rule-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  justify-content: flex-start;
+  white-space: normal;
+}
+
+.watch-rule-toggle:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+}
+
+.watch-rule-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.watch-rule-body {
+  padding: 12px 16px 14px;
+  border-top: 1px dashed var(--line);
+  background: color-mix(in srgb, var(--surface) 45%, var(--paper));
+  display: grid;
+  gap: 12px;
+}
+
+.watch-rule-body textarea {
+  resize: vertical;
+  min-height: 54px;
+  font-size: 12.5px;
+}
+
+.watch-toggles {
+  display: grid;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+#auto-watch-section code {
+  font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--fg);
+}
+
 /* Checklists & pickers */
 .check-grid {
   display: grid;

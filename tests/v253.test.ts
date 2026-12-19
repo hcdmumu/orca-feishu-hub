@@ -186,9 +186,9 @@ test('1. 引用消息 + 空 @Yebot：显式置顶 [被引用消息]、禁止乱�
   const io = new IO()
   const engine = new Engine(db, bot, io)
 
-  const quotedTime = new Date(2026, 11, 13, 18, 0, 48).getTime()
-  const olderTime = new Date(2026, 11, 13, 17, 57, 48).getTime()
-  const nowTime = new Date(2026, 11, 13, 18, 1, 5).getTime()
+  const nowTime = Date.now()
+  const quotedTime = nowTime - 17_000
+  const olderTime = nowTime - 197_000
 
   const quotedMsg: Msg = {
     id: 'om_quoted_time',
@@ -309,7 +309,7 @@ test('2. go-bots 风格时间线与增量游标：本地时间 + 实名 + [bot] 
   const io = new IO()
   const engine = new Engine(db, bot, io)
 
-  const t0 = new Date(2026, 11, 13, 17, 50, 0).getTime()
+  const t0 = Date.now() - 120_000
   const t1 = t0 + 10_000
   const t2 = t0 + 20_000
   const t3 = t0 + 30_000
@@ -715,7 +715,7 @@ test('5. 新会话标题补全任务内容：普通提问、引用+空@Yebot、�
   s.identity.ownerName = '叶林飞'
   const db = new Store(s, async () => {})
   const io = new IO()
-  const qTime = new Date(2026, 11, 13, 18, 0, 48).getTime()
+  const qTime = Date.now() - 10_000
   io.read = async (_m, id) =>
     id === 'om_ask_time'
       ? [{ id: 'om_ask_time', time: qTime, text: '知道现在几点了不？', files: [], senderName: '叶林飞' }]

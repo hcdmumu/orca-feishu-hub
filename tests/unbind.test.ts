@@ -179,6 +179,8 @@ test('当存在多个本机不可用且开启的 Bot 时，可直接逐个移除
     groups: [],
     members: [],
     delegate: false,
+    needsYouToOwnerDm: false,
+    autoWatch: [],
     mode: '流式卡片',
     policy: { kind: 'new' }
   })

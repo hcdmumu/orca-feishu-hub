@@ -47,7 +47,38 @@ const label = z
   .max(24)
   .regex(/^[\p{L}\p{N}_· -]+$/u)
 const ids = z.array(id).max(500)
+import {
+  isValidPattern,
+  type AutoWatchPayload,
+  type AutoWatchRuntimeState
+} from './autowatch'
 export const modes = ['流式卡片', '简洁文本', '分步折叠'] as const
+export const senderModes = [
+  'specific_senders',
+  'any_external_bot',
+  'specific_or_external_bot'
+] as const
+export type SenderMode = (typeof senderModes)[number]
+const patternItem = z.string().trim().min(1).max(200)
+const autoWatchRule = z.object({
+  id,
+  name: z.string().trim().min(1).max(40),
+  enabled: z.boolean().default(false),
+  chatIds: ids.default([]),
+  senderMode: z.enum(senderModes).default('specific_or_external_bot'),
+  senderIds: ids.default([]),
+  includePatterns: z.array(patternItem).max(20).default([]),
+  excludePatterns: z.array(patternItem).max(20).default([]),
+  debounceSec: z.number().int().min(0).max(300).default(30),
+  cooldownMin: z.number().int().min(0).max(1440).default(20),
+  escalatePatterns: z.array(patternItem).max(20).default([]),
+  maxConcurrent: z.number().int().min(1).max(20).default(2),
+  maxPerHour: z.number().int().min(1).max(200).default(20),
+  instructionPrompt: z.string().trim().max(2000).default(''),
+  allowLowNoiseReaction: z.boolean().default(true),
+  needsYouToOwnerDm: z.boolean().default(true)
+})
+export type AutoWatchRule = z.infer<typeof autoWatchRule>
 const policy = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('new') }),
   z.object({
@@ -78,6 +109,8 @@ const feature = z.object({
   members: ids,
   groups: ids,
   delegate: z.boolean().default(false),
+  needsYouToOwnerDm: z.boolean().default(false),
+  autoWatch: z.array(autoWatchRule).max(30).default([]),
   mode: z.enum(modes),
   policy
 })
@@ -142,7 +175,17 @@ export type Msg = {
   senderType?: string
   replies?: Msg[]
 }
-export type Incoming = IdentityEvent & Channel & Msg & { at: boolean; hydrate?: boolean }
+export type Incoming = IdentityEvent &
+  Channel &
+  Msg & {
+    at: boolean
+    hydrate?: boolean
+    senderUserId?: string
+    senderAppId?: string
+    senderIds?: string[]
+    isBotSender?: boolean
+    mentionsOther?: boolean
+  }
 export type IdentityEvent = { app: string; tenant: string; event: string }
 export type Click = IdentityEvent &
   Channel & {
@@ -196,6 +239,10 @@ export type Topic = {
   deliveredHashes?: string[]
   handledQuestions?: string[]
   desktopInterruptedAt?: number
+  autoWatchRuleId?: string
+  autoWatchRuleName?: string
+  allowLowNoiseReaction?: boolean
+  needsYouToOwnerDm?: boolean
 }
 export type Stage =
   | 'recovering'
@@ -245,6 +292,7 @@ export type Job = {
   saidHash?: string
   asyncFollowUp?: boolean
   replay?: { key: string; text: string; terminal?: string; subject?: string }
+  autoWatch?: AutoWatchPayload
 }
 export type Ticket = {
   token: string
@@ -261,6 +309,12 @@ export type Ticket = {
   digest?: string
   receipt?: string
   sent?: boolean
+  targetDm?: boolean
+  targetRoom?: string
+  sourceGroupName?: string
+  sourceRoom?: string
+  sourceMessageId?: string
+  sourceUrl?: string
 }
 export type State = {
   identity: Identity
@@ -277,6 +331,7 @@ export type State = {
   checks: Record<string, number>
   grants: string[] | null
   chatRules?: Record<string, string>
+  autoWatchState?: AutoWatchRuntimeState
 }
 export function fresh(identity: Identity): State {
   return {
@@ -425,7 +480,8 @@ export function validate(raw: unknown) {
   requireThat(!v.fallback || keys.includes(v.fallback), '默认 Bot 不存在')
   requireThat(unique(v.overrides.map((x) => x.group)), '同一群不能配置两个默认值')
   const used = new Set<string>(),
-    sources = new Set<string>()
+    sources = new Set<string>(),
+    watchRuleIds = new Set<string>()
   for (const f of v.features) {
     requireThat(
       f.policy.kind === 'new' || f.policy.kind === 'bind',
@@ -434,6 +490,13 @@ export function validate(raw: unknown) {
     if (f.policy.kind === 'bind') {
       requireThat(!used.has(f.policy.chat), '同一会话不能重复用于多个 Bot 或规则')
       used.add(f.policy.chat)
+    }
+    for (const rule of f.autoWatch) {
+      requireThat(!watchRuleIds.has(rule.id), '自动关注规则 ID 不能重复')
+      watchRuleIds.add(rule.id)
+      for (const pat of [...rule.includePatterns, ...rule.excludePatterns, ...rule.escalatePatterns]) {
+        requireThat(isValidPattern(pat), '自动关注规则包含无效正则表达式：' + pat)
+      }
     }
   }
   for (const o of v.overrides) {
@@ -479,8 +542,20 @@ export function findTopic(s: State, m: Incoming) {
 }
 export function permitted(s: State, t: Topic, c: Channel) {
   const f = s.rules.features.find((f) => f.key === t.key && f.bot === t.bot)
+  if (!f || !f.enabled || !s.identity.owner || !s.identity.tenant) return false
+  if (t.autoWatchRuleId) {
+    const rule = f.autoWatch?.find((r) => r.id === t.autoWatchRuleId)
+    return !!(
+      rule &&
+      rule.enabled &&
+      rule.chatIds.includes(t.room) &&
+      !t.dm &&
+      !c.dm &&
+      t.room === c.room &&
+      (c.actor === t.person || c.actor === s.identity.owner || f.members.includes(c.actor))
+    )
+  }
   return !!(
-    f &&
     allowed(s, c, f) &&
     t.room === c.room &&
     t.dm === c.dm &&
