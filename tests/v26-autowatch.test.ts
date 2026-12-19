@@ -32,7 +32,7 @@ function makeRule(overrides: Partial<AutoWatchRule> = {}): AutoWatchRule {
     cooldownMin: 20,
     escalatePatterns: ['CRITICAL|P0|严重'],
     maxConcurrent: 2,
-    maxPerHour: 20,
+    maxPerHour: 60,
     instructionPrompt: '',
     allowLowNoiseReaction: true,
     needsYouToOwnerDm: true,
@@ -337,7 +337,7 @@ test('3. 防风暴三件套：指纹归一化、防抖合并、冷却静默累�
       cooldownMin: 20,
       escalatePatterns: ['CRITICAL|P0|严重'],
       maxConcurrent: 2,
-      maxPerHour: 20
+      maxPerHour: 60
     })
   ]
   const f = fixture(s, { clock: () => now })
@@ -804,6 +804,18 @@ test('7. 旧配置无损向后兼容与正则校验', async () => {
   assert.equal(migrated.rules.features[0].needsYouToOwnerDm, false)
   assert.equal(migrated.rules.features[0].memberAccessMode, 'owner_and_group_members')
   assert.equal(migrated.rules.features[0].groupConfirmMode, 'group_owner_and_requester')
+
+  // Default maxPerHour is 60 when omitted; explicit saved values (including 20 or 100) are preserved
+  const withDefaultMaxPerHour: any = structuredClone(migrated.rules)
+  withDefaultMaxPerHour.features[0].autoWatch = [
+    { id: 'aw_default_mph', name: '默认每小时上限' },
+    { id: 'aw_explicit_20', name: '显式保留20', maxPerHour: 20 },
+    { id: 'aw_explicit_100', name: '显式保留100', maxPerHour: 100 }
+  ]
+  const validatedMph = validate(withDefaultMaxPerHour)
+  assert.equal(validatedMph.features[0].autoWatch[0].maxPerHour, 60)
+  assert.equal(validatedMph.features[0].autoWatch[1].maxPerHour, 20)
+  assert.equal(validatedMph.features[0].autoWatch[2].maxPerHour, 100)
 
   // Invalid regex pattern rejected on validate()
   const bad = structuredClone(migrated.rules)

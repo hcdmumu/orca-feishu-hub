@@ -119,7 +119,7 @@ const SENDER_MODES: readonly { id: SenderMode; label: string; short: string }[] 
   },
   {
     id: 'any_external_bot',
-    label: '群内任意外部机器人（不含己方）',
+    label: '群内任意外部机器人（不含本插件内已绑定机器人）',
     short: '任意外部机器人'
   },
   {
@@ -1105,7 +1105,7 @@ function autoWatchSection(f: Feature) {
     SENDER_MODES.find((m) => m.id === mode)?.short || '指定发送者 + 外部机器人'
 
   const watchIntro =
-    '<small class="setting-hint">无需 @ 机器人即可监听指定群消息；系统永久跳过己方及 Feishu Hub 管理的全部机器人消息以杜绝回环。</small>'
+    '<small class="setting-hint">无需 @ 机器人即可监听指定群消息；自动忽略本插件内已绑定的机器人回复，防止互相触发循环（不影响监听群内其他告警/通知机器人）。</small>'
 
   const ruleRows = watchRules.length
     ? watchRules
@@ -1245,11 +1245,11 @@ function autoWatchSection(f: Feature) {
                                        : '<small>未找到匹配的成员或机器人</small>'
                                    }</div>`
                                 : !isRuleLoading && !ruleFeedback
-                                  ? `<small class="setting-hint">选择群聊并点击「读取成员与机器人」，即可直接勾选普通成员与近期发言过的外部机器人（已自动排除己方机器人）。</small>`
+                                  ? `<small class="setting-hint">选择群聊并点击「读取成员与机器人」，即可直接勾选普通成员与近期发言过的外部机器人（已自动排除本插件内已绑定的机器人）。</small>`
                                   : ''
                             }
                           </div>`
-                        : `<small class="setting-hint">将监听所选群内任意外部机器人发送的消息，并自动排除己方及 Feishu Hub 管理的全部机器人。</small>`
+                        : `<small class="setting-hint">将监听所选群内任意外部机器人发送的消息，并自动排除本插件内已绑定的机器人（不影响监听群内其他告警/通知机器人）。</small>`
                     }
 
                     <div class="fields">
@@ -1910,7 +1910,7 @@ async function act(a: string, v: string, ruleRef = '') {
         cooldownMin: 20,
         escalatePatterns: [],
         maxConcurrent: 2,
-        maxPerHour: 20,
+        maxPerHour: 60,
         instructionPrompt: '',
         allowLowNoiseReaction: true,
         needsYouToOwnerDm: true
@@ -1992,7 +1992,7 @@ async function act(a: string, v: string, ruleRef = '') {
               memberCount +
               ' 位成员、' +
               botCount +
-              ' 个外部机器人（已自动排除己方机器人）。'
+              ' 个外部机器人（已自动排除本插件内已绑定的机器人）。'
           }
         }
       } catch (err) {

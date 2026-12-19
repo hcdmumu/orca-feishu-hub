@@ -1,4 +1,4 @@
-# Feishu Hub 2.6.0-rc.3
+# Feishu Hub 2.6.0-rc.4
 
 **多飞书应用同时在线，Orca Bot 独立访问与安全管控（允许人员范围三选一、群内待确认卡片三选一），泛化群消息监听（免@监听 + 防风暴 + 群/成员/外部机器人复选框勾选）、群内低扰标记协议，以及原生 Markdown 渲染与私聊自动开话题。** 底层插件标识保持 `local.feishu-topics` 不变，升级安装自动继承已有凭据、头像、配置与会话映射。
 
@@ -29,9 +29,9 @@
    - 按会话维度持久化桥接规则指纹（`syncedRulesHash` / `syncedChatId` / `chatRules`），首轮注入一次简洁规则，同一会话后续追问仅发增量消息体与单行回执标记。
    - 持久化每个绑定话题的已回传游标（`lastDeliveredAt` / `lastDeliveredTextHash` / `lastObservedActivityAt` / `watchActive`），为已连接且已验证主人的飞书应用维护轻量后台异步监听（活跃话题 4 秒、静默话题 20 秒、24 小时自动停止），同步支持独立会话与固定会话安全隔离。
 7. **泛化群消息监听（免@监听 + 防风暴 + 复选框勾选）**：
-   - 每个 Orca Bot 绑定下支持配置多条「群消息监听规则」（默认关闭），提供简洁的**监听群聊复选框列表**与**成员/外部机器人复选框列表**（点击「读取成员与机器人」自动拉取群普通成员并扫描近期出现过的外部机器人，自动过滤己方与所有托管机器人，并实时反馈加载态、空态或错误提示），支持泛化发送者匹配（`specific_senders` / `any_external_bot` / `specific_or_external_bot`）及不可关闭的防回环红线。
+   - 每个 Orca Bot 绑定下支持配置多条「群消息监听规则」（默认关闭），提供简洁的**监听群聊复选框列表**与**成员/外部机器人复选框列表**（点击「读取成员与机器人」自动拉取群普通成员并扫描近期出现过的外部机器人，自动过滤本插件内已绑定的机器人，并实时反馈加载态、空态或错误提示），支持泛化发送者匹配（`specific_senders` / `any_external_bot` / `specific_or_external_bot`）及不可关闭的防回环红线（自动忽略本插件内已绑定的机器人回复，不影响监听群内其他告警/通知机器人）。
    - 0-Token 内容提取与预筛：解析 `text`、`post` 与飞书 `interactive` 卡片（含 Card 1.0/2.0）正文，支持可选 `includePatterns` 与 `excludePatterns` 关键词/正则过滤。
-   - 0-Token 防风暴三件套：剥离时间戳、UUID/TraceID/ReqID、URL 查询参数、级别标签与波动数值生成稳定指纹；支持防抖合并（默认 `30s`）、同指纹冷却期（默认 `20m`）静默累加与可选升级词破冷却、单群并发上限（默认 `2`）及每小时触发上限（默认 `20`），并支持可选场景附加指令 `instructionPrompt`。
+   - 0-Token 防风暴三件套：剥离时间戳、UUID/TraceID/ReqID、URL 查询参数、级别标签与波动数值生成稳定指纹；支持防抖合并（默认 `30s`）、同指纹冷却期（默认 `20m`）静默累加与可选升级词破冷却、单群并发上限（默认 `2`）及每小时触发上限（默认 `60`），并支持可选场景附加指令 `instructionPrompt`。
 8. **群内低扰输出协议 & 群内待确认卡片定向私发主人**：
    - 群消息监听触发默认以 `reply_in_thread: true` 回复原消息话题；开启低扰协议后不发多余进度卡，且当 Bot 回复仅含 `[FEISHU_REACT:<emoji_type>]` 时仅对原消息贴表情并跳过发送长消息卡片。
    - 在「群内待确认卡片」选择 `仅私发给主人 · 不发到公开群`（或在群消息监听规则中开启「群内待确认卡片仅私发给主人」，监听规则默认开启）后：群会话对应的 Orca Item 进入 `needs_you`（含多轮 `needs_you` → `in_progress` → 新一轮 `needs_you`）时不再发往公开群，而是定向私发给已配对主人，顶部展示来源群名与原群消息跳转链接、完整动态渲染所有 `--option` 按钮；主人点击后回写 Orca Item、旧卡更新为绿色回执，同时保留原群话题绑定供按需补发进展。
@@ -44,12 +44,12 @@
 
 ## 本地安装
 
-1. 需要 macOS 和 Orca 1.4.306 或更高版本。解压安装包，核对 `shasum -a 256 -c feishu-topics-2.6.0-rc.3.zip.sha256` 与 `orca plugin inspect ./feishu-topics-2.6.0-rc.3 --json`。
-2. 本机安装入口为 `orca plugin install ./feishu-topics-2.6.0-rc.3 --json`。请勿转发密钥、配对码、授权链接或二维码。
+1. 需要 macOS 和 Orca 1.4.306 或更高版本。解压安装包，核对 `shasum -a 256 -c feishu-topics-2.6.0-rc.4.zip.sha256` 与 `orca plugin inspect ./feishu-topics-2.6.0-rc.4 --json`。
+2. 本机安装入口为 `orca plugin install ./feishu-topics-2.6.0-rc.4 --json`。请勿转发密钥、配对码、授权链接或二维码。
 
 ## 在工作区复验
 
 1. 使用 Node 22 执行 `npm run typecheck`、`npm test`、`npm run package`。
-2. 执行 `npm run test:transport -- release/feishu-topics-2.6.0-rc.3` 验证多应用 SDK 长连接并发收发、无缝配对与故障隔离。
+2. 执行 `npm run test:transport -- release/feishu-topics-2.6.0-rc.4` 验证多应用 SDK 长连接并发收发、无缝配对与故障隔离。
 3. 执行 `npm run ui:check` 对真实编译面板进行多尺寸亮暗色交互与视觉验收。
 4. 执行 `orca plugin validate`、`orca plugin inspect`、`orca plugin test` 与 `orca plugin check` 核验可安装目录。

@@ -32,7 +32,7 @@ function makeWatchRule(overrides: Partial<AutoWatchRule> = {}): AutoWatchRule {
     cooldownMin: 0,
     escalatePatterns: [],
     maxConcurrent: 2,
-    maxPerHour: 20,
+    maxPerHour: 60,
     instructionPrompt: '',
     allowLowNoiseReaction: true,
     needsYouToOwnerDm: true,
@@ -504,6 +504,14 @@ test('6. 面板源码文案合规核查：去黑话、移除免@权限提示/监
   assert(panelSrc.includes('发在原群 · 同群已授权成员均可确认'))
   assert(panelSrc.includes('仅私发给主人 · 不发到公开群'))
   assert(panelSrc.includes('群消息监听（免@监听）'))
+  assert(
+    panelSrc.includes(
+      '无需 @ 机器人即可监听指定群消息；自动忽略本插件内已绑定的机器人回复，防止互相触发循环（不影响监听群内其他告警/通知机器人）。'
+    )
+  )
+  assert(panelSrc.includes('（已自动排除本插件内已绑定的机器人）'))
+  assert(panelSrc.includes('maxPerHour: 60'))
+  assert(!panelSrc.includes('己方'), 'Ambiguous wording 己方 must be removed from panel UI copy')
   assert(panelSrc.includes('读取成员与机器人'))
   assert(panelSrc.includes('读取中…'))
   assert(panelSrc.includes('当前仅包含已配对主人本人，暂无其他可勾选成员'))

@@ -77,7 +77,7 @@ const autoWatchRule = z.object({
   cooldownMin: z.number().int().min(0).max(1440).default(20),
   escalatePatterns: z.array(patternItem).max(20).default([]),
   maxConcurrent: z.number().int().min(1).max(20).default(2),
-  maxPerHour: z.number().int().min(1).max(200).default(20),
+  maxPerHour: z.number().int().min(1).max(200).default(60),
   instructionPrompt: z.string().trim().max(2000).default(''),
   allowLowNoiseReaction: z.boolean().default(true),
   needsYouToOwnerDm: z.boolean().default(true)

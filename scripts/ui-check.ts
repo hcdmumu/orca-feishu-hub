@@ -42,7 +42,7 @@ const theme = (value: string) => evaluate('document.documentElement.className=' 
 const clean = async () => {
   const text = await evaluate('document.body.innerText')
   assert(
-    !/特性|应用到草稿|临时连接|在线 · 临时|使用本机命名配置|开始配对|5 分钟后自动断开|配对位置|生成一次性配对码|带摘要的独立会话|飞书代答|人员白名单与飞书代答|群内自动关注|自动关注|(?:cli_|oc_|ou_|om_|FT-|orca_session_id:)[a-z0-9-]+|总线|终端|Worker/i.test(
+    !/特性|应用到草稿|临时连接|在线 · 临时|使用本机命名配置|开始配对|5 分钟后自动断开|配对位置|生成一次性配对码|带摘要的独立会话|飞书代答|人员白名单与飞书代答|群内自动关注|自动关注|己方|(?:cli_|oc_|ou_|om_|FT-|orca_session_id:)[a-z0-9-]+|总线|终端|Worker/i.test(
       text
     ),
     'Forbidden UI copy found: ' + text
@@ -66,7 +66,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.3/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.4/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -99,7 +99,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.3', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.4', { recursive: true })
   const url = await ready
   page = (await command('tab', 'create', '--url', url + '/')).browserPageId
   assert(page)
@@ -274,6 +274,13 @@ try {
   await wait('读取成员与机器人')
   assert.equal(
     await evaluate(
+      'document.body.innerText.includes("自动忽略本插件内已绑定的机器人回复，防止互相触发循环（不影响监听群内其他告警/通知机器人）") && Array.from(document.querySelectorAll(\'select[data-watch-field="senderMode"] option\')).some(o => o.textContent.trim() === "群内任意外部机器人（不含本插件内已绑定机器人）") && document.querySelector(\'input[data-watch-num="maxPerHour"]\')?.value === "60"'
+    ),
+    true,
+    'Auto-watch rule must default maxPerHour to 60 and show clear anti-loop copy without 己方'
+  )
+  assert.equal(
+    await evaluate(
       '!document.body.innerText.includes("im:message.group_msg") && !document.body.innerText.includes("手动添加单个 ID") && !document.querySelector("[data-watch-list]") && !document.querySelector(".watch-manual-fold") && !document.querySelector("[data-watch-chat-search]") && !document.querySelector("[data-watch-chats-picker] .chip")'
     ),
     true,
@@ -286,7 +293,7 @@ try {
     'Checking a watch group must NOT render chip tags above the group checkbox list'
   )
   await act('watchMembers')
-  await wait('已从「线上监控告警群」读取到 2 位成员、2 个外部机器人')
+  await wait('已从「线上监控告警群」读取到 2 位成员、2 个外部机器人（已自动排除本插件内已绑定的机器人）。')
   await wait('告警机器人')
   await assertNotClipped('[data-watch-feedback]')
   await click('input[data-watch-sender="ext-alert-bot"]')
