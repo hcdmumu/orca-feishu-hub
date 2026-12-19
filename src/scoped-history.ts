@@ -1,6 +1,6 @@
 import { historyGrant, marker } from './orca'
 import type { Transport } from './feishu'
-import { historicalText, requireThat, type Job, type Topic } from './model'
+import { requireThat, type Job, type Topic } from './model'
 
 type Scope = 'room' | 'thread'
 
@@ -52,7 +52,6 @@ export async function historyPage(io: Transport, t: Topic, j: Job, scope: Scope,
         x.time >= before ||
         !Number.isFinite(x.time) ||
         x.own ||
-        !historicalText(x.text) ||
         x.removed ||
         seen.has(x.id) ||
         (scope === 'thread' && x.thread !== m.thread)

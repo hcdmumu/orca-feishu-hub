@@ -504,6 +504,7 @@ class Robot {
     this.problem = ''
     if (this.io instanceof Feishu) {
       this.io.scopeTo(this.s.identity.self)
+      this.io.cacheGroups(this.groups)
       this.io.onLog((note) => {
         void this.db.edit((s) => log(s, note)).catch(() => {})
       })
@@ -728,6 +729,82 @@ class Robot {
       }
     })
   }
+  private async removeFeature(input: any) {
+    const key = typeof input?.key === 'string' ? input.key : ''
+    requireThat(input?.confirm === true && key, '请确认移除此 Bot 绑定')
+    await this.db.edit((s) => {
+      const target = s.rules.features.find((f) => f.key === key)
+      requireThat(target, '该 Bot 绑定不存在或已移除')
+      const removedTopics = new Set<string>()
+      const removedChats = new Set<string>()
+      for (const [topicKey, t] of Object.entries(s.topics)) {
+        if (t.key === key) {
+          removedTopics.add(topicKey)
+          if (t.chat) removedChats.add(t.chat)
+        }
+      }
+      requireThat(
+        Object.values(s.jobs).every(
+          (j) => !removedTopics.has(j.topic) || j.stage === 'done' || j.stage === 'review'
+        ),
+        '该 Bot 有进行中的消息，请稍后再移除绑定'
+      )
+      s.rules = {
+        ...s.rules,
+        fallback: s.rules.fallback === key ? '' : s.rules.fallback,
+        features: s.rules.features.filter((f) => f.key !== key),
+        overrides: s.rules.overrides
+          .map((o) => ({
+            ...o,
+            defaultKey: o.defaultKey === key ? '' : o.defaultKey,
+            policies: o.policies.filter((p) => p.key !== key)
+          }))
+          .filter((o) => o.defaultKey || o.policies.length)
+      }
+      for (const topicKey of removedTopics) delete s.topics[topicKey]
+      for (const [refKey, topicKey] of Object.entries(s.refs)) {
+        if (removedTopics.has(topicKey)) delete s.refs[refKey]
+      }
+      if (s.chatRules && removedChats.size) {
+        const stillUsed = new Set(
+          Object.values(s.topics)
+            .map((t) => t.chat)
+            .filter(Boolean)
+        )
+        for (const chatId of removedChats) {
+          if (!stillUsed.has(chatId)) delete s.chatRules[chatId]
+        }
+      }
+      for (const j of Object.values(s.jobs)) {
+        if (removedTopics.has(j.topic) && j.stage === 'review') {
+          j.stage = 'done'
+          j.input.text = ''
+          j.input.files = []
+          delete j.reply
+          delete j.policy
+          delete j.replay
+        }
+      }
+      for (const c of Object.values(s.cards)) {
+        const j = s.jobs[c.job]
+        if (c.state === 'open' && j && removedTopics.has(j.topic)) {
+          c.state = 'closed'
+        }
+      }
+      const groupIds = new Set([
+        ...s.rules.groups,
+        ...s.rules.features.flatMap((f) => f.groups),
+        ...s.rules.overrides.map((o) => o.group)
+      ])
+      const memberIds = new Set([...s.rules.people, ...s.rules.features.flatMap((f) => f.members)])
+      s.directory = {
+        groups: this.groups.filter((g) => groupIds.has(g.id)),
+        people: this.people.filter((p) => memberIds.has(p.id))
+      }
+      s.revision++
+      log(s, '已移除 Bot 绑定：' + target.name)
+    })
+  }
   snapshot() {
     const s = this.s,
       i = s.identity
@@ -854,6 +931,7 @@ class Robot {
         case 'groups':
           requireThat(this.io, '请先绑定应用')
           this.groups = await this.io.list()
+          if (this.io instanceof Feishu) this.io.cacheGroups(this.groups)
           break
         case 'members': {
           requireThat(this.io && this.groups.some((v) => v.id === x.room), '请先选择群')
@@ -882,6 +960,9 @@ class Robot {
         }
         case 'save':
           await this.save(x)
+          break
+        case 'removeFeature':
+          await this.removeFeature(x)
           break
         case 'resetTopics': {
           requireThat(x.confirm === true, '请确认重置话题会话绑定')

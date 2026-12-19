@@ -7,7 +7,6 @@ import { marker } from './orca'
 import { maxBytes, type Transport } from './feishu'
 import {
   hash,
-  historicalText,
   requireThat,
   type Resource,
   type Msg,
@@ -122,7 +121,6 @@ export async function context(
       x.id &&
         x.id !== m.id &&
         !x.own &&
-        historicalText(x.text) &&
         !x.removed &&
         x.time <= m.time &&
         !seen.has(x.id) &&
@@ -130,7 +128,7 @@ export async function context(
     )
 
   const canIncludeParent = (x: Msg) =>
-    Boolean(x.id && x.id !== m.id && historicalText(x.text) && !x.removed && x.time <= m.time)
+    Boolean(x.id && x.id !== m.id && !x.removed && x.time <= m.time)
 
   const includeInto = (target: Map<string, Msg>, x: Msg) => {
     if (!canIncludeHistory(x, target)) return
@@ -353,7 +351,7 @@ export async function context(
       if (!pushLine(line)) break
       if (msg.replies?.length) {
         for (const reply of msg.replies.slice(-4)) {
-          if (reply.id === m.id || reply.removed || !historicalText(reply.text)) continue
+          if (reply.id === m.id || reply.removed) continue
           const rLine = await formatLine(reply, true)
           if (!pushLine(rLine)) break
         }

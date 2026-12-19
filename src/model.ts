@@ -505,7 +505,7 @@ export function route(s: State, m: Incoming, selected?: string) {
   let key = bound?.key || selected || exact?.key || override?.defaultKey || s.rules.fallback
   if ((alias && !exact) || !list.length) return { stop: 'Bot 不可用或未授权' }
   const f = key ? list.find((f) => f.key === key) : list.length === 1 ? list[0] : undefined
-  if (key && !f) return { stop: '指定的 Bot 已暂停或不可用' }
+  if (key && !f) return { stop: '⚠️ 暂时无法处理：指定的 Bot 已暂停或不可用', hint: true }
   if (!f) return { choices: list.filter((x) => x.public), topic }
   const policy = override?.policies.find((p) => p.key === f.key)?.policy || f.policy
   return {
@@ -534,23 +534,76 @@ export function privateControl(value: string) {
     compact
   )
 }
+export function blockReason(x: string): string | undefined {
+  if (!x.trim()) return '空内容'
+  if (privateControl(x)) return '内部协议控制标记'
+  if (/orca_session_id:[\w-]{5,}/i.test(x)) return '内部会话标识'
+  if (/<\s*\/?(?:think|analysis|reasoning)\b/i.test(x)) return '内部思考标签'
+  return undefined
+}
+const SECRET_PLACEHOLDER_RE =
+  /^(?:[xX*0_-]+|your[_-]|example[_-]|demo[_-]|sample[_-]|placeholder|test[_-]?only|invalid|changeme|replace[_-]?me)/i
+export function redactSecrets(x: string): { text: string; matched: string[] } {
+  const matched = new Set<string>()
+  let text = x
+  const replaceWith = (re: RegExp, label: string, replacer: string | ((...args: any[]) => string)) => {
+    const next = text.replace(re, (...args) => {
+      const out = typeof replacer === 'function' ? replacer(...args) : replacer
+      if (out !== args[0]) matched.add(label)
+      return out
+    })
+    text = next
+  }
+  replaceWith(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+    '私钥块',
+    '[已脱敏]'
+  )
+  replaceWith(
+    /(?<![A-Za-z0-9_-])(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|(?:ghp_|gho_|ghu_|ghs_|github_pat_)[A-Za-z0-9_]{20,}|xox[bpa]-[A-Za-z0-9-]{16,}|ap1-[a-f0-9]{12,})/gi,
+    '高熵密钥',
+    '[已脱敏]'
+  )
+  replaceWith(
+    /\b(Bearer\s+)[A-Za-z0-9._~+/-]{24,}={0,2}/gi,
+    'Bearer 令牌',
+    (_full: string, prefix: string) => prefix + '[已脱敏]'
+  )
+  replaceWith(
+    /\b(app[_-]?secret|client[_-]?secret|private[_-]?key|tenant[_-]?access[_-]?token|refresh[_-]?token)(["']?\s*[:=：]\s*["']?)([A-Za-z0-9._~+/=-]{16,})(["']?)/gi,
+    '敏感凭据赋值',
+    (full: string, key: string, sep: string, val: string, quote: string) => {
+      if (SECRET_PLACEHOLDER_RE.test(val) || /^(.)\1+$/.test(val)) return full
+      return `${key}${sep}[已脱敏]${quote}`
+    }
+  )
+  return { text, matched: [...matched] }
+}
+export function sanitizeOutbound(x: string): {
+  ok: boolean
+  text: string
+  blocked?: string
+  redacted: string[]
+} {
+  const blocked = blockReason(x)
+  if (blocked) return { ok: false, text: '', blocked, redacted: [] }
+  const { text, matched } = redactSecrets(x)
+  if (!text.trim()) return { ok: false, text: '', blocked: '空内容', redacted: matched }
+  return { ok: true, text, redacted: matched }
+}
 export function historicalText(x: string) {
-  return (!x.trim() || safe(x)) && !/(?:\bQA-[\w-]{3,}|\bORCA-[A-Z0-9]{6}\b|校验码\s*[:：=]|配对[-：:])/iu.test(x)
+  return (
+    (!x.trim() || safe(x)) &&
+    !/(?:\bQA-[\w-]{3,}|\bORCA-[A-Z0-9]{6}\b|校验码\s*[:：=]|配对[-：:]|\b(?:app[_ -]?secret|client[_ -]?secret)\s*[:=])/iu.test(
+      x
+    )
+  )
 }
 export function diagnostic(value: string | undefined) {
   return !value || historicalText(value) ? value : '内容已隐藏，请在本机核对'
 }
 export function safe(x: string) {
-  return (
-    !!x.trim() &&
-    !privateControl(x) &&
-    !/(?:\b(?:app[_ -]?secret|client[_ -]?secret|private[_ -]?key|tenant[_ -]?access[_ -]?token|refresh[_ -]?token|authorization)\b|(?:token|密钥|密码|凭据|授权码)["']?\s*[:=：]|(?:img_v\d+_|file_v\d+_|ap1-)[\w-]{6,})/iu.test(
-      x.normalize('NFKC')
-    ) &&
-    !/(?:<\s*\/?(?:think|analysis|reasoning|at|script)\b|私钥|内部推理|思维链|终端原文|(?:^|\n)(?:\$ |Traceback \(|at \w+ \()|\b(?:secret|api[_ -]?key|password|access[_ -]?token)\b|(?:^|\s)(?:sudo|curl|export|ssh|bash|zsh)\s|(?:\/(?:Users|home|private|var|tmp|etc|Volumes|root|opt|mnt|Windows)\/|~\/|[a-z]:\\|file:\/\/)|(?:token|password|secret|api[_-]?key|密钥|密码|凭据|授权码)\s*[:=：]|(?:sk-|ghp_|xox[bpa]-|Bearer\s+|ou_|oc_|om_|cli_|orca_session_id:)[\w-]{5,}|-----BEGIN|https?:\/\/\S*[?&]\S+=|[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})/im.test(
-      x
-    )
-  )
+  return !!x.trim() && !blockReason(x) && redactSecrets(x).matched.length === 0
 }
 export function scopeDiff(grants: string[] | null, checks: Record<string, number> = {}) {
   const literal = grants === null ? null : scopes.filter((k) => !grants.includes(k))

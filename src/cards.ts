@@ -52,6 +52,7 @@ function frame(title: string, elements: unknown[], tone = 'blue', summary?: stri
     config: {
       update_multi: true,
       enable_forward: false,
+      width_mode: 'fill',
       summary: { content: summaryText }
     },
     header: { template: tone, title: plain(title) },
@@ -185,15 +186,15 @@ export function decode(c: Ticket, x: Click) {
     .join('\n')
 }
 
-export function statusCard(f: Feature, t: Topic, j: Job, status: string, answer?: string) {
-  const title = [f.name, t.label, status].join(' · ')
+export function statusCard(f: Feature, _t: Topic, j: Job, status: string, answer?: string) {
+  const title = [f.name, status].filter(Boolean).join(' · ')
   const elapsed = Math.max(0, Math.floor((Date.now() - j.start) / 1000))
   const summaryText = answer ? summaryFromMarkdown(answer, 72) : status
+  const tone = status === '暂时无法处理' ? 'red' : answer ? 'green' : 'blue'
   if (f.mode === '分步折叠') {
     const facts = [
-      '已接收 · ' + (t.dm ? '原私聊话题' : '原群话题') + '　耗时 ' + elapsed + ' 秒',
-      '补充资料 ' + (j.sourceCount ?? 0) + ' 条' + (j.partial ? ' · ' + j.partial : ''),
-      'Bot · ' + status
+      '耗时 ' + elapsed + ' 秒 · 补充资料 ' + (j.sourceCount ?? 0) + ' 条' + (j.partial ? ' · ' + j.partial : ''),
+      '状态 · ' + status
     ].join('\n')
     return frame(
       title,
@@ -214,14 +215,9 @@ export function statusCard(f: Feature, t: Topic, j: Job, status: string, answer?
           elements: [md(facts)]
         }
       ],
-      answer ? 'green' : 'blue',
+      tone,
       summaryText
     )
   }
-  return frame(
-    title,
-    [md(answer || status + ' · ' + (t.dm ? '在原私聊话题回复' : '在原话题回复'))],
-    answer ? 'green' : 'blue',
-    summaryText
-  )
+  return frame(title, [md(answer || status)], tone, summaryText)
 }

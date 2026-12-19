@@ -94,7 +94,11 @@ const ICONS = {
     '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
     16
   ),
-  layers: svg('<path d="m12 2 9 5-9 5-9-5 9-5Zm0 10 9 5-9 5-9-5"/>', 24)
+  layers: svg('<path d="m12 2 9 5-9 5-9-5 9-5Zm0 10 9 5-9 5-9-5"/>', 24),
+  trash: svg(
+    '<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6h14ZM10 11v6m4-6v6"/>',
+    15
+  )
 }
 
 const button = (a: string, title: string, cls = '', value = '', extra = '') =>
@@ -463,6 +467,7 @@ function botsCard() {
               </span>
             </button>
             ${switchEl(f.enabled, `data-bot-enabled="${e(f.key)}"`, true, '启用 ' + f.name)}
+            <button type="button" class="ghost sm icon-danger" data-act="unbind" data-value="${e(f.key)}" aria-label="移除 ${e(f.name)}" title="移除绑定">${ICONS.trash}</button>
             <button type="button" class="ghost sm" data-act="edit" data-value="${e(f.key)}" aria-label="编辑 ${e(f.name)}">${ICONS.chevron}</button>
           </div>`
         })
@@ -857,6 +862,23 @@ function editorView(f: Feature) {
                     .join('')}</div>`
                 : `<small>当前仅本人可用。读取群成员后可勾选额外允许的成员。</small>`
             }
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-head"><span class="group-title">解除绑定</span></div>
+      <div class="card">
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-copy">
+              <strong>移除此 Orca Bot 绑定</strong>
+              <small>将移除该 Bot 的飞书配置及对应话题映射（不影响 Orca 已有历史聊天），之后可随时重新绑定。</small>
+            </div>
+            <div class="setting-ctrl">
+              ${button('unbind', '移除绑定', 'danger sm', f.key)}
+            </div>
           </div>
         </div>
       </div>
@@ -1343,6 +1365,58 @@ async function act(a: string, v: string) {
       botGroupScopeMode = 'all'
       mark()
       render(true)
+      return
+    }
+    case 'unbind': {
+      const target = draft.features.find((f) => f.key === v)
+      if (!target) return
+      const persisted = state.rules.features.some((f: Feature) => f.key === v)
+      if (!persisted) {
+        draft.features = draft.features.filter((f) => f.key !== v)
+        if (draft.fallback === v) draft.fallback = ''
+        draft.overrides = draft.overrides
+          .map((o) => ({
+            ...o,
+            defaultKey: o.defaultKey === v ? '' : o.defaultKey,
+            policies: o.policies.filter((p) => p.key !== v)
+          }))
+          .filter((o) => o.defaultKey || o.policies.length)
+        if (selected === v) {
+          selected = ''
+          chats = []
+          chatsBot = ''
+        }
+        const stillDirty = JSON.stringify(draft) !== JSON.stringify(state.rules)
+        dirty = stillDirty
+        const bar = $('#bar')
+        if (bar) bar.hidden = !stillDirty
+        render(true)
+        notice('已取消添加「' + target.name + '」')
+        return
+      }
+      const isDefault = state.rules.fallback === v || draft.fallback === v
+      const warnDirty = dirty ? '当前未保存的修改将一并放弃，' : ''
+      const warnDefault = isDefault ? '该 Bot 当前为默认 Bot，移除后将清空默认设置；' : ''
+      if (
+        !(await confirmAction(
+          '移除「' +
+            target.name +
+            '」的绑定？' +
+            warnDirty +
+            warnDefault +
+            '将清除该 Bot 的飞书配置及对应话题映射（不影响 Orca 已有历史聊天），之后可随时重新绑定。'
+        ))
+      )
+        return
+      const next = await bridge('removeFeature', { key: v, confirm: true })
+      if (selected === v) {
+        selected = ''
+        chats = []
+        chatsBot = ''
+      }
+      update(next, true)
+      render(true)
+      notice('已移除「' + target.name + '」的绑定')
       return
     }
     case 'setMode': {

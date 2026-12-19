@@ -143,8 +143,10 @@ test('原生读取仅转发有本轮标记的已闭合正文行，禁止内部�
   role = 'reasoning'
   assert(!(await bot.poll(t, j)).draft)
   role = 'assistant'
-  text = '[' + marker(j.id) + '] token=secret\nx'
+  text = '[' + marker(j.id) + '] <think>内部推理</think>\nx'
   assert(!(await bot.poll(t, j)).draft)
+  text = '[' + marker(j.id) + '] sk-proj-aBcDeFgHiJkLmNoPqRsTuVwXyZ123456\nx'
+  assert.equal((await bot.poll(t, j)).draft, '[已脱敏]')
   state = 'done'
   text = historyGrant(j.id, 0, 'room')
   assert.equal((await bot.poll(t, j)).history, 'room')

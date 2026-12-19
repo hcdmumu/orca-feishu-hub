@@ -164,6 +164,11 @@ button.ghost:hover:not(:disabled) {
   border-color: transparent;
 }
 
+button.ghost.icon-danger:hover:not(:disabled) {
+  color: var(--red);
+  background: var(--soft-red);
+}
+
 button.danger {
   color: var(--red);
   background: transparent;

@@ -6,12 +6,12 @@ import {
   Issue,
   log,
   permitted,
-  privateControl,
   reason,
   ref,
   requireThat,
   route,
   safe,
+  sanitizeOutbound,
   uid,
   type State,
   type Job,
@@ -148,15 +148,20 @@ function ticket(s: State, j: Job, type: Ticket['type'], q?: Question, choices?: 
 function identity(s: State, x: IdentityEvent) {
   return !!x.event && x.app === s.identity.app && x.tenant === s.identity.tenant && !!s.identity.tenant
 }
-function aliasTopic(s: State, topicKey: string, channel: { room: string; dm: boolean; actor: string }, d: Delivery) {
+function aliasTopic(
+  s: State,
+  topicKey: string,
+  channel: { room: string; dm: boolean; actor: string },
+  d: Delivery
+) {
   const t = s.topics[topicKey]
   if (!t) return
-  if (d.thread && t.thread && d.thread !== t.thread) throw new Issue('话题回执不匹配')
-  t.thread ||= d.thread
-  for (const a of [d.id, d.thread].filter(Boolean)) {
-    const key = ref(channel, a!)
-    requireThat(!s.refs[key] || s.refs[key] === topicKey, '回帖目标冲突')
-    s.refs[key] = topicKey
+  if (d.thread && !t.thread) t.thread = d.thread
+  const idKey = ref(channel, d.id)
+  if (!s.refs[idKey] || s.refs[idKey] === topicKey) s.refs[idKey] = topicKey
+  if (d.thread) {
+    const thKey = ref(channel, d.thread)
+    if (!s.refs[thKey] || s.refs[thKey] === topicKey) s.refs[thKey] = topicKey
   }
 }
 function alias(s: State, j: Job, d: Delivery) {
@@ -218,8 +223,61 @@ export class Engine {
     )
     return this.s.rules.features.find((x) => x.key === t.key)!
   }
-  private async issue(id: string, error: unknown, review = true) {
-    const note = error instanceof Issue ? error.message : '请求未完成，请在本机核对'
+  private async resolveRoomName(m: Incoming): Promise<string | undefined> {
+    if (m.dm) return undefined
+    const known = this.s.directory?.groups.find((g) => g.id === m.room)?.name
+    if (known && known !== '未命名') return known.trim().slice(0, 32)
+    if (this.io.roomName) {
+      const fetched = await this.io.roomName(m.room).catch(() => undefined)
+      if (fetched && fetched.trim() && fetched !== '未命名') {
+        return fetched.trim().slice(0, 32)
+      }
+    }
+    return undefined
+  }
+  private async formatIssueNote(
+    base: string,
+    id: string,
+    ctx?: { input?: Incoming; topic?: Topic }
+  ): Promise<string> {
+    const j = id ? this.s.jobs[id] : undefined
+    const t = (j ? this.s.topics[j.topic] : undefined) || ctx?.topic
+    const m = j?.input || ctx?.input
+    if (!t && !m) return base
+    const f = t ? this.s.rules.features.find((x) => x.key === t.key) : undefined
+    const parts: string[] = []
+    if (f) {
+      const botLabel = f.alias ? `${f.name} /${f.alias}` : f.name
+      if (safe(botLabel)) parts.push('Bot：' + botLabel)
+    }
+    if (m) {
+      if (m.dm) {
+        parts.push('私聊')
+      } else {
+        const roomName = await this.resolveRoomName(m).catch(() => undefined)
+        const roomLabel = roomName && safe(roomName) ? roomName : '群 ' + mask(m.room)
+        parts.push('群：' + roomLabel)
+      }
+      if (m.actor) {
+        const rawSender = await this.resolveSenderName(m).catch(() => '')
+        const fallbackUser = m.actor === this.s.identity.owner ? '本人' : '成员 ' + mask(m.actor)
+        const chosen =
+          rawSender && rawSender !== '飞书成员' && safe(rawSender) ? rawSender : fallbackUser
+        parts.push('用户：' + chosen)
+      }
+    }
+    if (!parts.length) return base
+    const enriched = `${base}（${parts.join(' · ')}）`
+    return safe(enriched) ? enriched : base
+  }
+  private async issue(
+    id: string,
+    error: unknown,
+    review = true,
+    ctx?: { input?: Incoming; topic?: Topic }
+  ) {
+    const base = error instanceof Issue ? error.message : '请求未完成，请在本机核对'
+    const note = await this.formatIssueNote(base, id, ctx).catch(() => base)
     await this.db.edit((s) => {
       const j = s.jobs[id]
       if (j && j.stage !== 'done') {
@@ -284,7 +342,6 @@ export class Engine {
       this.closing ||
       !identity(this.s, m) ||
       !allowed(this.s, m) ||
-      privateControl(m.text) ||
       m.removed ||
       m.own ||
       !m.id ||
@@ -336,13 +393,15 @@ export class Engine {
         return claim(s, m)
       })
     } catch (e) {
-      await this.issue('', e)
+      await this.issue('', e, true, { input: m })
       return
     }
     if (!result) return
     if (result.stop) {
       if (result.hint && allowed(this.s, m))
-        await this.io.reply(m, result.stop, uid()).catch(() => this.issue('', new Issue('提示未能投递')))
+        await this.io
+          .reply(m, result.stop, uid())
+          .catch(() => this.issue('', new Issue('提示未能投递'), true, { input: m }))
       return
     }
     if (result.ticket)
@@ -496,7 +555,7 @@ export class Engine {
       chats = new Set<string>(),
       batch: Promise<void>[] = []
     for (const j of Object.values(this.s.jobs)) {
-      if (j.stage === 'done') continue
+      if (j.stage === 'done' || j.stage === 'review') continue
       const chat = this.s.topics[j.topic]?.chat
       if ((j.topic && topics.has(j.topic)) || (chat && chats.has(chat))) continue
       if (j.topic) topics.add(j.topic)
@@ -505,7 +564,6 @@ export class Engine {
         this.running.has(j.id) ||
         this.committing.has(j.id) ||
         (chat && this.watchingChats.has(chat)) ||
-        j.stage === 'review' ||
         (j.retry && j.retry > now)
       )
         continue
@@ -571,7 +629,7 @@ export class Engine {
           })
           await this.ack(locked.token).catch(() => this.issue('', new Issue('答复已确认，原卡待修复')))
           if (permitted(this.s, t, j.input))
-            await this.progress(this.s.jobs[id], t, '已收到答复，继续处理')
+            await this.progress(this.s.jobs[id], t, '已收到答复，继续处理…')
         } else if (Date.now() - locked.at! > 10 * minute)
           await this.issue(id, new Issue('未确认写入，请在 Orca 核对'))
         return
@@ -601,7 +659,7 @@ export class Engine {
           }
         })
         if (this.s.jobs[id].stage === 'running' && permitted(this.s, t, j.input))
-          await this.progress(this.s.jobs[id], t, '正在核对事项状态')
+          await this.progress(this.s.jobs[id], t, '正在核对状态…')
         return
       }
       this.assert(j)
@@ -621,7 +679,7 @@ export class Engine {
               'Bot 已暂停，未读取资料'
             )
           }
-          if (!j.progress) await this.progress(j, t, '已接收')
+          if (!j.progress) await this.progress(j, t, '正在处理…')
           j = this.s.jobs[id]
           t = this.s.topics[j.topic]
           const sender = await this.resolveSenderName(j.input)
@@ -797,24 +855,30 @@ export class Engine {
           }
           return
         }
-        if (result.draft && j.stream && !j.stream.failed && safe(result.draft)) {
-          await this.streamText(j, result.draft, false)
-          return
+        if (result.draft && j.stream && !j.stream.failed) {
+          const outDraft = sanitizeOutbound(result.draft)
+          if (outDraft.ok) {
+            await this.streamText(j, outDraft.text, false)
+            return
+          }
         }
         if (result.question) {
           const q = result.question
           const alreadySent = cards(this.s, j).some(
             (c) => c.q?.event === q.event && c.q?.version === q.version
           )
-          if (result.answer && safe(result.answer) && j.interimHash !== hash(result.answer)) {
-            await this.deliverInterim(j, t, result.answer, result.activityAt, result.saidHash)
-            j = this.s.jobs[id]
-            t = this.s.topics[j.topic]
+          if (result.answer) {
+            const outInterim = sanitizeOutbound(result.answer)
+            if (outInterim.ok && j.interimHash !== hash(outInterim.text)) {
+              await this.deliverInterim(j, t, outInterim.text, result.activityAt, result.saidHash)
+              j = this.s.jobs[id]
+              t = this.s.topics[j.topic]
+            }
           }
           if (alreadySent) return
           const waiting = hash(q.uid, q.event, q.version)
           if (j.waitingFor !== waiting && !result.answer) {
-            await this.progress(j, t, '等待答复 · 请查看本话题确认卡')
+            await this.progress(j, t, '等待答复，请查看下方确认卡')
             await this.db.edit((s) => {
               s.jobs[id].waitingFor = waiting
               s.jobs[id].noted = false
@@ -843,23 +907,35 @@ export class Engine {
               (j.stream && !j.stream.failed && result.phase && j.stream.hash !== hash(result.phase))) &&
             Date.now() - j.start > 5000
           ) {
-            await this.progress(j, t, result.phase || '等待 Bot 响应')
+            await this.progress(j, t, result.phase || '正在处理…')
             await this.db.edit((s) => {
               s.jobs[id].noted = true
             })
           }
           return
         }
-        requireThat(safe(result.answer), '回复需要在本机核对')
+        const out = sanitizeOutbound(result.answer)
+        requireThat(
+          out.ok,
+          '回复含受限内部标记（' + (out.blocked || '未通过校验') + '），仅在 Orca 核对'
+        )
+        const redactedTags = [...new Set([...(result.redacted || []), ...out.redacted])]
+        const redactNote = redactedTags.length
+          ? await this.formatIssueNote(
+              '回复已自动脱敏发送（命中：' + redactedTags.join('、') + '）',
+              id
+            ).catch(() => '回复已自动脱敏发送')
+          : ''
         await this.db.edit((s) => {
           const a = s.jobs[id],
             topic = s.topics[j.topic]
-          a.reply = result.answer
+          a.reply = out.text
           a.activityAt = result.activityAt
           a.saidHash = result.saidHash
           a.stage = 'outbox'
           a.outAt = Date.now()
           a.attempt = 0
+          if (redactNote) log(s, redactNote)
           if (topic.cursor) s.checks.follow = Date.now()
           const nextCursor = Math.max(topic.cursor, a.latestAtMs || a.input.time)
           topic.cursor = nextCursor
@@ -882,10 +958,37 @@ export class Engine {
           (j.attempt || 0) < 5)
       await this.issue(id, e, !retry)
       if (!retry || stage === 'queued') await clean(id).catch(() => {})
-      if (!retry && j.progress && stage !== 'outbox') {
+      if (!retry && stage !== 'outbox') {
         try {
-          const f = this.assert(j)
-          await this.io.patch(j.progress, statusCard(f, t, j, '已暂停，请在本机核对'))
+          const cur = this.s.jobs[id] || j
+          const curTopic = this.s.topics[cur.topic] || t
+          const f = this.assert(cur)
+          const rawReason = e instanceof Issue ? e.message : '本机处理异常，请稍后重试'
+          const safeReason = safe(rawReason) ? rawReason : '本机处理异常，请在本机核对'
+          const errMsg = '⚠️ 暂时无法处理：' + safeReason
+          if (cur.progress && cur.stream && !cur.stream.failed && !cur.stream.closed) {
+            const ok = await this.streamText(cur, errMsg, true)
+            if (!ok) {
+              const d = await this.io.reply(cur.input, errMsg, sendingKey(cur, 'err'))
+              await this.db.edit((s) => alias(s, cur, d))
+            }
+          } else if (cur.progress) {
+            try {
+              await this.io.patch(cur.progress, statusCard(f, curTopic, cur, '暂时无法处理', errMsg))
+            } catch (patchErr) {
+              if (patchErr instanceof Issue && patchErr.message.startsWith('飞书接口未通过')) {
+                const d = await this.io.reply(cur.input, errMsg, sendingKey(cur, 'err'))
+                await this.db.edit((s) => alias(s, cur, d))
+              }
+            }
+          } else {
+            const d = await this.io.reply(
+              cur.input,
+              f.mode === '简洁文本' ? errMsg : statusCard(f, curTopic, cur, '暂时无法处理', errMsg),
+              sendingKey(cur, 'err')
+            )
+            await this.db.edit((s) => alias(s, cur, d))
+          }
         } catch {}
       }
     }
@@ -992,23 +1095,28 @@ export class Engine {
     const api = this.io.cardkit
     const stream = this.s.jobs[j.id]?.stream
     if (!api || !stream || stream.failed || stream.closed) return false
-    requireThat(safe(text), '流式正文仅可在本机核对')
+    const out = sanitizeOutbound(text)
+    requireThat(
+      out.ok,
+      '流式正文含受限内部标记（' + (out.blocked || '未通过校验') + '），仅可在本机核对'
+    )
+    const cleanText = out.text
     try {
-      if (stream.hash !== hash(text)) {
+      if (stream.hash !== hash(cleanText)) {
         this.assert(j)
         const seq = stream.seq + 1
-        await api.update(stream.card, seq, text)
+        await api.update(stream.card, seq, cleanText)
         await this.db.edit((s) => {
           const x = s.jobs[j.id].stream!
           x.seq = seq
-          x.hash = hash(text)
+          x.hash = hash(cleanText)
           s.checks.stream = Date.now()
         })
       }
       if (final) {
         const next = this.s.jobs[j.id].stream!
         this.assert(j)
-        await api.close(next.card, next.seq + 1, summaryFromMarkdown(text, 72))
+        await api.close(next.card, next.seq + 1, summaryFromMarkdown(cleanText, 72))
         await this.db.edit((s) => {
           const x = s.jobs[j.id].stream!
           x.seq++
@@ -1041,15 +1149,15 @@ export class Engine {
           let id = j.stream?.card
           if (!id) {
             try {
-              id = await kit.create(
-                f.name + ' · ' + t.label,
-                status + ' · ' + (t.dm ? '在原私聊话题回复' : '在原话题回复')
-              )
+              id = await kit.create(f.name, status)
               await this.db.edit((s) => {
                 s.jobs[j.id].stream = { card: id!, seq: 0 }
               })
             } catch {
-              await this.issue('', new Issue('CardKit 暂不可用，使用普通卡片'))
+              await this.issue('', new Issue('CardKit 暂不可用，使用普通卡片'), true, {
+                input: j.input,
+                topic: t
+              })
             }
           }
           if (id) {
@@ -1081,13 +1189,20 @@ export class Engine {
         })
       }
     } catch {
-      await this.issue('', new Issue('过程卡未更新，将尝试原话题文本'))
+      await this.issue('', new Issue('过程卡未更新，将尝试原话题文本'), true, {
+        input: j.input,
+        topic: t
+      })
     }
   }
   private async deliver(j: Job, t: Topic) {
-    const f = this.assert(j),
-      answer = j.reply!
-    requireThat(!!answer && safe(answer), '结果已过期或不宜公开')
+    const f = this.assert(j)
+    const out = sanitizeOutbound(j.reply || '')
+    requireThat(
+      out.ok,
+      '结果含受限内部标记（' + (out.blocked || '未通过校验') + '），仅在 Orca 核对'
+    )
+    const answer = out.text
     const parts = Array.from(answer).reduce<string[]>((a, v, n) => {
       if (n % 3000 === 0) a.push('')
       a[a.length - 1] += v
@@ -1561,7 +1676,8 @@ export class Engine {
                     { desktopInterruptedAt: chatInfo.lastActivityAt || now }
                   )
                 } else if (resolved.target) {
-                  const cleanHash = hash(parsed.text)
+                  const out = sanitizeOutbound(parsed.text)
+                  const cleanHash = hash(out.ok ? out.text : parsed.text)
                   const targetTopic = this.s.topics[resolved.target.topicKey]
                   const alreadyDelivered =
                     targetTopic?.lastDeliveredTextHash === cleanHash ||
@@ -1573,15 +1689,32 @@ export class Engine {
                       entries.map((e) => e.topicKey),
                       chatInfo
                     )
-                  } else if (!safe(parsed.text)) {
+                  } else if (!out.ok) {
+                    const note = await this.formatIssueNote(
+                      '异步回复含受限内部标记（' + (out.blocked || '未通过校验') + '），仅在 Orca 核对',
+                      '',
+                      { input: this.syntheticInput(resolved.target.t, now), topic: resolved.target.t }
+                    ).catch(() => '异步回复含受限内部标记，仅在 Orca 核对')
                     await this.recordObserved(
                       [resolved.target.topicKey],
                       chatInfo,
-                      { skipHash: cleanHash, logNote: '异步回复含敏感内容，仅在 Orca 核对' }
+                      { skipHash: cleanHash, logNote: note }
                     )
                   } else {
-                    await this.deliverAsyncReply(resolved.target.topicKey, parsed.text, chatInfo, now).catch(
-                      (e) => this.issue('', e, false)
+                    if (out.redacted.length) {
+                      const note = await this.formatIssueNote(
+                        '异步回复已自动脱敏发送（命中：' + out.redacted.join('、') + '）',
+                        '',
+                        { input: this.syntheticInput(resolved.target.t, now), topic: resolved.target.t }
+                      ).catch(() => '异步回复已自动脱敏发送')
+                      await this.db.edit((s) => log(s, note)).catch(() => {})
+                    }
+                    await this.deliverAsyncReply(resolved.target.topicKey, out.text, chatInfo, now).catch(
+                      (e) =>
+                        this.issue('', e, false, {
+                          input: this.syntheticInput(resolved.target!.t, now),
+                          topic: resolved.target!.t
+                        })
                     )
                   }
                 } else {
@@ -1650,7 +1783,10 @@ export class Engine {
                     break
                   }
                 } catch (e) {
-                  await this.issue('', e, false)
+                  await this.issue('', e, false, {
+                    input: this.syntheticInput(qTarget.t, now),
+                    topic: qTarget.t
+                  })
                 }
               }
             }

@@ -133,6 +133,7 @@ export class IO implements Transport {
   edits: { id: string; body: Card }[] = []
   reactions: string[] = []
   rows: Msg[] = []
+  roomName?: (room: string) => Promise<string | undefined>
   async react(m: Incoming, emoji: string) {
     this.reactions.push(emoji)
   }

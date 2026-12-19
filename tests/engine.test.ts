@@ -308,7 +308,7 @@ test('异步结果发送前复核白名单，移除后不会另发私聊', async
   assert.equal(f.jobs()[0].stage, 'review')
   assert(f.io.sends.every((x) => !x.m.dm))
 })
-test('卡片更新被拒时只向原受众回落文本，内容含密钥时本机暂停', async () => {
+test('卡片更新被拒时只向原受众回落文本，含内部控制标签暂停，真密钥局部脱敏直出', async () => {
   const f = fixture()
   f.io.patch = async () => {
     throw new Issue('飞书接口未通过 · 1')
@@ -316,19 +316,40 @@ test('卡片更新被拒时只向原受众回落文本，内容含密钥时本�
   await f.engine.receive(incoming())
   await f.ticks(2)
   assert.equal(typeof f.io.sends.at(-1)!.body, 'string')
-  f.bot.status = { answer: 'token=secret' }
+  f.bot.status = { answer: '<think>私密草稿</think>结论' }
   await f.engine.receive(incoming())
   await f.ticks(2)
   assert.equal(f.jobs()[1].stage, 'review')
-  assert(!JSON.stringify(f.io.sends).includes('secret'))
-  for (const bad of [
-    '<think>过程',
-    '/Users/example/file',
-    'sk-abcde',
-    'https://safe.invalid/?code=abc',
-    '终端原文'
-  ])
-    assert(!safe(bad))
+  assert(!JSON.stringify(f.io.sends).includes('私密草稿'))
+  assert(JSON.stringify(f.io.sends).includes('暂时无法处理'))
+  assert(f.state().logs[0].note.includes('内部思考标签'))
+
+  f.bot.status = { answer: '配置说明：key=sk-proj-aBcDeFgHiJkLmNoPqRsTuVwXyZ123456，请核对。' }
+  await f.engine.receive(incoming())
+  await f.ticks(2)
+  assert.equal(f.jobs()[2].stage, 'done')
+  const lastBody = String(f.io.sends.at(-1)!.body)
+  assert(lastBody.includes('[已脱敏]'), lastBody)
+  assert(!lastBody.includes('aBcDeFgHiJkLmNoPqRsTuVwXyZ123456'), lastBody)
+  assert(f.state().logs[0].note.includes('回复已自动脱敏发送（命中：高熵密钥）'))
+})
+test('同一话题上一轮进入 review 后，不阻塞同话题后续追问继续执行', async () => {
+  const f = fixture()
+  f.bot.status = { answer: '<think>触发拦截</think>' }
+  const first = incoming({ id: 'm_first', text: '首问' })
+  await f.engine.receive(first)
+  await f.ticks(3)
+  assert.equal(f.jobs()[0].stage, 'review')
+  const thread = f.io.sends[0].thread!
+
+  f.bot.status = { answer: '已重新查询，这是结果。' }
+  await f.engine.receive(
+    incoming({ id: 'm_retry', root: first.id, parent: first.id, thread, at: false, text: '重新查询一下' })
+  )
+  await f.ticks(3)
+  assert.equal(f.jobs()[1].stage, 'done')
+  assert.equal(f.bot.calls.length, 2)
+  assert(JSON.stringify([f.io.sends, f.io.edits]).includes('已重新查询，这是结果。'))
 })
 for (const mode of modes)
   test('展示模式 · ' + mode, async () => {

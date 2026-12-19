@@ -133,6 +133,7 @@ export interface Transport {
   cardkit?: CardKit
   hydrate?(m: Incoming): Promise<Incoming>
   senderName?(m: Incoming): Promise<string | undefined>
+  roomName?(room: string): Promise<string | undefined>
   resolveName?(room: string, dm: boolean, userId: string): Promise<string | undefined>
   react(m: Incoming, emoji: string): Promise<void>
   reply(m: Incoming, body: Card | string | Attachment, key: string): Promise<Delivery>
@@ -142,6 +143,106 @@ export interface Transport {
   read(m: Incoming, id: string): Promise<Msg[]>
   file(id: string, r: Resource): Promise<Buffer>
 }
+function extractInteractive(
+  node: any,
+  parts: string[],
+  add: (kind: Resource['kind'], o: any) => void,
+  self: string,
+  depth = 0
+) {
+  if (!node || typeof node !== 'object' || depth > 12) return
+  if (Array.isArray(node)) {
+    const allInline =
+      node.length > 0 &&
+      node.every(
+        (x) =>
+          x &&
+          typeof x === 'object' &&
+          !Array.isArray(x) &&
+          ['text', 'a', 'at', 'img', 'emotion', 'md', 'code_block'].includes(x.tag)
+      )
+    if (allInline) {
+      const line: string[] = []
+      for (const o of node) {
+        if (o.tag === 'text' || o.tag === 'md' || o.tag === 'code_block') {
+          if (o.text) line.push(String(o.text))
+        } else if (o.tag === 'a') {
+          const t = String(o.text || '').trim()
+          const h = typeof o.href === 'string' && o.href.trim() ? o.href.trim() : ''
+          if (t && h && t !== h) line.push(`${t} (${h})`)
+          else if (t || h) line.push(t || h)
+        } else if (o.tag === 'at') {
+          if (o.user_id !== self) {
+            const name = String(o.user_name || o.text || '成员').trim()
+            if (name) line.push(name.startsWith('@') ? name : '@' + name)
+          }
+        } else if (o.tag === 'img') {
+          add('image', o)
+        }
+      }
+      const joined = line.join('').trim()
+      if (joined) parts.push(joined)
+      return
+    }
+    for (const item of node) extractInteractive(item, parts, add, self, depth + 1)
+    return
+  }
+
+  if (typeof node.title === 'string' && node.title.trim()) parts.push(node.title.trim())
+  else if (node.title && typeof node.title === 'object') {
+    const t = String(node.title.content ?? node.title.text ?? '').trim()
+    if (t) parts.push(t)
+  }
+  if (node.header && typeof node.header === 'object') {
+    extractInteractive(node.header.title, parts, add, self, depth + 1)
+    extractInteractive(node.header.subtitle, parts, add, self, depth + 1)
+  }
+
+  const tag = node.tag
+  if (tag === 'markdown' || tag === 'lark_md' || tag === 'plain_text' || tag === 'md') {
+    const t = String(node.content ?? node.text ?? '').trim()
+    if (t) parts.push(t)
+    return
+  }
+  if (tag === 'text' || tag === 'code_block') {
+    const t = String(node.text ?? node.content ?? '').trim()
+    if (t) parts.push(t)
+    return
+  }
+  if (tag === 'a') {
+    const t = String(node.text || '').trim()
+    const h = typeof oHref(node) === 'string' && oHref(node).trim() ? oHref(node).trim() : ''
+    if (t && h && t !== h) parts.push(`${t} (${h})`)
+    else if (t || h) parts.push(t || h)
+    return
+  }
+  if (tag === 'img') {
+    add('image', node)
+    return
+  }
+  if (tag === 'hr') return
+
+  if (typeof node.content === 'string' && !tag && node.content.trim()) {
+    parts.push(node.content.trim())
+  }
+  if (node.text) {
+    if (typeof node.text === 'string' && node.text.trim()) parts.push(node.text.trim())
+    else if (typeof node.text === 'object') extractInteractive(node.text, parts, add, self, depth + 1)
+  }
+  if (Array.isArray(node.fields)) {
+    for (const field of node.fields) extractInteractive(field, parts, add, self, depth + 1)
+  }
+  if (Array.isArray(node.elements)) {
+    extractInteractive(node.elements, parts, add, self, depth + 1)
+  }
+  if (node.body && typeof node.body === 'object') {
+    extractInteractive(node.body, parts, add, self, depth + 1)
+  }
+  if (Array.isArray(node.columns)) {
+    for (const col of node.columns) extractInteractive(col, parts, add, self, depth + 1)
+  }
+}
+const oHref = (node: any) => (typeof node?.href === 'string' ? node.href : '')
 export function parseMessage(raw: any, self: string, app: string): Msg {
   const type = raw.msg_type ?? raw.message_type
   let data: any = {}
@@ -186,18 +287,29 @@ export function parseMessage(raw: any, self: string, app: string): Msg {
     const post = data.zh_cn || data.en_us || data
     if (post.title) parts.push(post.title)
     const rows = Array.isArray(post.content) ? post.content : []
-    for (const row of rows)
+    for (const row of rows) {
+      const line: string[] = []
       for (const o of Array.isArray(row) ? row : []) {
         if (!o || typeof o !== 'object') continue
         if (o.tag === 'text' || o.tag === 'a')
-          parts.push(String(o.text || '') + (o.href ? ' ' + o.href : ''))
+          line.push(String(o.text || '') + (o.href ? ' ' + o.href : ''))
+        if (o.tag === 'md' || o.tag === 'code_block') line.push(String(o.text || ''))
+        if (o.tag === 'at' && o.user_id !== self) {
+          const name = String(o.user_name || o.text || '').trim()
+          if (name) line.push(name.startsWith('@') ? name : '@' + name)
+        }
         if (o.tag === 'img') add('image', o)
         if (o.tag === 'file' || o.tag === 'media') add('file', o)
       }
+      const joined = line.join('').trim()
+      if (joined) parts.push(joined)
+    }
     for (const zone of post === data ? [data.files] : [post.files, data.files]) {
       if (Array.isArray(zone)) for (const ref of zone) add('file', ref)
       else if (zone != null) mediaWarning = true
     }
+  } else if (type === 'interactive') {
+    extractInteractive(data, parts, add, self)
   } else if (type === 'text') parts.push(data.text || '')
   else if (['image', 'file', 'media', 'audio'].includes(type))
     add(type === 'image' ? 'image' : 'file', data)
@@ -412,11 +524,19 @@ export class Feishu implements Transport {
   private logger?: (note: string) => void
   private memberCache = new Map<string, { at: number; names: Map<string, string> }>()
   private userCache = new Map<string, { at: number; name: string }>()
+  private groupCache = new Map<string, { at: number; name: string }>()
+  private groupListAt = 0
   scopeTo(self: string) {
     this.self = self
   }
   onLog(fn: (note: string) => void) {
     this.logger = fn
+  }
+  cacheGroups(groups: Named[]) {
+    const now = Date.now()
+    for (const g of groups) {
+      if (g.id && g.name && g.name !== '未命名') this.groupCache.set(g.id, { at: now, name: g.name })
+    }
   }
   cacheMembers(room: string, members: Named[]) {
     const names = new Map<string, string>()
@@ -461,6 +581,32 @@ export class Feishu implements Transport {
   }
   async senderName(m: Incoming): Promise<string | undefined> {
     return this.resolveName(m.room, m.dm, m.actor)
+  }
+  async roomName(room: string): Promise<string | undefined> {
+    if (!room) return undefined
+    const now = Date.now()
+    const ttl = 10 * 60 * 1000
+    const cached = this.groupCache.get(room)
+    if (cached && now - cached.at < ttl) return cached.name || undefined
+    try {
+      const res = await this.request('im/v1/chats/' + enc(room))
+      const name = String(res?.data?.name || '').trim()
+      if (name && name !== '未命名') {
+        this.groupCache.set(room, { at: now, name })
+        return name
+      }
+    } catch {}
+    if (now - this.groupListAt >= ttl) {
+      this.groupListAt = now
+      try {
+        const rows = await this.list()
+        this.cacheGroups(rows)
+        const hit = this.groupCache.get(room)
+        if (hit?.name) return hit.name
+      } catch {}
+    }
+    this.groupCache.set(room, { at: now, name: '' })
+    return undefined
   }
   private inScope(raw: any, m: Incoming) {
     return (
@@ -566,6 +712,10 @@ export class Feishu implements Transport {
       }
       page = data.has_more && data.page_token ? '&page_token=' + encodeURIComponent(data.page_token) : ''
     } while (page && rows.length < 2000)
+    if (!room) {
+      this.groupListAt = Date.now()
+      this.cacheGroups(rows)
+    }
     return rows
   }
   async react(m: Incoming, emoji: string) {
@@ -608,6 +758,7 @@ export class Feishu implements Transport {
           update_multi: true,
           streaming_mode: true,
           enable_forward: false,
+          width_mode: 'fill',
           summary: { content: '处理中…' }
         },
         header: { title: { tag: 'plain_text', content: title }, template: 'blue' },
@@ -732,7 +883,12 @@ export class Feishu implements Transport {
     const raw = data.items || []
     requireThat(raw.length && raw[0].message_id === id && raw[0].chat_id === m.room, '引用不在当前会话')
     return raw
-      .filter((x: any) => this.inScope(x, m) && x.chat_id === m.room && Number(x.create_time) <= m.time)
+      .filter(
+        (x: any) =>
+          (!x.sender?.tenant_key || x.sender.tenant_key === m.tenant) &&
+          x.chat_id === m.room &&
+          Number(x.create_time) <= m.time
+      )
       .slice(0, 40)
       .map((x: any) => parseMessage(x, this.self, this.app))
   }
@@ -753,7 +909,7 @@ export class Feishu implements Transport {
       const { data } = await this.request('im/v1/messages?' + q)
       for (const x of data.items || []) {
         if (
-          !this.inScope(x, m) ||
+          (x.sender?.tenant_key && x.sender.tenant_key !== m.tenant) ||
           x.chat_id !== m.room ||
           (thread && x.thread_id !== m.thread) ||
           (!thread && x.thread_id && x.root_id)

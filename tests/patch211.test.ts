@@ -68,7 +68,7 @@ test('普通编号 · 不按样例放行，短编号和纯中文在草稿与最�
     assert.equal((await n.poll(n.header + v, 'working')).draft, undefined)
   }
 })
-test('拒绝错误前缀、工具内容、伪造或嵌入控制标记和凭据，不泄露半行', async () => {
+test('拒绝错误前缀、工具内容、内部控制标记；高置信度真密钥局部脱敏直出', async () => {
   const n = native(),
     job = n.j.id
   for (const v of [
@@ -91,18 +91,28 @@ test('拒绝错误前缀、工具内容、伪造或嵌入控制标记和凭据�
     'FT-PAIR-88',
     'ＦＴ－' + uid().replaceAll('-', ''),
     'FT-' + '0'.repeat(15) + '\n' + '0'.repeat(17),
-    'app_secret=invalid',
-    'access_token: sample',
-    'sk-abcdef123',
-    'ap1-123456789012',
-    'Bearer ABCDEFGH'
+    '<think>内部思考</think>',
+    'orca_session_id:chat_123456'
   ]
   for (const bad of blocked) {
     const text = '普通 FT-965-B ' + bad
     assert(!safe(text))
-    await assert.rejects(n.poll(n.header + text))
+    await assert.rejects(n.poll(n.header + text), /回复含受限内部标记/)
     assert.equal((await n.poll(n.header + text + '\n结尾', 'working')).draft, undefined)
     assert.equal((await n.poll(n.header + '上一行\n' + bad, 'working')).draft, undefined)
+  }
+  const realSecrets = [
+    'app_secret=k9P2mX8qL4vN7rW1zY3bC5dF',
+    'sk-proj-aBcDeFgHiJkLmNoPqRsTuVwXyZ123456',
+    'ap1-1234567890abcdef',
+    'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0'
+  ]
+  for (const secret of realSecrets) {
+    assert(!safe('结果 ' + secret))
+    const polled = await n.poll(n.header + '结果 ' + secret)
+    assert(polled.answer?.includes('[已脱敏]'), polled.answer)
+    assert(!polled.answer?.includes(secret.split(/[=\s]/).at(-1)!), polled.answer)
+    assert(polled.redacted?.length)
   }
 })
 test('CardKit 多段最终结果全量校验，允许短号，拒绝跨分段内部凭据', async () => {
@@ -125,7 +135,8 @@ test('CardKit 多段最终结果全量校验，允许短号，拒绝跨分段内
   g.bot.status = { answer: '一'.repeat(2998) + hidden }
   await g.ticks()
   assert.equal(g.jobs()[0].stage, 'review')
-  assert(!g.events.length)
+  assert(!JSON.stringify(g.events).includes(hidden))
+  assert(g.events.some((e) => String(e.text || '').includes('暂时无法处理')))
   assert(!g.io.sends.length)
   const r = fixture(structuredClone(g.state()))
   await r.engine.recover()
@@ -133,7 +144,7 @@ test('CardKit 多段最终结果全量校验，允许短号，拒绝跨分段内
   assert.equal(r.jobs()[0].stage, 'review')
   assert.equal(r.io.sends.length + r.bot.calls.length, 0)
 })
-test('历史、引用与限域补读剔除配对、凭据和测试校验信息，诊断遮蔽旧记录', async () => {
+test('入站历史与引用保留完整上下文，诊断输出仍遮蔽敏感旧日志', async () => {
   const f = fixture(),
     j = { id: uid(), input: incoming({ parent: 'parent' }) } as Job
   const t = { dm: false, chat: 'child', room: 'project', cursor: 0, seen: [] } as unknown as Topic
@@ -148,14 +159,10 @@ test('历史、引用与限域补读剔除配对、凭据和测试校验信息�
   )
   const prompt = (await context(f.io, t, j, 10, () => {})).prompt
   const page = await historyPage(f.io, t, j, 'room', () => {})
-  for (const v of hidden) {
-    assert(!prompt.includes(v))
-    assert(!page.text.includes(v))
-  }
   assert(prompt.includes('公开上下文'))
   assert(page.text.includes('公开上下文'))
-  for (const text of hidden.slice(0, 2)) await f.engine.receive(incoming({ text }))
-  assert.equal(f.jobs().length, 0)
+  assert(prompt.includes('app_secret=not-for-display'))
+  assert(page.text.includes('app_secret=not-for-display'))
   const state = config()
   state.logs = hidden.map((note) => ({ note, time: 1 }))
   const h = testHost()

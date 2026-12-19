@@ -6,6 +6,7 @@ import {
   Issue,
   requireThat,
   safe,
+  sanitizeOutbound,
   type Named,
   type Chat,
   type Question,
@@ -33,6 +34,7 @@ export type Poll = {
   history?: 'room' | 'thread'
   draft?: string
   answer?: string
+  redacted?: string[]
   question?: Question
   phase?: string
   activityAt?: number
@@ -633,18 +635,18 @@ export class NativeBots implements BotPort {
       }
       if (v.state === 'working' && latest.text.startsWith('[' + token + ']')) {
         // Never stream unfinished lines (including a partial secret or an open control marker).
-        const part = latest.text
-          .slice(token.length + 2)
-          .split('\n')
-          .slice(0, -1)
-          .join('\n')
-          .trim()
-        if (part && safe(part) && safe(latest.text.slice(token.length + 2)) && part.length <= 3000)
-          draft = part
+        const full = latest.text.slice(token.length + 2)
+        const part = full.split('\n').slice(0, -1).join('\n').trim()
+        if (part && part.length <= 3000) {
+          const checkedFull = sanitizeOutbound(full)
+          const checkedPart = sanitizeOutbound(part)
+          if (checkedFull.ok && checkedPart.ok) draft = checkedPart.text
+        }
       }
     }
 
     let answer: string | undefined
+    let redacted: string[] | undefined
     if (
       v.state === 'done' &&
       wait?.status !== 'timed_out' &&
@@ -655,8 +657,13 @@ export class NativeBots implements BotPort {
       latest.text.startsWith('[' + token + ']')
     ) {
       const candidate = latest.text.slice(token.length + 2).trim()
-      requireThat(safe(candidate), '回复含敏感内容，仅在 Orca 核对')
-      answer = candidate
+      const checked = sanitizeOutbound(candidate)
+      requireThat(
+        checked.ok,
+        '回复含受限内部标记（' + (checked.blocked || '未通过校验') + '），仅在 Orca 核对'
+      )
+      answer = checked.text
+      if (checked.redacted.length) redacted = checked.redacted
     }
 
     // Always inspect Needs you items even when the assistant turn just completed.
@@ -701,7 +708,8 @@ export class NativeBots implements BotPort {
 
     const meta = {
       ...(chatMeta.lastActivityAt !== undefined ? { activityAt: chatMeta.lastActivityAt } : {}),
-      ...(chatMeta.lastSaid ? { saidHash: hash(chatMeta.lastSaid) } : {})
+      ...(chatMeta.lastSaid ? { saidHash: hash(chatMeta.lastSaid) } : {}),
+      ...(redacted?.length ? { redacted } : {})
     }
     if (answer && question) return { answer, question, ...meta }
     if (question) return { question, ...meta }
@@ -711,10 +719,10 @@ export class NativeBots implements BotPort {
       phase: wait?.blockedOn
         ? '等待本机确认'
         : v.state === 'working'
-          ? 'Bot 正在处理'
+          ? '正在处理…'
           : v.state === 'done'
-            ? '等待可核验的回复'
-            : '等待 Bot 响应'
+            ? '正在整理回复…'
+            : '等待响应…'
     }
   }
   show(n: number) {
