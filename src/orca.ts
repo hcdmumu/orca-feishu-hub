@@ -130,8 +130,13 @@ export const run: Run = (args, body) =>
       (err, stdout) => {
         try {
           const doc = JSON.parse(stdout)
-          if (doc.ok === true && (!err || doc.result?.status === 'timed_out')) return resolve(doc.result)
-          if (doc.result?.status === 'timed_out') return resolve(doc.result)
+          if (
+            doc.ok === true &&
+            (!err || doc.result?.status === 'timed_out' || doc.result?.status === 'shared')
+          )
+            return resolve(doc.result)
+          if (doc.result?.status === 'timed_out' || doc.result?.status === 'shared')
+            return resolve(doc.result)
           const key = doc.error?.data?.orchestrationRequestId
           if (
             ['runtime_unavailable', 'runtime_timeout'].includes(doc.error?.code) &&
@@ -773,13 +778,18 @@ export class NativeBots implements BotPort {
     const chatMeta = await this.findChat(t.bot, chat)
     const wait = j.request ? await this.call(['agent', 'wait', j.request, '--timeout', '1']) : undefined
     if (wait && wait.status !== 'timed_out') {
-      requireThat(
+      const allowSharedTurn = Boolean(j.answerBy)
+      const singleOk =
         wait.status === 'done' &&
-          wait.outcome === 'success' &&
-          wait.turn !== 'shared' &&
-          wait.orcaSessionId === chat,
-        '该轮归属或状态未确认，已暂停回推'
-      )
+        wait.outcome === 'success' &&
+        wait.turn !== 'shared' &&
+        wait.orcaSessionId === chat
+      const sharedOk =
+        allowSharedTurn &&
+        wait.orcaSessionId === chat &&
+        ((wait.status === 'shared' && (!wait.outcome || wait.outcome === 'success')) ||
+          (wait.status === 'done' && wait.outcome === 'success' && wait.turn === 'shared'))
+      requireThat(singleOk || sharedOk, '该轮归属或状态未确认，已暂停回推')
     }
     const v = await this.call(['agent', 'read', address(chat), '--limit', '100'])
     requireThat(v.kind === 'chat' && v.orcaSessionId === chat, '会话身份不一致')

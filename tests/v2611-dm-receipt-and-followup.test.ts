@@ -269,7 +269,7 @@ test('1. ticketCard 回执保留完整上下文：标题、来源群、默认折
   }
 })
 
-test('2. 群话题经私聊 Needs you 答复后：deliver() 立即回执与后续异步唤醒（带/不带 [FT-...]）均同步推回主人私聊，重试与重启严格幂等', async () => {
+test('2. 群话题经私聊 Needs you 答复接管后：deliver() 立即回执与后续异步唤醒（带/不带 [FT-...]）全部只发主人私聊（不回刷告警群），重试与重启严格幂等', async () => {
   let now = Date.now()
   const s = config()
   s.directory = { groups: [{ id: 'oc_alert_group', name: '数基告警值班群' }], people: [] }
@@ -340,9 +340,10 @@ test('2. 群话题经私聊 Needs you 答复后：deliver() 立即回执与后�
   )
   assert.equal(topicAfterDeliver.watchActive, true)
 
-  // Group received Turn 1 transfer confirmation AND owner DM received mirrored receipt!
-  assert.equal(f.io.sends.length, 1, 'Original group receives transfer receipt')
-  assert.equal(f.io.directSends.length, 2, 'Owner DM receives mirrored immediate deliver() receipt')
+  // Under rc.12 DM-only takeover: original alert group gets ZERO messages after owner takeover, ONLY owner DM receives transfer receipt!
+  assert.equal(f.state().jobs[jobId].ownerDmOnly, true)
+  assert.equal(f.io.sends.length, 0, 'Original alert group must NOT receive transfer receipt after owner DM takeover')
+  assert.equal(f.io.directSends.length, 2, 'Owner DM receives immediate deliver() receipt')
   assert.equal(f.io.directSends[1].openId, 'me')
   assert.equal(typeof f.io.directSends[1].body, 'string', '简洁文本 mode sends lightweight text to DM')
   const dmReceipt1 = String(f.io.directSends[1].body)
@@ -379,8 +380,8 @@ test('2. 群话题经私聊 Needs you 答复后：deliver() 立即回执与后�
 
   now += 5000
   await f.engine.watch(now, true)
-  assert.equal(f.io.sends.length, 1, 'Immediate watch must not duplicate group reply')
-  assert.equal(f.io.directSends.length, 2, 'Immediate watch must not duplicate DM mirror')
+  assert.equal(f.io.sends.length, 0, 'Immediate watch must keep group silent')
+  assert.equal(f.io.directSends.length, 2, 'Immediate watch must not duplicate DM delivery')
 
   // 15 minutes later: async wake WITH [FT-...] prefix (e.g. 叶小码-数基 finished intermediate progress)
   now += 15 * 60_000
@@ -393,9 +394,8 @@ test('2. 群话题经私聊 Needs you 答复后：deliver() 立即回执与后�
   )
 
   await f.engine.watch(now + 1000, true)
-  assert.equal(f.io.sends.length, 2, 'Group receives async reply (with [FT-...] stripped)')
-  assert.equal(f.io.sends[1].body, '进展同步：叶小码-数基已定位并提交修复补丁，正在回归验证。')
-  assert.equal(f.io.directSends.length, 3, 'Owner DM receives mirrored async reply (with [FT-...])')
+  assert.equal(f.io.sends.length, 0, 'Alert group must stay silent on async progress after DM takeover')
+  assert.equal(f.io.directSends.length, 3, 'Owner DM receives async reply (with [FT-...] stripped)')
   const dmAsync1 = String(f.io.directSends[2].body)
   assert(dmAsync1.startsWith('来源群：数基告警值班群 · [查看原群消息]('))
   assert(dmAsync1.includes('进展同步：叶小码-数基已定位并提交修复补丁'))
@@ -412,7 +412,7 @@ test('2. 群话题经私聊 Needs you 答复后：deliver() 立即回执与后�
   )
 
   await f.engine.watch(now + 1000, true)
-  assert.equal(f.io.sends.length, 3, 'Group receives final closure reply (without [FT-...])')
+  assert.equal(f.io.sends.length, 0, 'Alert group must stay silent on final closure after DM takeover')
   assert.equal(f.io.directSends.length, 4, 'Owner DM receives final closure reply (without [FT-...])')
   const dmAsync2 = String(f.io.directSends[3].body)
   assert(dmAsync2.startsWith('来源群：数基告警值班群 · [查看原群消息]('))
@@ -421,7 +421,7 @@ test('2. 群话题经私聊 Needs you 答复后：deliver() 立即回执与后�
   // Repeated watch() AND simulated process restart MUST NOT duplicate anything!
   await f.engine.watch(now + 10_000, true)
   await f.engine.watch(now + 20_000, true)
-  assert.equal(f.io.sends.length, 3)
+  assert.equal(f.io.sends.length, 0)
   assert.equal(f.io.directSends.length, 4)
 
   const persistedCopy = structuredClone(f.state())
@@ -432,7 +432,7 @@ test('2. 群话题经私聊 Needs you 答复后：deliver() 立即回执与后�
   assert.equal(restartedIo.sends.length, 0, 'Restarted engine must not re-send to group')
   assert.equal(restartedIo.directSends.length, 0, 'Restarted engine must not re-send to owner DM')
 
-  // Transient DM failure on async reply retries ONLY DM (never re-sends group) with identical idempotency key!
+  // Transient DM failure on async reply retries ONLY DM (never sends to group) with identical idempotency key!
   now += 60_000
   chatState.lastActivityAt = now
   chatState.lastSaid = '事后复盘：已补充监控阈值与自动限流规则。'
@@ -451,13 +451,13 @@ test('2. 群话题经私聊 Needs you 答复后：deliver() 立即回执与后�
   }
 
   await f.engine.watch(now + 1000, true)
-  assert.equal(f.io.sends.length, 4, 'Group send succeeded on attempt 1')
+  assert.equal(f.io.sends.length, 0, 'Alert group stays silent even when DM fails transiently')
   assert.equal(f.io.directSends.length, 4, 'DM failed transiently on attempt 1')
 
-  // Retry watch(): group MUST NOT be sent again, DM MUST succeed with same uuid key
+  // Retry watch(): group stays silent, DM succeeds with same uuid key
   await f.engine.watch(now + 6000, true)
-  assert.equal(f.io.sends.length, 4, 'Retry must NOT duplicate group send')
-  assert.equal(f.io.directSends.length, 5, 'Retry delivers pending DM mirror')
+  assert.equal(f.io.sends.length, 0, 'Retry must keep alert group silent')
+  assert.equal(f.io.directSends.length, 5, 'Retry delivers pending DM message')
   assert.equal(attemptedKeys.length, 2)
   assert.equal(attemptedKeys[0], attemptedKeys[1], 'DM retry must reuse deterministic uuid key')
   assert(String(f.io.directSends[4].body).includes('事后复盘：已补充监控阈值'))
@@ -583,11 +583,11 @@ test('3. 严格边界：普通群聊与群内确认不误推主人私聊；原�
     )
 
     // Bot returns low-noise reaction [FEISHU_REACT:THUMBSUP]:
-    // Group gets ONLY emoji reaction (zero group text spam), owner DM gets clean human confirmation (no raw tag)
+    // Under rc.12 DM-only takeover, alert group receives ZERO text or reaction spam; owner DM gets clean human confirmation (no raw tag)
     f.bot.status = { answer: '[FEISHU_REACT:THUMBSUP]', activityAt: now + 2000 }
     await f.ticks(2)
-    assert.equal(f.io.sends.length, 0, 'Alert group low-noise reaction policy must remain intact')
-    assert.deepEqual(f.io.reactions, ['THUMBSUP'])
+    assert.equal(f.io.sends.length, 0, 'Alert group must stay silent after DM takeover')
+    assert.deepEqual(f.io.reactions, [])
     assert.equal(f.io.directSends.length, 2)
     assert(!String(f.io.directSends[1].body).includes('[FEISHU_REACT:'))
     assert(String(f.io.directSends[1].body).includes('THUMBSUP'))

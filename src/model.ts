@@ -318,6 +318,7 @@ export type Job = {
   outAt?: number
   parts?: number
   groupDelivered?: boolean
+  ownerDmOnly?: boolean
   shared?: string
   interimHash?: string
   activityAt?: number

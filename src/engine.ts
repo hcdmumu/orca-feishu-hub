@@ -313,6 +313,10 @@ function claim(
   t.lastActiveAt = Date.now()
   t.jobTags = [...new Set([...(t.jobTags || []), marker(id)])].slice(-20)
   delete t.desktopInterruptedAt
+  if (!m.dm && t.ownerDmMirror?.active) {
+    t.ownerDmMirror.active = false
+  }
+  j.ownerDmOnly = false
   for (const a of [t.root, m.id, ...(dmReuse ? [] : [m.thread])].filter(Boolean)) s.refs[ref(m, a!)] = key
   s.jobs[id] = j
   return { id }
@@ -489,6 +493,7 @@ function receipt(c: Ticket) {
   )
 }
 const sendingKey = (j: Job, step: string) => hash(j.id, step).slice(0, 32)
+const formatLowNoiseDmText = (emoji: string) => `已按确认处理（状态标记：${emoji}）`
 export class Engine {
   private running = new Set<string>()
   private closing = false
@@ -1475,6 +1480,7 @@ export class Engine {
           const summary = formatAnswerSummary(answer, k.q)
           if (summary) k.answerSummary = summary
           j.stage = 'answering'
+          delete j.request
         }
         k.actor = x.actor
         k.at = Date.now()
@@ -1499,6 +1505,7 @@ export class Engine {
         await this.db.edit((s) => {
           s.cards[token].state = 'closed'
           s.jobs[j.id].stage = 'running'
+          delete s.jobs[j.id].request
           log(s, '问题版本已改变，旧卡失效')
         })
         if (c.targetDm && c.card && !c.sent) {
@@ -1629,7 +1636,8 @@ export class Engine {
             c.receipt = receipt(c)
             const now = this.clock()
             const topic = s.topics[j.topic]
-            if (topic && !topic.dm && c.targetDm) {
+            const takeoverDm = Boolean(topic && !topic.dm && c.targetDm)
+            if (takeoverDm && topic) {
               const prev = topic.ownerDmMirror
               const groupName = c.sourceGroupName || prev?.sourceGroupName
               const sourceUrl =
@@ -1647,8 +1655,10 @@ export class Engine {
             const next = s.jobs[id]
             next.stage = 'running'
             next.answerBy = c.actor
+            if (takeoverDm) {
+              next.ownerDmOnly = true
+            }
             delete next.waitingFor
-            delete next.interimHash
             next.noted = false
             delete next.error
             s.checks.answer = now
@@ -1657,7 +1667,8 @@ export class Engine {
           if (
             permitted(this.s, t, j.input) &&
             !isLowNoiseAllowed(this.s, t) &&
-            !shouldRedirectNeedsYouToOwnerDm(this.s, t)
+            !shouldRedirectNeedsYouToOwnerDm(this.s, t) &&
+            !this.s.jobs[id]?.ownerDmOnly
           )
             await this.progress(this.s.jobs[id], t, '已收到答复，继续处理…')
         } else if (Date.now() - locked.at! > 10 * minute)
@@ -1712,6 +1723,7 @@ export class Engine {
               s.jobs[id].stage = 'running'
               s.jobs[id].noted = false
               delete s.jobs[id].waitingFor
+              delete s.jobs[id].request
             }
           }
         })
@@ -2059,7 +2071,7 @@ export class Engine {
               (j.stream && !j.stream.failed && result.phase && j.stream.hash !== hash(result.phase))) &&
             Date.now() - j.start > 5000
           ) {
-            await this.progress(j, t, result.phase || '正在处理…')
+            if (!j.ownerDmOnly) await this.progress(j, t, result.phase || '正在处理…')
             await this.db.edit((s) => {
               s.jobs[id].noted = true
             })
@@ -2117,7 +2129,18 @@ export class Engine {
           const rawReason = e instanceof Issue ? e.message : '本机处理异常，请稍后重试'
           const safeReason = safe(rawReason) ? rawReason : '本机处理异常，请在本机核对'
           const errMsg = '⚠️ 暂时无法处理：' + safeReason
-          if (cur.progress && cur.stream && !cur.stream.failed && !cur.stream.closed) {
+          const dmErrorOnly = Boolean(
+            cur.ownerDmOnly ||
+              cards(this.s, cur).some(
+                (c) =>
+                  c.type === 'ask' &&
+                  c.targetDm &&
+                  (c.state === 'locked' || c.state === 'accepted')
+              )
+          )
+          if (dmErrorOnly) {
+            await this.deliverOwnerDmError({ f, t: curTopic, job: cur, errMsg })
+          } else if (cur.progress && cur.stream && !cur.stream.failed && !cur.stream.closed) {
             const ok = await this.streamText(cur, errMsg, true)
             if (!ok) {
               const d = await this.sendOutbound(cur.input, errMsg, sendingKey(cur, 'err'), {
@@ -2409,6 +2432,42 @@ export class Engine {
     const reactionEmoji = isLowNoiseAllowed(this.s, t)
       ? parseLowNoiseReaction(cleanAnswer)
       : undefined
+    if (j.ownerDmOnly) {
+      const dmAnswer = reactionEmoji ? formatLowNoiseDmText(reactionEmoji) : cleanAnswer
+      const now = this.clock()
+      await this.deliverOwnerDmMirror({
+        f,
+        t,
+        topicKey: j.topic,
+        answer: dmAnswer,
+        now,
+        cardJob: j,
+        force: true
+      })
+      await this.db.edit((s) => {
+        const a = s.jobs[j.id]
+        const topic = s.topics[j.topic]
+        a.interimHash = ansHash
+        delete a.progress
+        delete a.stream
+        s.checks.delivered = now
+        if (topic) {
+          topic.lastDeliveredAt = now
+          topic.lastActiveAt = now
+          topic.lastDeliveredTextHash = ansHash
+          topic.lastDeliveredTurnId = activityAt ? String(activityAt) : hash(j.id, cleanAnswer)
+          if (activityAt !== undefined)
+            topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, activityAt)
+          if (saidHash) topic.lastObservedSaidHash = saidHash
+          topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(
+            -30
+          )
+          topic.watchActive = true
+          delete topic.desktopInterruptedAt
+        }
+      })
+      return
+    }
     if (reactionEmoji) {
       this.assert(j)
       if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only')) {
@@ -2533,7 +2592,7 @@ export class Engine {
   }
   private async progress(j: Job, t: Topic, status: string) {
     const f = this.assert(j)
-    if (effectiveReplyMode(f) === '简洁文本' || isLowNoiseAllowed(this.s, t)) return
+    if (j.ownerDmOnly || effectiveReplyMode(f) === '简洁文本' || isLowNoiseAllowed(this.s, t)) return
     const card = statusCard(f, t, j, status)
     try {
       const kit = this.io.cardkit
@@ -2635,6 +2694,43 @@ export class Engine {
       ].slice(-50)
     })
   }
+  private ownerDmSourceHeader(t: Topic): string {
+    const rawGroupLabel =
+      t.ownerDmMirror?.sourceGroupName ||
+      this.s.directory?.groups.find((g) => g.id === t.room)?.name ||
+      t.room
+    const groupLabel = rawGroupLabel && safe(rawGroupLabel) ? rawGroupLabel : '群 ' + mask(t.room)
+    const sourceUrl = t.ownerDmMirror?.sourceUrl || feishuMessageLink(t.room, t.lastInputId || t.root)
+    return sourceUrl ? `来源群：${groupLabel} · [查看原群消息](${sourceUrl})` : `来源群：${groupLabel}`
+  }
+  private async deliverOwnerDmError(params: {
+    f: Feature
+    t: Topic
+    job: Job
+    errMsg: string
+  }) {
+    const { f, t, job, errMsg } = params
+    const owner = this.s.identity.owner
+    if (this.closing || !owner || typeof this.io.sendDirect !== 'function') return
+    const sourceHeader = this.ownerDmSourceHeader(t)
+    const checked = sanitizeOutbound(`${sourceHeader}\n\n${errMsg}`)
+    const finalMsg = checked.ok ? checked.text : errMsg
+    if (effectiveReplyMode(f) === '简洁文本') {
+      await this.io.sendDirect(owner, finalMsg, sendingKey(job, 'dm_err'))
+      return
+    }
+    try {
+      await this.io.sendDirect(
+        owner,
+        statusCard(f, t, job, '暂时无法处理', finalMsg),
+        sendingKey(job, 'dm_err')
+      )
+    } catch (e) {
+      if (!(e instanceof Issue) || !e.message.startsWith('飞书接口未通过')) throw e
+      if (this.closing) return
+      await this.io.sendDirect(owner, finalMsg, sendingKey(job, 'dm_err_tx'))
+    }
+  }
   private async deliverOwnerDmMirror(params: {
     f: Feature
     t: Topic
@@ -2642,11 +2738,12 @@ export class Engine {
     answer: string
     now: number
     cardJob: Job
+    force?: boolean
   }) {
-    const { f, t, topicKey, answer, now, cardJob } = params
-    if (!this.shouldMirrorOwnerDm(t, now)) return
+    const { f, t, topicKey, answer, now, cardJob, force } = params
+    if (!force && !this.shouldMirrorOwnerDm(t, now)) return
     const owner = this.s.identity.owner
-    if (!owner || typeof this.io.sendDirect !== 'function') return
+    if (this.closing || !owner || typeof this.io.sendDirect !== 'function') return
 
     const out = sanitizeOutbound(answer)
     if (!out.ok) return
@@ -2654,15 +2751,7 @@ export class Engine {
     const dedupId = this.ownerDmMirrorDedupId(t, topicKey, cleanAnswer)
     if (t.ownerDmMirror?.mirroredHashes?.includes(dedupId)) return
 
-    const rawGroupLabel =
-      t.ownerDmMirror?.sourceGroupName ||
-      this.s.directory?.groups.find((g) => g.id === t.room)?.name ||
-      t.room
-    const groupLabel = rawGroupLabel && safe(rawGroupLabel) ? rawGroupLabel : '群 ' + mask(t.room)
-    const sourceUrl = t.ownerDmMirror?.sourceUrl || feishuMessageLink(t.room, t.lastInputId || t.root)
-    const sourceHeader = sourceUrl
-      ? `来源群：${groupLabel} · [查看原群消息](${sourceUrl})`
-      : `来源群：${groupLabel}`
+    const sourceHeader = this.ownerDmSourceHeader(t)
     const checkedCombined = sanitizeOutbound(`${sourceHeader}\n\n${cleanAnswer}`)
     if (!checkedCombined.ok) return
     const finalMarkdown = checkedCombined.text
@@ -2731,111 +2820,133 @@ export class Engine {
     )
     const answer = out.text
     const reactionEmoji = isLowNoiseAllowed(this.s, t) ? parseLowNoiseReaction(answer) : undefined
-    const mirrorAnswer = reactionEmoji
-      ? `已按确认处理（原群已低扰表情反馈：${reactionEmoji}）`
-      : answer
-    const needsMirror = this.shouldMirrorOwnerDm(t, this.clock())
 
-    if (!j.groupDelivered) {
-      if (reactionEmoji) {
-        this.assert(j)
-        if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only')) {
-          await this.io.react(j.input, reactionEmoji)
+    if (j.ownerDmOnly) {
+      requireThat(
+        !this.closing && !!this.s.identity.owner && typeof this.io.sendDirect === 'function',
+        '主人私聊推送不可用，已暂停回推告警群'
+      )
+      const dmAnswer = reactionEmoji ? formatLowNoiseDmText(reactionEmoji) : answer
+      const now = this.clock()
+      await this.deliverOwnerDmMirror({
+        f,
+        t,
+        topicKey: j.topic,
+        answer: dmAnswer,
+        now,
+        cardJob: j,
+        force: true
+      })
+      await this.db.edit((s) => {
+        const job = s.jobs[j.id]
+        const topic = s.topics[j.topic]
+        const actAt = job?.activityAt
+        const sHash = job?.saidHash
+        s.checks.delivered = now
+        if (topic) {
+          const ansHash = hash(answer)
+          topic.lastDeliveredAt = now
+          topic.lastActiveAt = now
+          topic.lastDeliveredTextHash = ansHash
+          topic.lastDeliveredTurnId = actAt ? String(actAt) : hash(j.id, answer)
+          if (actAt !== undefined)
+            topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, actAt)
+          if (sHash) topic.lastObservedSaidHash = sHash
+          topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(
+            -30
+          )
+          topic.watchActive = true
+          delete topic.desktopInterruptedAt
         }
+        if (job) {
+          job.parts = 1
+          if (job.stage !== 'done') finish(job)
+        }
+      })
+      return
+    }
+
+    if (reactionEmoji) {
+      this.assert(j)
+      if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only')) {
+        await this.io.react(j.input, reactionEmoji)
+      }
+      await this.db.edit((s) => {
+        const topic = s.topics[j.topic]
+        const actAt = s.jobs[j.id].activityAt
+        const sHash = s.jobs[j.id].saidHash
+        s.jobs[j.id].parts = 1
+        const now = this.clock()
+        s.checks.delivered = now
+        if (topic) {
+          const ansHash = hash(answer)
+          topic.lastDeliveredAt = now
+          topic.lastActiveAt = now
+          topic.lastDeliveredTextHash = ansHash
+          topic.lastDeliveredTurnId = actAt ? String(actAt) : hash(j.id, answer)
+          if (actAt !== undefined)
+            topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, actAt)
+          if (sHash) topic.lastObservedSaidHash = sHash
+          topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(
+            -30
+          )
+          topic.watchActive = true
+          delete topic.desktopInterruptedAt
+        }
+        finish(s.jobs[j.id])
+        log(s, '低扰表情反馈：' + reactionEmoji)
+      })
+      return
+    }
+
+    await this.deliverPayload({
+      f,
+      t,
+      input: j.input,
+      answer,
+      cardStatus: '已完成',
+      cardJob: j,
+      allowStream: true,
+      allowProgressPatch: true,
+      startPart: j.parts || 0,
+      keyFor: (step) => sendingKey(j, 'final' + step),
+      checkGuard: () => {
+        this.assert(j)
+        return true
+      },
+      onStep: async (delivery, partIndex, totalParts) => {
         await this.db.edit((s) => {
-          const topic = s.topics[j.topic]
-          const actAt = s.jobs[j.id].activityAt
-          const sHash = s.jobs[j.id].saidHash
-          s.jobs[j.id].parts = 1
-          const now = this.clock()
-          s.checks.delivered = now
-          if (topic) {
-            const ansHash = hash(answer)
-            topic.lastDeliveredAt = now
-            topic.lastActiveAt = now
-            topic.lastDeliveredTextHash = ansHash
-            topic.lastDeliveredTurnId = actAt ? String(actAt) : hash(j.id, answer)
-            if (actAt !== undefined)
-              topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, actAt)
-            if (sHash) topic.lastObservedSaidHash = sHash
-            topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(
-              -30
-            )
-            topic.watchActive = true
-            delete topic.desktopInterruptedAt
-          }
-          if (needsMirror) s.jobs[j.id].groupDelivered = true
-          else finish(s.jobs[j.id])
-          log(s, '低扰表情反馈：' + reactionEmoji)
-        })
-      } else {
-        await this.deliverPayload({
-          f,
-          t,
-          input: j.input,
-          answer,
-          cardStatus: '已完成',
-          cardJob: j,
-          allowStream: true,
-          allowProgressPatch: true,
-          startPart: j.parts || 0,
-          keyFor: (step) => sendingKey(j, 'final' + step),
-          checkGuard: () => {
-            this.assert(j)
-            return true
-          },
-          onStep: async (delivery, partIndex, totalParts) => {
-            await this.db.edit((s) => {
-              if (delivery) alias(s, j, delivery)
-              s.jobs[j.id].parts = partIndex + 1
-              if (partIndex === totalParts - 1) {
-                const topic = s.topics[j.topic]
-                const actAt = s.jobs[j.id].activityAt
-                const sHash = s.jobs[j.id].saidHash
-                const now = this.clock()
-                s.checks.delivered = now
-                if (topic) {
-                  const ansHash = hash(answer)
-                  topic.lastDeliveredAt = now
-                  topic.lastActiveAt = now
-                  topic.lastDeliveredTextHash = ansHash
-                  topic.lastDeliveredTurnId = actAt ? String(actAt) : hash(j.id, answer)
-                  if (actAt !== undefined)
-                    topic.lastObservedActivityAt = Math.max(
-                      topic.lastObservedActivityAt || 0,
-                      actAt
-                    )
-                  if (sHash) topic.lastObservedSaidHash = sHash
-                  topic.deliveredHashes = [
-                    ...new Set([...(topic.deliveredHashes || []), ansHash])
-                  ].slice(-30)
-                  topic.watchActive = true
-                  delete topic.desktopInterruptedAt
-                }
-                if (needsMirror) s.jobs[j.id].groupDelivered = true
-                else finish(s.jobs[j.id])
-              }
-            })
+          if (delivery) alias(s, j, delivery)
+          s.jobs[j.id].parts = partIndex + 1
+          if (partIndex === totalParts - 1) {
+            const topic = s.topics[j.topic]
+            const actAt = s.jobs[j.id].activityAt
+            const sHash = s.jobs[j.id].saidHash
+            const now = this.clock()
+            s.checks.delivered = now
+            if (topic) {
+              const ansHash = hash(answer)
+              topic.lastDeliveredAt = now
+              topic.lastActiveAt = now
+              topic.lastDeliveredTextHash = ansHash
+              topic.lastDeliveredTurnId = actAt ? String(actAt) : hash(j.id, answer)
+              if (actAt !== undefined)
+                topic.lastObservedActivityAt = Math.max(
+                  topic.lastObservedActivityAt || 0,
+                  actAt
+                )
+              if (sHash) topic.lastObservedSaidHash = sHash
+              topic.deliveredHashes = [
+                ...new Set([...(topic.deliveredHashes || []), ansHash])
+              ].slice(-30)
+              topic.watchActive = true
+              delete topic.desktopInterruptedAt
+            }
+            finish(s.jobs[j.id])
           }
         })
       }
-    }
-
-    if (needsMirror) {
-      const latestTopic = this.s.topics[j.topic] || t
-      const latestJob = this.s.jobs[j.id] || j
-      await this.deliverOwnerDmMirror({
-        f,
-        t: latestTopic,
-        topicKey: j.topic,
-        answer: mirrorAnswer,
-        now: this.clock(),
-        cardJob: latestJob
-      })
-      await this.db.edit((s) => {
-        if (s.jobs[j.id] && s.jobs[j.id].stage !== 'done') finish(s.jobs[j.id])
-      })
-    }
+    })
   }
   async share(id: string, name: string, data: string) {
     const job = this.s.jobs[id]
@@ -3007,106 +3118,132 @@ export class Engine {
     const f = this.s.rules.features.find((x) => x.key === t.key && x.bot === t.bot)
     if (!f || !permitted(this.s, t, { room: t.room, dm: t.dm, actor: t.person })) return
     const cleanHash = hash(answer)
-    const mirrorActive = this.shouldMirrorOwnerDm(t, now)
+    const dmTakeover = this.shouldMirrorOwnerDm(t, now)
     const reactionEmoji = isLowNoiseAllowed(this.s, t) ? parseLowNoiseReaction(answer) : undefined
-    const mirrorAnswer = reactionEmoji
-      ? `已按确认处理（原群已低扰表情反馈：${reactionEmoji}）`
-      : answer
-    const mirrorDedupId = mirrorActive ? this.ownerDmMirrorDedupId(t, topicKey, mirrorAnswer) : ''
-    const groupAlreadySent = t.lastDeliveredTextHash === cleanHash
-    const mirrorAlreadySent =
-      !mirrorActive || Boolean(t.ownerDmMirror?.mirroredHashes?.includes(mirrorDedupId))
-    if (groupAlreadySent && mirrorAlreadySent) return
 
     const input = this.syntheticInput(t, now)
     const cardJob: Job = { id: uid(), topic: topicKey, input, stage: 'outbox', start: now, sourceCount: 0 }
 
-    if (!groupAlreadySent) {
-      if (reactionEmoji) {
-        if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only')) {
-          await this.io.react(input, reactionEmoji)
+    if (dmTakeover) {
+      const dmAnswer = reactionEmoji ? formatLowNoiseDmText(reactionEmoji) : answer
+      const dmDedupId = this.ownerDmMirrorDedupId(t, topicKey, dmAnswer)
+      const dmAlreadySent = Boolean(t.ownerDmMirror?.mirroredHashes?.includes(dmDedupId))
+      if (dmAlreadySent) {
+        if (t.lastDeliveredTextHash !== cleanHash) {
+          await this.recordObserved([topicKey], chatInfo, { skipHash: cleanHash })
         }
-        await this.db.edit((s) => {
-          const topic = s.topics[topicKey]
-          if (topic) {
-            topic.lastDeliveredAt = now
-            topic.lastActiveAt = now
-            topic.lastDeliveredTextHash = cleanHash
-            topic.lastDeliveredTurnId =
-              chatInfo.lastActivityAt !== undefined
-                ? String(chatInfo.lastActivityAt)
-                : hash('async', cleanHash, now)
-            if (chatInfo.lastActivityAt !== undefined)
-              topic.lastObservedActivityAt = Math.max(
-                topic.lastObservedActivityAt || 0,
-                chatInfo.lastActivityAt
-              )
-            if (chatInfo.lastSaid) topic.lastObservedSaidHash = hash(chatInfo.lastSaid)
-            topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), cleanHash])].slice(
-              -30
-            )
-            topic.watchActive = true
-            delete topic.desktopInterruptedAt
-          }
-          s.checks.delivered = now
-          log(s, '异步低扰表情反馈：' + reactionEmoji)
-        })
-      } else {
-        await this.deliverPayload({
-          f,
-          t,
-          input,
-          answer,
-          cardStatus: '已完成',
-          cardJob,
-          allowStream: false,
-          allowProgressPatch: false,
-          keyFor: (step) => hash(t.chat!, 'async', cleanHash, step).slice(0, 32),
-          checkGuard: () => !this.closing && !this.syncBusyChat(t.chat!),
-          onStep: async (delivery, partIndex, totalParts) => {
-            await this.db.edit((s) => {
-              if (delivery) aliasTopic(s, topicKey, input, delivery)
-              if (partIndex === totalParts - 1) {
-                const topic = s.topics[topicKey]
-                if (topic) {
-                  topic.lastDeliveredAt = now
-                  topic.lastActiveAt = now
-                  topic.lastDeliveredTextHash = cleanHash
-                  topic.lastDeliveredTurnId =
-                    chatInfo.lastActivityAt !== undefined
-                      ? String(chatInfo.lastActivityAt)
-                      : hash('async', cleanHash, now)
-                  if (chatInfo.lastActivityAt !== undefined)
-                    topic.lastObservedActivityAt = Math.max(
-                      topic.lastObservedActivityAt || 0,
-                      chatInfo.lastActivityAt
-                    )
-                  if (chatInfo.lastSaid) topic.lastObservedSaidHash = hash(chatInfo.lastSaid)
-                  topic.deliveredHashes = [
-                    ...new Set([...(topic.deliveredHashes || []), cleanHash])
-                  ].slice(-30)
-                  topic.watchActive = true
-                  delete topic.desktopInterruptedAt
-                }
-                s.checks.delivered = now
-              }
-            })
-          }
-        })
+        return
       }
-    }
-
-    if (mirrorActive && !mirrorAlreadySent) {
-      const latestTopic = this.s.topics[topicKey] || t
       await this.deliverOwnerDmMirror({
         f,
-        t: latestTopic,
+        t,
         topicKey,
-        answer: mirrorAnswer,
+        answer: dmAnswer,
         now,
         cardJob
       })
+      await this.db.edit((s) => {
+        const topic = s.topics[topicKey]
+        if (topic) {
+          topic.lastDeliveredAt = now
+          topic.lastActiveAt = now
+          topic.lastDeliveredTextHash = cleanHash
+          topic.lastDeliveredTurnId =
+            chatInfo.lastActivityAt !== undefined
+              ? String(chatInfo.lastActivityAt)
+              : hash('async', cleanHash, now)
+          if (chatInfo.lastActivityAt !== undefined)
+            topic.lastObservedActivityAt = Math.max(
+              topic.lastObservedActivityAt || 0,
+              chatInfo.lastActivityAt
+            )
+          if (chatInfo.lastSaid) topic.lastObservedSaidHash = hash(chatInfo.lastSaid)
+          topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), cleanHash])].slice(
+            -30
+          )
+          topic.watchActive = true
+          delete topic.desktopInterruptedAt
+        }
+        s.checks.delivered = now
+      })
+      return
     }
+
+    if (t.lastDeliveredTextHash === cleanHash) return
+
+    if (reactionEmoji) {
+      if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only')) {
+        await this.io.react(input, reactionEmoji)
+      }
+      await this.db.edit((s) => {
+        const topic = s.topics[topicKey]
+        if (topic) {
+          topic.lastDeliveredAt = now
+          topic.lastActiveAt = now
+          topic.lastDeliveredTextHash = cleanHash
+          topic.lastDeliveredTurnId =
+            chatInfo.lastActivityAt !== undefined
+              ? String(chatInfo.lastActivityAt)
+              : hash('async', cleanHash, now)
+          if (chatInfo.lastActivityAt !== undefined)
+            topic.lastObservedActivityAt = Math.max(
+              topic.lastObservedActivityAt || 0,
+              chatInfo.lastActivityAt
+            )
+          if (chatInfo.lastSaid) topic.lastObservedSaidHash = hash(chatInfo.lastSaid)
+          topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), cleanHash])].slice(
+            -30
+          )
+          topic.watchActive = true
+          delete topic.desktopInterruptedAt
+        }
+        s.checks.delivered = now
+        log(s, '异步低扰表情反馈：' + reactionEmoji)
+      })
+      return
+    }
+
+    await this.deliverPayload({
+      f,
+      t,
+      input,
+      answer,
+      cardStatus: '已完成',
+      cardJob,
+      allowStream: false,
+      allowProgressPatch: false,
+      keyFor: (step) => hash(t.chat!, 'async', cleanHash, step).slice(0, 32),
+      checkGuard: () => !this.closing && !this.syncBusyChat(t.chat!),
+      onStep: async (delivery, partIndex, totalParts) => {
+        await this.db.edit((s) => {
+          if (delivery) aliasTopic(s, topicKey, input, delivery)
+          if (partIndex === totalParts - 1) {
+            const topic = s.topics[topicKey]
+            if (topic) {
+              topic.lastDeliveredAt = now
+              topic.lastActiveAt = now
+              topic.lastDeliveredTextHash = cleanHash
+              topic.lastDeliveredTurnId =
+                chatInfo.lastActivityAt !== undefined
+                  ? String(chatInfo.lastActivityAt)
+                  : hash('async', cleanHash, now)
+              if (chatInfo.lastActivityAt !== undefined)
+                topic.lastObservedActivityAt = Math.max(
+                  topic.lastObservedActivityAt || 0,
+                  chatInfo.lastActivityAt
+                )
+              if (chatInfo.lastSaid) topic.lastObservedSaidHash = hash(chatInfo.lastSaid)
+              topic.deliveredHashes = [
+                ...new Set([...(topic.deliveredHashes || []), cleanHash])
+              ].slice(-30)
+              topic.watchActive = true
+              delete topic.desktopInterruptedAt
+            }
+            s.checks.delivered = now
+          }
+        })
+      }
+    })
   }
   private async pushAsyncNeedsYou(
     topicKey: string,
@@ -3322,7 +3459,7 @@ export class Engine {
                       ? parseLowNoiseReaction(out.text)
                       : undefined
                   const mirrorTextCandidate = reactionForMirror
-                    ? `已按确认处理（原群已低扰表情反馈：${reactionForMirror}）`
+                    ? formatLowNoiseDmText(reactionForMirror)
                     : out.ok
                       ? out.text
                       : ''

@@ -17,7 +17,7 @@ try {
     )
   const proc = spawnSync(
     process.execPath,
-    ['scripts/transport-lab.mjs', resolve(process.argv[2] || 'release/feishu-topics-2.6.0-rc.11')],
+    ['scripts/transport-lab.mjs', resolve(process.argv[2] || 'release/feishu-topics-2.6.0-rc.12')],
     {
       env: {
         HOME: root,

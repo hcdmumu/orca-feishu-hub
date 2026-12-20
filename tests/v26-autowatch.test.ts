@@ -691,13 +691,14 @@ test('5. 群会话 Needs you 定向推送主人私聊 + 多轮状态流转（待
   assert.equal(await f.engine.submit(ownerClick2), true)
   assert.deepEqual(f.bot.answers, ['1. 立即派发修复', '1. 批准发布'])
 
-  // Bot finishes and sends final summary -> delivered to ORIGINAL group thread!
+  // Bot finishes and sends final summary -> under rc.12 DM-only takeover, delivered ONLY to owner DM (zero group spam)!
   f.bot.status = { answer: '修复已发布，线上错误率已恢复正常。' }
   await f.ticks(3)
   assert.equal(f.io.edits.filter((e) => e.id === ticket2.card).length, 1, 'DM card #2 must be patched to receipt')
-  assert.equal(f.io.sends.length, 1, 'Final group progress update must still go to original group thread')
-  assert.equal(f.io.sends[0].m.room, 'oc_watch_1')
-  assert.equal(f.io.sends[0].m.id, 'om_alert_origin')
+  assert.equal(f.io.sends.length, 0, 'After owner DM takeover, final summary must NOT spam original alert group')
+  assert.equal(f.io.directSends.length, 3, 'Owner DM receives final summary after 2 Needs you cards')
+  assert(JSON.stringify(f.io.directSends[2].body).includes('修复已发布，线上错误率已恢复正常。'))
+  assert(JSON.stringify(f.io.directSends[2].body).includes('线上告警群'))
 
   // Original topic binding preserved intact!
   const topic = Object.values(f.state().topics)[0]

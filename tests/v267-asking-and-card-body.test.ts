@@ -242,7 +242,7 @@ test('1. stage === asking 期间 Bot 才输出 [FT-...] 终答：原群立即收
   await engine.tick()
   assert.equal(io.sends.length, 1, 'Repeated ticks during asking must NOT re-deliver the same conclusion')
 
-  // Owner clicks DM card -> relays -> confirms -> delivers Turn 2 final reply -> done
+  // Owner clicks DM card -> relays -> confirms -> delivers Turn 2 final reply ONLY to owner DM -> done
   const ownerClick: Click = {
     app: 'demo',
     tenant: 'tenant',
@@ -257,10 +257,12 @@ test('1. stage === asking 期间 Bot 才输出 [FT-...] 终答：原群立即收
   }
   assert.equal(await engine.submit(ownerClick), true)
   await engine.tick() // answering -> confirmed -> running
-  await engine.tick() // running -> delivers Turn 2 final reply -> done
+  await engine.tick() // running -> delivers Turn 2 final reply ONLY to owner DM -> done
   assert.equal(db.state.jobs[jobId].stage, 'done')
-  assert.equal(io.sends.length, 2)
-  assert(JSON.stringify(io.sends[1].body).includes('已按主人指令派发修复任务'))
+  assert.equal(db.state.jobs[jobId].ownerDmOnly, true)
+  assert.equal(io.sends.length, 1, 'Group keeps ONLY Stage 1 initial triage; Turn 2 must NOT spam alert group')
+  assert.equal(io.directSends.length, 2, 'Owner DM receives Turn 2 transfer receipt')
+  assert(JSON.stringify(io.directSends[1].body).includes('已按主人指令派发修复任务'))
 })
 
 test('2. deliverInterim 补齐三缺口：低扰表情回传、超 3000 字分段、FeishuApiError 回退文本与原群状态文案', async () => {
