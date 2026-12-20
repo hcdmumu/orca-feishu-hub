@@ -66,7 +66,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.12/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.13/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -99,7 +99,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.12', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.13', { recursive: true })
   const url = await ready
   page = (await command('tab', 'create', '--url', url + '/')).browserPageId
   assert(page)
@@ -294,19 +294,22 @@ try {
   await theme('light')
   await shot('12-editor-fold-bind-1080-light', '复用固定会话')
 
-  // Verify 群消息监听（免@监听）section (v2.6.0-rc.5 layered card + left-indent alignment):
-  // - 5 primary fields visible at top level: 规则名称 / 监听群聊 / 监听人员范围 / 包含关键词 / 正则 / 场景附加提示词
+  // Verify 群消息监听（免@监听）section (v2.6.0-rc.13 direct watch target picker without senderMode dropdown):
+  // - 5 primary fields visible at top level: 规则名称 / 监听群聊 / 选择监听对象 / 包含关键词 / 正则 / 场景附加提示词
+  // - NO select[data-watch-field="senderMode"] and NO 监听人员范围 label
   // - Expanded body left edge strictly aligned with header rule title text (群消息监听规则 1)
   // - 防刷屏与高级过滤（高级） <details> collapsed by default & expandable on click
+  // - Default empty target state shows 选择监听对象 immediately + clear hint + header summary 群内全部成员与外部机器人
   // - Single checked group hides duplicate room dropdown & shows 选择监听对象（群名） + 读取成员与机器人
   // - Multi-group selection shows room dropdown
+  // - Selecting 1 / 2 targets updates header summary to `<name>` / `<name> 等 2 个对象`
   // - Collapse/expand toggle hides/shows rule body cleanly
   await size(582, 860)
   await theme('dark')
   await wait('群消息监听（免@监听）')
   await act('addWatchRule')
   await wait('监听群聊')
-  await wait('监听人员范围')
+  await wait('选择监听对象')
   await wait('包含关键词 / 正则')
   await wait('场景附加提示词')
   await wait('防刷屏与高级过滤（高级）')
@@ -344,10 +347,10 @@ try {
   )
   assert.equal(
     await evaluate(
-      'document.body.innerText.includes("自动忽略本插件内已绑定的机器人回复，防止互相触发循环（不影响监听群内其他告警/通知机器人）") && Array.from(document.querySelectorAll(\'select[data-watch-field="senderMode"] option\')).map(o => o.textContent.trim()).join("|") === "群内任意外部机器人|仅指定人员或机器人|指定人员 + 任意外部机器人" && document.querySelector(\'input[data-watch-num="maxPerHour"]\')?.value === "60" && document.querySelector("[data-watch-advanced-summary]")?.textContent?.includes("防抖 30s · 冷却 20m · 并发 2 · 60/时")'
+      '!document.querySelector(\'select[data-watch-field="senderMode"]\') && !document.body.innerText.includes("监听人员范围") && !!document.querySelector("[data-watch-targets-picker]") && document.body.innerText.includes("勾选需要免 @ 监听的成员或外部机器人；未勾选时默认监听所选群内所有成员与外部机器人（始终自动排除本插件内已绑定机器人防回环）。") && document.querySelector("[data-watch-head-summary]")?.textContent?.includes("群内全部成员与外部机器人") && document.body.innerText.includes("自动忽略本插件内已绑定的机器人回复，防止互相触发循环（不影响监听群内其他告警/通知机器人）") && document.querySelector(\'input[data-watch-num="maxPerHour"]\')?.value === "60" && document.querySelector("[data-watch-advanced-summary]")?.textContent?.includes("防抖 30s · 冷却 20m · 并发 2 · 60/时")'
     ),
     true,
-    'Auto-watch rule must expose renamed 监听人员范围 options, default maxPerHour=60, and live advanced summary'
+    'Auto-watch rule must remove senderMode dropdown, always show target picker with clear hint & 群内全部成员与外部机器人 summary, default maxPerHour=60, and live advanced summary'
   )
   assert.equal(
     await evaluate(
@@ -356,14 +359,16 @@ try {
     true,
     'Auto-watch section must omit im:message.group_msg hint, watch-chat chips/search, and manual single-ID entry'
   )
+  // Capture default newly-added watch rule state (0 targets selected -> 群内全部成员与外部机器人)
+  await shot('12a-editor-watch-default-582-dark', '群内全部成员与外部机器人')
   // Check 1 group -> duplicate room select disappears, replaced by 选择监听对象（线上监控告警群） + 读取成员与机器人
   await click('input[data-watch-chat="ops-alert"]')
   assert.equal(
     await evaluate(
-      '!document.querySelector("[data-watch-chats-picker] .chip") && !document.querySelector("select[data-watch-room]") && document.body.innerText.includes("选择监听对象（线上监控告警群）")'
+      '!document.querySelector("[data-watch-chats-picker] .chip") && !document.querySelector("select[data-watch-room]") && document.body.innerText.includes("选择监听对象（线上监控告警群）") && document.querySelector("[data-watch-head-summary]")?.textContent?.includes("1 个群 · 群内全部成员与外部机器人")'
     ),
     true,
-    'Checking a single watch group must hide duplicate room select and show 选择监听对象（线上监控告警群）'
+    'Checking a single watch group must hide duplicate room select, show 选择监听对象（线上监控告警群）, and keep 群内全部成员与外部机器人 summary'
   )
   // Check a 2nd group -> room select reappears for choosing which group to fetch from; then uncheck 2nd group
   await click('input[data-watch-chat="project"]')
@@ -377,19 +382,29 @@ try {
     await evaluate('!document.querySelector("select[data-watch-room]") && document.body.innerText.includes("选择监听对象（线上监控告警群）")'),
     true
   )
+  // Verify enabling & saving a rule with 0 selected targets (empty senderIds -> any_sender) succeeds without error
+  await click('input[data-watch-bool="enabled"]')
+  await act('save')
+  await wait('已保存「云帆助手」')
   await act('watchMembers')
   await wait('已从「线上监控告警群」读取到 2 位成员、2 个外部机器人（已自动排除本插件内已绑定的机器人）。')
   await wait('告警机器人')
   await assertNotClipped('[data-watch-feedback]')
   await click('input[data-watch-sender="ext-alert-bot"]')
-  await click('input[data-watch-sender="colleague"]')
-  await click('input[data-watch-bool="enabled"]')
   assert.equal(
     await evaluate(
-      'document.querySelectorAll(".chip").length === 2 && document.body.innerText.includes("机器人") && document.body.innerText.includes("成员")'
+      'document.querySelector("[data-watch-head-summary]")?.textContent?.includes("1 个群 · 告警机器人 · 防抖")'
     ),
     true,
-    'Selected member and external bot chips with badges must render cleanly (without group chips)'
+    'Selecting 1 watch target must display its name in the rule header summary'
+  )
+  await click('input[data-watch-sender="colleague"]')
+  assert.equal(
+    await evaluate(
+      'document.querySelectorAll(".chip").length === 2 && document.body.innerText.includes("机器人") && document.body.innerText.includes("成员") && document.querySelector("[data-watch-head-summary]")?.textContent?.includes("1 个群 · 告警机器人 等 2 个对象 · 防抖")'
+    ),
+    true,
+    'Selected member and external bot chips with badges must render cleanly and update header summary to 告警机器人 等 2 个对象'
   )
   await shot('12b-editor-watch-582-dark', '防刷屏与高级过滤（高级）')
   await theme('light')
@@ -517,7 +532,7 @@ try {
   await shot('21-empty-582-dark', '添加飞书机器人')
   await theme('light')
   await shot('22-empty-582-light', '添加飞书机器人')
-  console.log('PASS 全部 28 张亮暗色多尺寸视觉验收截图完成')
+  console.log('PASS 全部 29 张亮暗色多尺寸视觉验收截图完成')
 } catch (err) {
   if (page) {
     console.error(

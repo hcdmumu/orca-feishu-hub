@@ -62,6 +62,7 @@ export type MemberAccessMode = (typeof memberAccessModes)[number]
 export const groupConfirmModes = ['group_owner_and_requester', 'group_authorized', 'owner_dm'] as const
 export type GroupConfirmMode = (typeof groupConfirmModes)[number]
 export const senderModes = [
+  'any_sender',
   'specific_senders',
   'any_external_bot',
   'specific_or_external_bot'
@@ -73,7 +74,7 @@ const autoWatchRule = z.object({
   name: z.string().trim().min(1).max(40),
   enabled: z.boolean().default(false),
   chatIds: ids.default([]),
-  senderMode: z.enum(senderModes).default('specific_or_external_bot'),
+  senderMode: z.enum(senderModes).default('any_sender'),
   senderIds: ids.default([]),
   includePatterns: z.array(patternItem).max(20).default([]),
   excludePatterns: z.array(patternItem).max(20).default([]),
@@ -480,12 +481,28 @@ function migrateFeatureAccessModes(f: any): any {
         : 'group_owner_and_requester'
   const delegate = groupConfirmMode === 'group_authorized'
   const needsYouToOwnerDm = groupConfirmMode === 'owner_dm'
+  let autoWatch = f.autoWatch
+  let autoWatchChanged = false
+  if (Array.isArray(f.autoWatch)) {
+    const nextAw = f.autoWatch.map((rule: any) => {
+      if (!rule || typeof rule !== 'object') return rule
+      if (rule.senderMode !== undefined) return rule
+      autoWatchChanged = true
+      const hasSenders = Array.isArray(rule.senderIds) && rule.senderIds.length > 0
+      return {
+        ...rule,
+        senderMode: hasSenders ? 'specific_senders' : 'any_sender'
+      }
+    })
+    if (autoWatchChanged) autoWatch = nextAw
+  }
   if (
     f.mode === mode &&
     f.memberAccessMode === memberAccessMode &&
     f.groupConfirmMode === groupConfirmMode &&
     f.delegate === delegate &&
-    f.needsYouToOwnerDm === needsYouToOwnerDm
+    f.needsYouToOwnerDm === needsYouToOwnerDm &&
+    !autoWatchChanged
   ) {
     return f
   }
@@ -495,7 +512,8 @@ function migrateFeatureAccessModes(f: any): any {
     memberAccessMode,
     groupConfirmMode,
     delegate,
-    needsYouToOwnerDm
+    needsYouToOwnerDm,
+    ...(autoWatchChanged ? { autoWatch } : {})
   }
 }
 export function upgradeRules(raw: unknown): unknown {

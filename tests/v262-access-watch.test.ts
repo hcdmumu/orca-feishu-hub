@@ -504,15 +504,19 @@ test('6. 面板源码文案合规核查：去黑话、移除免@权限提示/监
   assert(panelSrc.includes('发在原群 · 同群已授权成员均可确认'))
   assert(panelSrc.includes('仅私发给主人 · 不发到公开群'))
   assert(panelSrc.includes('群消息监听（免@监听）'))
-  assert(panelSrc.includes('监听人员范围'))
-  assert(panelSrc.includes('群内任意外部机器人'))
-  assert(panelSrc.includes('仅指定人员或机器人'))
-  assert(panelSrc.includes('指定人员 + 任意外部机器人'))
+  assert(!panelSrc.includes('监听人员范围'), 'Redundant 监听人员范围 dropdown must be removed')
+  assert(!panelSrc.includes('data-watch-field="senderMode"'), 'senderMode select dropdown must be removed')
+  assert(panelSrc.includes('群内全部成员与外部机器人'))
+  assert(
+    panelSrc.includes(
+      '勾选需要免 @ 监听的成员或外部机器人；未勾选时默认监听所选群内所有成员与外部机器人（始终自动排除本插件内已绑定机器人防回环）。'
+    )
+  )
   assert(panelSrc.includes('包含关键词 / 正则'))
   assert(panelSrc.includes('场景附加提示词'))
   assert(panelSrc.includes('防刷屏与高级过滤（高级）'))
   assert(panelSrc.includes('选择监听对象'))
-  assert(!panelSrc.includes('发送者匹配模式'), 'Old label 发送者匹配模式 must be renamed to 监听人员范围')
+  assert(!panelSrc.includes('发送者匹配模式'), 'Old label 发送者匹配模式 must be removed')
   assert(!panelSrc.includes('场景附加指令'), 'Old label 场景附加指令 must be renamed to 场景附加提示词')
   assert(
     panelSrc.includes(

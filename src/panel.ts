@@ -6,8 +6,7 @@ import type {
   MemberAccessMode,
   Policy,
   Rules,
-  Named,
-  SenderMode
+  Named
 } from './model'
 import {
   scopeGroups,
@@ -135,27 +134,32 @@ const GROUP_CONFIRM_MODES: readonly {
   }
 ] as const
 
-const SENDER_MODES: readonly { id: SenderMode; label: string; short: string }[] = [
-  {
-    id: 'any_external_bot',
-    label: '群内任意外部机器人',
-    short: '任意外部机器人'
-  },
-  {
-    id: 'specific_senders',
-    label: '仅指定人员或机器人',
-    short: '仅指定发送者'
-  },
-  {
-    id: 'specific_or_external_bot',
-    label: '指定人员 + 任意外部机器人',
-    short: '指定人员 + 外部机器人'
-  }
-] as const
-
 const namedAllIds = (p: Named): string[] => [
   ...new Set([p.id, p.openId, p.appId].filter((v): v is string => Boolean(v && v.trim())))
 ]
+
+function unknownSenderLabel(sid: string): string {
+  const suffix = sid.length > 6 ? sid.slice(-6) : sid
+  return '历史发送者 · ' + suffix
+}
+
+function watchTargetSummary(rule: AutoWatchRule, people: readonly Named[]): string {
+  if (!rule.senderIds.length) return '群内全部成员与外部机器人'
+  const firstSid = rule.senderIds[0]
+  const hit = people.find((p) => namedAllIds(p).includes(firstSid))
+  const firstName = hit ? hit.name : unknownSenderLabel(firstSid)
+  return rule.senderIds.length === 1
+    ? firstName
+    : `${firstName} 等 ${rule.senderIds.length} 个对象`
+}
+
+function watchHeadSummary(rule: AutoWatchRule, people: readonly Named[]): string {
+  return [
+    rule.chatIds.length ? `${rule.chatIds.length} 个群` : '未选群',
+    watchTargetSummary(rule, people),
+    `防抖 ${rule.debounceSec}s / 冷却 ${rule.cooldownMin}m`
+  ].join(' · ')
+}
 
 function advancedSummary(rule: AutoWatchRule): string {
   const parts = [
@@ -1167,9 +1171,6 @@ function autoWatchSection(f: Feature) {
     if (ab !== bb) return ab - bb
     return a.name.localeCompare(b.name, 'zh-CN')
   })
-  const senderModeLabel = (mode: SenderMode) =>
-    SENDER_MODES.find((m) => m.id === mode)?.short || '指定人员 + 外部机器人'
-
   const watchIntro =
     '<small class="setting-hint">无需 @ 机器人即可监听指定群消息；自动忽略本插件内已绑定的机器人回复，防止互相触发循环（不影响监听群内其他告警/通知机器人）。</small>'
 
@@ -1177,18 +1178,10 @@ function autoWatchSection(f: Feature) {
     ? watchRules
         .map((rule) => {
           const isOpen = expandedWatchRule === rule.id
-          const summaryParts = [
-            rule.chatIds.length ? `${rule.chatIds.length} 个群` : '未选群',
-            senderModeLabel(rule.senderMode),
-            `防抖 ${rule.debounceSec}s / 冷却 ${rule.cooldownMin}m`
-          ]
+          const summaryText = watchHeadSummary(rule, people)
           const unknownChatLabel = (cid: string) => {
             const suffix = cid.length > 6 ? cid.slice(-6) : cid
             return '历史群 · ' + suffix
-          }
-          const unknownSenderLabel = (sid: string) => {
-            const suffix = sid.length > 6 ? sid.slice(-6) : sid
-            return '历史发送者 · ' + suffix
           }
           const ruleGroups: Named[] = [
             ...groups,
@@ -1221,7 +1214,7 @@ function autoWatchSection(f: Feature) {
                     <span class="tag ${rule.enabled ? 'ok' : 'muted'}">${rule.enabled ? '已启用' : '已关闭'}</span>
                     ${rule.needsYouToOwnerDm ? '<span class="tag">私发主人确认</span>' : ''}
                   </span>
-                  <small data-watch-head-summary="${e(rule.id)}">${e(summaryParts.join(' · '))}</small>
+                  <small data-watch-head-summary="${e(rule.id)}">${e(summaryText)}</small>
                 </span>
               </button>
               <div class="watch-rule-actions">
@@ -1254,88 +1247,77 @@ function autoWatchSection(f: Feature) {
                       }
                     </div>
 
-                    <label class="field">监听人员范围
-                      <select data-watch-field="senderMode" data-rule="${e(rule.id)}">
-                        ${SENDER_MODES.map((m) => option(m.id, m.label, rule.senderMode)).join('')}
-                      </select>
-                    </label>
-
-                    ${
-                      rule.senderMode !== 'any_external_bot'
-                        ? `<div class="watch-picker" data-watch-targets-picker="${e(rule.id)}">
-                            ${
-                              singleCheckedChat
-                                ? `<div class="between watch-target-head" data-watch-single-room="${e(singleCheckedChat.id)}">
-                                     <span class="picker-label">选择监听对象（${e(singleCheckedChat.name)}）</span>
-                                     ${button('watchMembers', isRuleLoading ? '读取中…' : '读取成员与机器人', 'sm', rule.id, isRuleLoading ? 'disabled' : '')}
-                                   </div>`
-                                : `<span class="picker-label">选择监听对象</span>
-                                   <div class="line nowrap">
-                                     <select class="grow" data-watch-room="${e(rule.id)}" aria-label="选择群聊以读取成员与机器人" ${isRuleLoading ? 'disabled' : ''}>
-                                       ${
-                                         dropdownGroups.length
-                                           ? dropdownGroups
-                                               .map((g) =>
-                                                 option(
-                                                   g.id,
-                                                   rule.chatIds.includes(g.id) && rule.chatIds.length <= 1
-                                                     ? g.name + '（已勾选）'
-                                                     : g.name,
-                                                   watchRoom
-                                                 )
-                                               )
-                                               .join('')
-                                           : option('', '请先读取群聊…', '')
-                                       }
-                                     </select>
-                                     ${button('watchMembers', isRuleLoading ? '读取中…' : '读取成员与机器人', 'sm', rule.id, isRuleLoading || !watchRoom ? 'disabled' : '')}
-                                   </div>`
-                            }
-                            ${
-                              rule.senderIds.length
-                                ? `<div class="chip-list">${rule.senderIds
-                                    .map((sid) => {
-                                      const hit = people.find((p) => namedAllIds(p).includes(sid))
-                                      const labelText = hit ? hit.name : unknownSenderLabel(sid)
-                                      const badge =
-                                        hit?.kind === 'bot'
-                                          ? '<span class="tag bot-tag">机器人</span>'
-                                          : hit
-                                            ? '<span class="tag muted">成员</span>'
-                                            : '<span class="tag warn">未知</span>'
-                                      return `<span class="chip${hit ? '' : ' warn'}" title="${e(sid)}">${badge}<span>${e(labelText)}</span><button type="button" class="chip-x" data-act="removeWatchSender" data-rule="${e(rule.id)}" data-value="${e(sid)}" aria-label="移除 ${e(labelText)}">×</button></span>`
-                                    })
-                                    .join('')}</div>`
-                                : ''
-                            }
-                            ${
-                              isRuleLoading
-                                ? `<div class="member-feedback loading" data-watch-feedback="${e(rule.id)}" role="status">正在读取群成员与外部机器人…</div>`
-                                : ruleFeedback
-                                  ? `<div class="member-feedback ${ruleFeedback.tone}" data-watch-feedback="${e(rule.id)}" role="${ruleFeedback.tone === 'err' ? 'alert' : 'status'}">${e(ruleFeedback.text)}</div>`
-                                  : ''
-                            }
-                            ${state.botScanWarning ? `<small class="warn setting-hint">${e(state.botScanWarning)}</small>` : ''}
-                            ${
-                              sortedSenders.length
-                                ? `<input type="search" class="picker-search" data-watch-sender-search="${e(rule.id)}" value="${e(senderQuery)}" placeholder="搜索成员或机器人名称…" aria-label="搜索成员或机器人">
-                                   <div class="check-grid">${
-                                     filteredSenders.length
-                                       ? filteredSenders
-                                           .map(
-                                             (p) =>
-                                               `<label class="check-item"><input type="checkbox" data-watch-sender="${e(p.id)}" data-rule="${e(rule.id)}" ${isSenderSelected(p) ? 'checked' : ''}><span class="check-item-name">${e(p.name)}</span><span class="tag ${p.kind === 'bot' ? 'bot-tag' : 'muted'}">${p.kind === 'bot' ? '机器人' : '成员'}</span></label>`
+                    <div class="watch-picker" data-watch-targets-picker="${e(rule.id)}">
+                      ${
+                        singleCheckedChat
+                          ? `<div class="between watch-target-head" data-watch-single-room="${e(singleCheckedChat.id)}">
+                               <span class="picker-label">选择监听对象（${e(singleCheckedChat.name)}）</span>
+                               ${button('watchMembers', isRuleLoading ? '读取中…' : '读取成员与机器人', 'sm', rule.id, isRuleLoading ? 'disabled' : '')}
+                             </div>`
+                          : `<span class="picker-label">选择监听对象</span>
+                             <div class="line nowrap">
+                               <select class="grow" data-watch-room="${e(rule.id)}" aria-label="选择群聊以读取成员与机器人" ${isRuleLoading ? 'disabled' : ''}>
+                                 ${
+                                   dropdownGroups.length
+                                     ? dropdownGroups
+                                         .map((g) =>
+                                           option(
+                                             g.id,
+                                             rule.chatIds.includes(g.id) && rule.chatIds.length <= 1
+                                               ? g.name + '（已勾选）'
+                                               : g.name,
+                                             watchRoom
                                            )
-                                           .join('')
-                                       : '<small>未找到匹配的成员或机器人</small>'
-                                   }</div>`
-                                : !isRuleLoading && !ruleFeedback
-                                  ? `<small class="setting-hint">点击「读取成员与机器人」，即可直接勾选群内普通成员与外部机器人（已自动排除本插件内已绑定的机器人）。</small>`
-                                  : ''
-                            }
-                          </div>`
-                        : `<small class="setting-hint">将监听所选群内任意外部机器人发送的消息，并自动排除本插件内已绑定的机器人（不影响监听群内其他告警/通知机器人）。</small>`
-                    }
+                                         )
+                                         .join('')
+                                     : option('', '请先读取群聊…', '')
+                                 }
+                               </select>
+                               ${button('watchMembers', isRuleLoading ? '读取中…' : '读取成员与机器人', 'sm', rule.id, isRuleLoading || !watchRoom ? 'disabled' : '')}
+                             </div>`
+                      }
+                      <small class="setting-hint">勾选需要免 @ 监听的成员或外部机器人；未勾选时默认监听所选群内所有成员与外部机器人（始终自动排除本插件内已绑定机器人防回环）。</small>
+                      ${
+                        rule.senderIds.length
+                          ? `<div class="chip-list">${rule.senderIds
+                              .map((sid) => {
+                                const hit = people.find((p) => namedAllIds(p).includes(sid))
+                                const labelText = hit ? hit.name : unknownSenderLabel(sid)
+                                const badge =
+                                  hit?.kind === 'bot'
+                                    ? '<span class="tag bot-tag">机器人</span>'
+                                    : hit
+                                      ? '<span class="tag muted">成员</span>'
+                                      : '<span class="tag warn">未知</span>'
+                                return `<span class="chip${hit ? '' : ' warn'}" title="${e(sid)}">${badge}<span>${e(labelText)}</span><button type="button" class="chip-x" data-act="removeWatchSender" data-rule="${e(rule.id)}" data-value="${e(sid)}" aria-label="移除 ${e(labelText)}">×</button></span>`
+                              })
+                              .join('')}</div>`
+                          : ''
+                      }
+                      ${
+                        isRuleLoading
+                          ? `<div class="member-feedback loading" data-watch-feedback="${e(rule.id)}" role="status">正在读取群成员与外部机器人…</div>`
+                          : ruleFeedback
+                            ? `<div class="member-feedback ${ruleFeedback.tone}" data-watch-feedback="${e(rule.id)}" role="${ruleFeedback.tone === 'err' ? 'alert' : 'status'}">${e(ruleFeedback.text)}</div>`
+                            : ''
+                      }
+                      ${state.botScanWarning ? `<small class="warn setting-hint">${e(state.botScanWarning)}</small>` : ''}
+                      ${
+                        sortedSenders.length
+                          ? `<input type="search" class="picker-search" data-watch-sender-search="${e(rule.id)}" value="${e(senderQuery)}" placeholder="搜索成员或机器人名称…" aria-label="搜索成员或机器人">
+                             <div class="check-grid">${
+                               filteredSenders.length
+                                 ? filteredSenders
+                                     .map(
+                                       (p) =>
+                                         `<label class="check-item"><input type="checkbox" data-watch-sender="${e(p.id)}" data-rule="${e(rule.id)}" ${isSenderSelected(p) ? 'checked' : ''}><span class="check-item-name">${e(p.name)}</span><span class="tag ${p.kind === 'bot' ? 'bot-tag' : 'muted'}">${p.kind === 'bot' ? '机器人' : '成员'}</span></label>`
+                                     )
+                                     .join('')
+                                 : '<small>未找到匹配的成员或机器人</small>'
+                             }</div>`
+                          : ''
+                      }
+                    </div>
 
                     <label class="field">包含关键词 / 正则（每行一条，留空不限）
                       <textarea rows="2" data-watch-lines="includePatterns" data-rule="${e(rule.id)}" placeholder="命中任意一条才触发，支持正则，每行一条">${e(rule.includePatterns.join('\n'))}</textarea>
@@ -1748,13 +1730,7 @@ async function change(el: HTMLInputElement) {
         if (advSum) advSum.textContent = advancedSummary(targetRule)
         const headSum = app.querySelector(`[data-watch-head-summary="${escRule}"]`)
         if (headSum) {
-          const modeShort =
-            SENDER_MODES.find((m) => m.id === targetRule.senderMode)?.short || '指定人员 + 外部机器人'
-          headSum.textContent = [
-            targetRule.chatIds.length ? `${targetRule.chatIds.length} 个群` : '未选群',
-            modeShort,
-            `防抖 ${targetRule.debounceSec}s / 冷却 ${targetRule.cooldownMin}m`
-          ].join(' · ')
+          headSum.textContent = watchHeadSummary(targetRule, state.people || [])
         }
       }
       return
@@ -1788,6 +1764,7 @@ async function change(el: HTMLInputElement) {
         if (aliasSet.has(arr[i])) arr.splice(i, 1)
       }
       if (v) arr.push(hit ? hit.id : watchSender)
+      targetRule.senderMode = arr.length > 0 ? 'specific_senders' : 'any_sender'
       mark()
       render()
       return
@@ -1933,16 +1910,13 @@ async function save() {
       return
     }
     for (const rule of f.autoWatch || []) {
+      rule.senderMode = rule.senderIds.length > 0 ? 'specific_senders' : 'any_sender'
       if (!rule.name.trim()) {
         notice('请填写群消息监听规则的名称')
         return
       }
       if (rule.enabled && !rule.chatIds.length) {
         notice('请为已启用的群消息监听规则「' + rule.name + '」勾选至少一个监听群')
-        return
-      }
-      if (rule.enabled && rule.senderMode === 'specific_senders' && !rule.senderIds.length) {
-        notice('规则「' + rule.name + '」已设为仅指定人员或机器人，请至少勾选一个发送者')
         return
       }
     }
@@ -2038,7 +2012,7 @@ async function act(a: string, v: string, ruleRef = '') {
         name: '群消息监听规则 ' + (f.autoWatch.length + 1),
         enabled: false,
         chatIds: [],
-        senderMode: 'specific_or_external_bot',
+        senderMode: 'any_sender',
         senderIds: [],
         includePatterns: [],
         excludePatterns: [],
@@ -2084,6 +2058,7 @@ async function act(a: string, v: string, ruleRef = '') {
       const hit = people.find((p) => namedAllIds(p).includes(v))
       const drop = new Set(hit ? namedAllIds(hit) : [v])
       target.senderIds = target.senderIds.filter((sid) => !drop.has(sid))
+      target.senderMode = target.senderIds.length > 0 ? 'specific_senders' : 'any_sender'
       mark()
       render()
       return

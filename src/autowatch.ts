@@ -162,6 +162,8 @@ export function matchesSender(
   const hitSpecific = targetIds.size > 0 && [...ids].some((id) => targetIds.has(id))
   const hitExternalBot = isExternalBotMessage(m, managedIds)
   switch (rule.senderMode) {
+    case 'any_sender':
+      return true
     case 'specific_senders':
       return hitSpecific
     case 'any_external_bot':
@@ -192,6 +194,7 @@ export function collectPollableAutoWatchChatIds(s: State): string[] {
     for (const rule of feature.autoWatch) {
       if (!rule.enabled || !rule.chatIds.length) continue
       const mayMatchExternalBot =
+        rule.senderMode === 'any_sender' ||
         rule.senderMode === 'any_external_bot' ||
         rule.senderMode === 'specific_or_external_bot' ||
         (rule.senderMode === 'specific_senders' && rule.senderIds.length > 0)
