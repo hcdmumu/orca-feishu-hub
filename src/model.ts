@@ -225,6 +225,13 @@ export type Question = {
   body?: string
   decisions: Decision[]
 }
+export type OwnerDmMirror = {
+  active: boolean
+  activatedAt?: number
+  sourceGroupName?: string
+  sourceUrl?: string
+  mirroredHashes?: string[]
+}
 export type Topic = {
   key: string
   bot: string
@@ -264,6 +271,7 @@ export type Topic = {
   autoWatchRuleName?: string
   allowLowNoiseReaction?: boolean
   needsYouToOwnerDm?: boolean
+  ownerDmMirror?: OwnerDmMirror
 }
 export type Stage =
   | 'recovering'
@@ -309,6 +317,7 @@ export type Job = {
   rulesHash?: string
   outAt?: number
   parts?: number
+  groupDelivered?: boolean
   shared?: string
   interimHash?: string
   activityAt?: number
@@ -331,6 +340,7 @@ export type Ticket = {
   nonce?: string
   digest?: string
   receipt?: string
+  answerSummary?: string
   sent?: boolean
   targetDm?: boolean
   targetRoom?: string

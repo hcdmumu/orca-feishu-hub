@@ -165,7 +165,7 @@ export interface Transport {
   react(m: Incoming, emoji: string): Promise<void>
   reply(m: Incoming, body: Card | string | Attachment, key: string): Promise<Delivery>
   sendMessage?(chatId: string, body: Card | string | Attachment, key: string): Promise<Delivery>
-  sendDirect?(openId: string, body: Card | string, key: string): Promise<Delivery>
+  sendDirect?(openId: string, body: Card | string | Attachment, key: string): Promise<Delivery>
   upload?(b: Buffer, ext: string, image: boolean, fileName?: string): Promise<Attachment>
   patch(id: string, body: Card): Promise<void>
   history(
@@ -1341,8 +1341,9 @@ export class Feishu implements Transport {
       thread: data.thread_id || undefined
     }
   }
-  async sendDirect(openId: string, body: Card | string, key: string): Promise<Delivery> {
+  async sendDirect(openId: string, body: OutboundBody, key: string): Promise<Delivery> {
     requireThat(/^[\w-]+$/.test(openId), '无效收件人标识')
+    const attached = typeof body === 'object' && 'type' in body ? body : null
     let res: any
     if (typeof body === 'string') {
       const postBody = { zh_cn: { title: '', content: [[{ tag: 'md', text: body }]] } }
@@ -1369,13 +1370,15 @@ export class Feishu implements Transport {
     } else {
       res = await this.request('im/v1/messages?receive_id_type=open_id', 'POST', {
         receive_id: openId,
-        msg_type: 'interactive',
-        content: JSON.stringify(body),
+        msg_type: attached?.type || 'interactive',
+        content: JSON.stringify(attached?.content || body),
         uuid: key
       })
     }
     const { data } = res
     requireThat(data?.message_id, '私聊消息未获确认')
+    const sentText = this.extractSentText(body)
+    if (sentText) this.rememberSent(data.message_id, sentText)
     return {
       id: data.message_id,
       room: data.chat_id || undefined,

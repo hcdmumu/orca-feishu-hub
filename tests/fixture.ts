@@ -139,7 +139,7 @@ export class IO implements Transport {
   reads: string[] = []
   sends: { m: Incoming; body: Card | string | Attachment; key: string; id: string; thread?: string }[] = []
   chatSends: { chatId: string; body: Card | string | Attachment; key: string; id: string }[] = []
-  directSends: { openId: string; body: Card | string; key: string; id: string; room: string }[] = []
+  directSends: { openId: string; body: Card | string | Attachment; key: string; id: string; room: string }[] = []
   edits: { id: string; body: Card }[] = []
   reactions: string[] = []
   rows: Msg[] = []
@@ -162,7 +162,7 @@ export class IO implements Transport {
     this.chatSends.push({ chatId, body, key, id })
     return { id, room: chatId }
   }
-  async sendDirect(openId: string, body: Card | string, key: string) {
+  async sendDirect(openId: string, body: Card | string | Attachment, key: string) {
     const id = uid()
     const room = 'dm-' + openId
     this.directSends.push({ openId, body, key, id, room })

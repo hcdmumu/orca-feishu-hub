@@ -2,6 +2,7 @@ import {
   effectiveReplyMode,
   requireThat,
   safe,
+  sanitizeOutbound,
   type Ticket,
   type Feature,
   type Topic,
@@ -135,7 +136,56 @@ export function ticketCard(c: Ticket, title: string, labels: string[] = []) {
         : `**来源群**：${sourceLabel}`
       : ''
   if (c.receipt) {
-    const els = sourceLine ? [md(sourceLine), md(c.receipt)] : [md(c.receipt)]
+    if (c.type === 'ask' && c.q) {
+      const q = c.q
+      const receiptTitle = q.title
+        ? '已处理 · ' + q.title
+        : title.startsWith('已处理')
+          ? title
+          : '已处理 · ' + (title || '处理回执')
+      const els: unknown[] = []
+      if (sourceLine) {
+        els.push(md(sourceLine))
+      }
+      if (q.body && q.body.trim() && q.body.trim() !== q.decisions[0]?.prompt?.trim()) {
+        const fullBody = q.body.replace(/\r\n?/g, '\n').trim()
+        els.push(collapsiblePanel('**展开查看原排查正文**', [md(fullBody)], false))
+      }
+      if (q.decisions.length === 1) {
+        els.push(md('**原问题**：' + q.decisions[0].prompt))
+      } else if (q.decisions.length > 1) {
+        const promptList = q.decisions.map((d, i) => `${i + 1}. ${d.prompt}`).join('\n')
+        els.push(md('**原问题**：\n' + promptList))
+      }
+      const rawAnswer = c.answerSummary?.trim()
+      let cleanAnswer = ''
+      if (rawAnswer) {
+        const sanitizedAnswer = sanitizeOutbound(rawAnswer)
+        if (sanitizedAnswer.ok) {
+          cleanAnswer = sanitizedAnswer.text
+          const prefix = cleanAnswer.includes('\n') ? '**已提交答复**：\n' : '**已提交答复**：'
+          els.push(md(prefix + cleanAnswer))
+        }
+      }
+      els.push(md(c.receipt))
+      const summaryText = [
+        receiptTitle,
+        cleanAnswer ? '已提交答复：' + cleanAnswer : c.receipt
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      return frame(receiptTitle, els, 'green', summaryText)
+    }
+    const els: unknown[] = []
+    if (sourceLine) els.push(md(sourceLine))
+    const rawChoice = c.answerSummary?.trim()
+    if (c.type === 'choose' && rawChoice && !c.receipt.includes(rawChoice)) {
+      const sanitizedChoice = sanitizeOutbound(rawChoice)
+      if (sanitizedChoice.ok) {
+        els.push(md('**已选 Bot**：' + sanitizedChoice.text))
+      }
+    }
+    els.push(md(c.receipt))
     return frame(title, els, 'green', c.receipt)
   }
   if (c.type === 'probe')

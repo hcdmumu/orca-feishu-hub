@@ -255,10 +255,16 @@ export function isAsyncWakePrompt(text: string): boolean {
   const t = String(text || '').trim()
   if (!t) return false
   return (
-    /(?:^|\n)\s*─*\s*From:\s*(?:STRUCTWORKER_|ORCA:ITEMS|DISPATCH:|WORKER)/im.test(t) ||
+    /(?:^|\n)\s*─+\s*From:\s*\S+/im.test(t) ||
+    /(?:^|\n)\s*From:\s*(?:STRUCTWORKER_|ORCA:ITEMS|DISPATCH:|WORKER|bot:|orca_session_id:)/im.test(
+      t
+    ) ||
     /From:\s*STRUCTWORKER_/i.test(t) ||
     /From:\s*ORCA:ITEMS/i.test(t) ||
-    (/From:\s*\S+/i.test(t) && /\((?:worker_done|question|handoff|escalation)\)/i.test(t)) ||
+    (/From:\s*\S+/i.test(t) &&
+      /\((?:worker_done|question|handoff|escalation|reply|status|update|result|message)\)/i.test(
+        t
+      )) ||
     /\[Payload:\s*\{[^}]*"dispatchId"/i.test(t)
   )
 }
