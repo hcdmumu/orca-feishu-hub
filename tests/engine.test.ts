@@ -45,7 +45,7 @@ test('消息来源、租户、过期、伪 @ 静默拦截；同租户显式触�
   ])
     await f.engine.receive(incoming(data))
   await f.ticks(2)
-  assert.equal(f.io.reads.length + f.bot.calls.length + f.io.sends.length, 0)
+  assert.equal(f.io.reads.length + f.bot.calls.length + f.io.sends.length + f.io.chatSends.length, 0)
 
   for (const data of [
     { dm: true },
@@ -56,8 +56,13 @@ test('消息来源、租户、过期、伪 @ 静默拦截；同租户显式触�
     await f.engine.receive(incoming(data))
   await f.ticks(2)
   assert.equal(f.io.reads.length + f.bot.calls.length, 0)
-  assert.equal(f.io.sends.length, 4)
-  assert(f.io.sends.every((x) => typeof x.body === 'string' && x.body.startsWith('⚠️ ')))
+  assert.equal(f.io.sends.length, 3)
+  assert.equal(f.io.chatSends.length, 1)
+  assert(
+    [...f.io.sends, ...f.io.chatSends].every(
+      (x) => typeof x.body === 'string' && x.body.startsWith('⚠️ ')
+    )
+  )
 })
 test('显式别名 > 群默认 > 入口默认 > 唯一候选，显式目标不可用不回退', () => {
   const s = config()

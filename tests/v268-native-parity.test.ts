@@ -9,8 +9,8 @@ import {
 } from '../src/context'
 import { cardByteLength, MAX_CARD_BYTES, statusCard } from '../src/cards'
 import { ChatGoneError } from '../src/orca'
-import { validate, uid, type Msg, type Question, type Resource, type Topic, type Job } from '../src/model'
-import { config, fixture, incoming } from './fixture'
+import { validate, scopes, uid, type Msg, type Question, type Resource, type Topic, type Job } from '../src/model'
+import { config, fixture, incoming, pressed } from './fixture'
 
 function makeFeishuHttp(handler: (url: URL, init?: RequestInit) => any) {
   return new Feishu('demo', 'secret', async (input, init) => {
@@ -579,12 +579,13 @@ test('5. 私聊会话模式：默认 reuse 连续复用独立私聊 Chat、/new 
     assert(f.bot.calls[2].text.includes('[被引用消息]'))
     assert(f.bot.calls[2].text.includes('之前私聊提到的数据口径'))
 
-    // Pure /new -> clears active DM reuse session & replies concise confirmation without calling Bot
+    // Pure /new -> clears active DM reuse session & replies concise confirmation directly in DM chat without calling Bot
     const callsBeforeNew = f.bot.calls.length
     await f.engine.receive(incoming({ id: 'dm_new_cmd', dm: true, at: false, room: 'oc_p2p', text: '/new' }))
     await f.ticks(2)
     assert.equal(f.bot.calls.length, callsBeforeNew, 'Pure /new must not call Bot')
-    assert(String(f.io.sends.at(-1)?.body).includes('已开启新会话'))
+    assert.equal(f.io.sends.length, 0, 'DM reuse mode must never call reply_in_thread')
+    assert(String(f.io.chatSends.at(-1)?.body).includes('已开启新会话'))
 
     // Next message after pure /new -> creates brand-new independent Orca Chat chat2
     await f.engine.receive(incoming({ id: 'dm_4', dm: true, at: false, room: 'oc_p2p', text: '全新话题开始' }))
@@ -727,5 +728,271 @@ test('6. 异步 watch 超 24KB 交付走 reply.md + 摘要卡、Feishu.upload fi
     assert(!p.includes('旁听插话序号_5_唯一标记'), '5th oldest ambient message must be evicted')
     assert(p.includes('旁听插话序号_6_唯一标记'), '20th-newest ambient message must be retained')
     assert(p.includes('旁听插话序号_25_唯一标记'), 'Newest ambient message must be retained')
+  }
+})
+
+test('7. rc.9 Feishu.sendMessage(chat_id) 与 cardkit.attach({ direct: true }) HTTP 契约（直发私聊主消息流，严禁 reply_in_thread）', async () => {
+  const requests: { method: string; path: string; query: string; body: any }[] = []
+  let failPostOnce = true
+  const io = makeFeishuHttp((url, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined
+    requests.push({
+      method: init?.method || 'GET',
+      path: url.pathname,
+      query: url.search,
+      body
+    })
+    if (url.pathname.endsWith('/cardkit/v1/cards')) {
+      return { card_id: 'ck_dm_1' }
+    }
+    if (url.pathname.endsWith('/im/v1/messages') && init?.method === 'POST') {
+      if (body.msg_type === 'post' && failPostOnce) {
+        failPostOnce = false
+        return Response.json({ code: 230001, msg: 'post rejected' })
+      }
+      return { message_id: 'om_direct_' + requests.length, chat_id: body.receive_id }
+    }
+    if (url.pathname.endsWith('/im/v1/messages/om_direct_card')) {
+      return {
+        items: [
+          {
+            message_id: 'om_direct_card',
+            chat_id: 'oc_p2p_1',
+            msg_type: 'interactive',
+            create_time: '1000',
+            sender: { id: 'robot', sender_type: 'app' },
+            body: { content: JSON.stringify({ title: '请升级至最新版本客户端，以查看内容' }) }
+          }
+        ]
+      }
+    }
+    if (init?.method === 'PATCH') {
+      return {}
+    }
+    return {}
+  })
+  io.scopeTo('robot')
+
+  // 7a. Plain text -> POST im/v1/messages?receive_id_type=chat_id (post fails -> falls back to text)
+  const textDeliv = await io.sendMessage('oc_p2p_1', '私聊直发纯文本', 'k_dm_text')
+  assert.equal(textDeliv.room, 'oc_p2p_1')
+  assert.equal(textDeliv.thread, undefined)
+  assert.equal(requests[0].path, '/open-apis/im/v1/messages')
+  assert.equal(requests[0].query, '?receive_id_type=chat_id')
+  assert.equal(requests[0].body.receive_id, 'oc_p2p_1')
+  assert.equal(requests[0].body.msg_type, 'post')
+  assert.equal(requests[0].body.reply_in_thread, undefined)
+  assert.equal(requests[1].body.msg_type, 'text')
+  assert.equal(requests[1].body.receive_id, 'oc_p2p_1')
+
+  // 7b. Interactive Card + PATCH on returned message_id
+  const fCfg = config().rules.features[0]
+  const card = statusCard(fCfg, { label: '话题 1' } as Topic, { start: 1000 } as Job, '已完成', '私聊直发卡片正文')
+  const cardDeliv = await io.sendMessage('oc_p2p_1', card, 'k_dm_card')
+  await io.patch(cardDeliv.id, card)
+  assert.equal(requests[2].path, '/open-apis/im/v1/messages')
+  assert.equal(requests[2].query, '?receive_id_type=chat_id')
+  assert.equal(requests[2].body.msg_type, 'interactive')
+  assert.equal(requests[3].method, 'PATCH')
+  assert.equal(requests[3].path, '/open-apis/im/v1/messages/' + cardDeliv.id)
+
+  // 7c. File attachment -> POST im/v1/messages?receive_id_type=chat_id with msg_type='file'
+  await io.sendMessage('oc_p2p_1', { type: 'file', content: { file_key: 'fk_dm_reply_md' } }, 'k_dm_file')
+  assert.equal(requests[4].path, '/open-apis/im/v1/messages')
+  assert.equal(requests[4].query, '?receive_id_type=chat_id')
+  assert.equal(requests[4].body.msg_type, 'file')
+  assert.deepEqual(JSON.parse(requests[4].body.content), { file_key: 'fk_dm_reply_md' })
+
+  // 7d. CardKit attach with direct: true -> POST im/v1/messages?receive_id_type=chat_id (never /reply!)
+  const ckId = await io.cardkit.create('私聊助手', '正在处理…')
+  const ckDeliv = await io.cardkit.attach(
+    incoming({ id: 'om_user_dm', dm: true, room: 'oc_p2p_1' }),
+    ckId,
+    'k_dm_ck',
+    { direct: true }
+  )
+  assert.equal(ckDeliv.thread, undefined)
+  const ckAttachReq = requests.at(-1)!
+  assert.equal(ckAttachReq.path, '/open-apis/im/v1/messages')
+  assert.equal(ckAttachReq.query, '?receive_id_type=chat_id')
+  assert.equal(ckAttachReq.body.receive_id, 'oc_p2p_1')
+  assert.deepEqual(JSON.parse(ckAttachReq.body.content), { type: 'card', data: { card_id: 'ck_dm_1' } })
+
+  // Assert ZERO /reply calls and ZERO reply_in_thread anywhere!
+  assert(requests.every((r) => !r.path.endsWith('/reply')), 'Direct DM must never hit /reply endpoint')
+  assert(requests.every((r) => r.body?.reply_in_thread === undefined), 'Direct DM must never send reply_in_thread')
+})
+
+test('8. rc.9 私聊出站投递按 dmSessionMode 分流：reuse 全链路直发 chat_id、topic 走 reply_in_thread、群聊不变', async () => {
+  // 8a. dmSessionMode=reuse (default): progress card + patch + OK reaction + /new + >24KB preview & reply.md +
+  //     share() attachment + Needs you (button + quote) + deliverInterim + deliverAsyncReply + unknown alias + error
+  {
+    let now = 1_700_000_000_000
+    const s = config()
+    s.grants = scopes
+    const f = fixture(s, { clock: () => now })
+    const attachDirectFlags: (boolean | undefined)[] = []
+    f.io.cardkit = {
+      create: async () => 'ck_reuse_1',
+      attach: async (m, id, key, opts) => {
+        attachDirectFlags.push(opts?.direct)
+        if (opts?.direct) {
+          return f.io.sendMessage(m.room, { type: 'interactive', content: { type: 'card', data: { card_id: id } } } as any, key)
+        }
+        return f.io.reply(m, { type: 'interactive', content: { type: 'card', data: { card_id: id } } } as any, key)
+      },
+      update: async () => {},
+      close: async () => {}
+    }
+    f.io.upload = async (_b, _ext, image, fileName): Promise<Attachment> =>
+      image
+        ? { type: 'image', content: { image_key: 'img_dm_share' } }
+        : { type: 'file', content: { file_key: fileName === 'reply.md' ? 'fk_dm_overflow' : 'fk_dm_share' } }
+
+    // (1) Streaming progress card + final answer + OK reaction on original user message
+    const dm1 = incoming({ id: 'om_dm_r1', dm: true, at: false, room: 'oc_p2p_reuse', time: now, text: '你好' })
+    await f.engine.receive(dm1)
+    assert.deepEqual(f.io.reactions, ['OK'], 'OK reaction must still attach to user original message')
+    await f.ticks(3)
+    assert.deepEqual(attachDirectFlags, [true], 'CardKit attach in DM reuse must pass direct: true')
+    assert.equal(f.io.sends.length, 0, 'DM reuse streaming reply must never call io.reply')
+    assert.equal(f.io.chatSends.length, 1)
+    assert.equal(f.io.chatSends[0].chatId, 'oc_p2p_reuse')
+
+    // (2) Normal progress card (non-CardKit) + patch in place + manual share() file attachment
+    delete f.io.cardkit
+    const dm2 = incoming({ id: 'om_dm_r2', dm: true, at: false, room: 'oc_p2p_reuse', time: now + 1000, text: '查一下数据' })
+    await f.engine.receive(dm2)
+    await f.ticks(3)
+    assert.equal(f.io.sends.length, 0)
+    assert.equal(f.io.chatSends.length, 2, 'Normal progress card sent directly to chat_id')
+    assert.equal(f.io.edits.length, 1, 'Progress card patched in place using direct message_id')
+    assert.equal(f.io.edits[0].id, f.io.chatSends[1].id)
+    const doneJobId = f.jobs().find((j) => j.input.id === 'om_dm_r2')!.id
+    await f.engine.share(doneJobId, 'chart.png', Buffer.from('89504e470d0a1a0a00000000', 'hex').toString('base64'))
+    assert.equal(f.io.sends.length, 0)
+    assert.deepEqual(f.io.chatSends.at(-1)?.body, { type: 'image', content: { image_key: 'img_dm_share' } })
+
+    // (3) >24KB reply -> preview card patched + reply.md file sent directly to chat_id
+    const hugeAnswer = '# 私聊超长报告\n\n核心结论：一切正常。\n\n' + '私聊报告明细行数据内容。\n'.repeat(1300)
+    f.bot.status = { answer: hugeAnswer }
+    await f.engine.receive(incoming({ id: 'om_dm_r3', dm: true, at: false, room: 'oc_p2p_reuse', time: now + 2000, text: '出完整报告' }))
+    await f.ticks(3)
+    assert.equal(f.io.sends.length, 0)
+    assert(JSON.stringify(f.io.edits.at(-1)?.body).includes('reply.md'))
+    assert.deepEqual(f.io.chatSends.at(-1)?.body, { type: 'file', content: { file_key: 'fk_dm_overflow' } })
+    assert.equal(f.io.chatSends.at(-1)?.chatId, 'oc_p2p_reuse')
+
+    // (4) Needs you + deliverInterim in DM reuse -> both direct to chat_id, button click & quote both work!
+    const q1: Question = {
+      number: 301,
+      uid: 'u_dm_301',
+      event: 'ev_dm_301',
+      version: 1,
+      decisions: [{ prompt: '确认执行？', options: ['执行', '取消'], multi: false }]
+    }
+    f.bot.status = { answer: '阶段性结论：已分析完毕，待确认。', question: q1 }
+    await f.engine.receive(incoming({ id: 'om_dm_r4', dm: true, at: false, room: 'oc_p2p_reuse', time: now + 3000, text: '先分析再确认' }))
+    await f.ticks(3)
+    assert.equal(f.io.sends.length, 0)
+    const askCard1 = f.cards().find((c) => c.type === 'ask' && c.q?.number === 301)!
+    assert(askCard1.card, 'Needs you card must be sent directly')
+    assert(f.io.chatSends.some((x) => x.id === askCard1.card && x.chatId === 'oc_p2p_reuse'))
+    // Button click works on direct DM card
+    assert.equal(await f.engine.submit(pressed(askCard1, { dm: true, room: 'oc_p2p_reuse', pick: 0 })), true)
+    assert.deepEqual(f.bot.answers, ['1. 执行'])
+    f.bot.status = { answer: '已按确认执行完成。' }
+    await f.ticks(3)
+    assert.equal(f.io.sends.length, 0)
+
+    // Quote reply to a Needs you card in DM reuse works!
+    const q2: Question = {
+      number: 302,
+      uid: 'u_dm_302',
+      event: 'ev_dm_302',
+      version: 1,
+      decisions: [{ prompt: '选择环境？', options: ['测试', '生产'], multi: false }]
+    }
+    f.bot.status = { question: q2 }
+    await f.engine.receive(incoming({ id: 'om_dm_r5', dm: true, at: false, room: 'oc_p2p_reuse', time: now + 4000, text: '部署一下' }))
+    await f.ticks(3)
+    const askCard2 = f.cards().find((c) => c.type === 'ask' && c.q?.number === 302)!
+    assert.equal(f.io.sends.length, 0)
+    await f.engine.receive(
+      incoming({
+        id: 'om_dm_quote_ask',
+        dm: true,
+        at: false,
+        room: 'oc_p2p_reuse',
+        parent: askCard2.card,
+        time: now + 5000,
+        text: '1'
+      })
+    )
+    assert.deepEqual(f.bot.answers, ['1. 执行', '1. 测试'])
+    f.bot.status = { answer: '测试环境部署完成。' }
+    await f.ticks(3)
+
+    // (5) Async watch reply in DM reuse -> direct to chat_id
+    const topic = Object.values(f.state().topics)[0]
+    assert.equal(topic.thread, undefined, 'DM reuse topic must not store a Feishu thread_id')
+    f.bot.chats = async () => [
+      { id: topic.chat!, name: '私聊会话', home: false, closed: false, lastActivityAt: now + 10_000, lastSaid: '后台异步巡检完成。' }
+    ]
+    f.bot.inspectChat = async () => ({
+      state: 'done',
+      entries: [
+        { kind: 'message', role: 'user', text: 'From: WORKER (worker_done)' },
+        { kind: 'message', role: 'assistant', text: '后台异步巡检完成。' }
+      ]
+    })
+    now += 15_000
+    await f.engine.watch(now, true)
+    assert.equal(f.io.sends.length, 0)
+    assert(JSON.stringify(f.io.chatSends.at(-1)?.body).includes('后台异步巡检完成'))
+
+    // (6) Unknown alias & /new pure command & error hint in DM reuse -> all direct to chat_id
+    await f.engine.receive(incoming({ id: 'om_dm_bad_alias', dm: true, at: false, room: 'oc_p2p_reuse', time: now + 1000, text: '/no_such_bot hi' }))
+    assert(String(f.io.chatSends.at(-1)?.body).includes('未找到可用别名 /no_such_bot'))
+    await f.engine.receive(incoming({ id: 'om_dm_new_cmd', dm: true, at: false, room: 'oc_p2p_reuse', time: now + 2000, text: '/new' }))
+    assert(String(f.io.chatSends.at(-1)?.body).includes('已开启新会话'))
+
+    // Final invariant: ZERO reply_in_thread calls across the entire DM reuse lifecycle!
+    assert.equal(f.io.sends.length, 0, 'DM reuse mode MUST NEVER call io.reply / reply_in_thread')
+    assert(f.io.chatSends.every((x) => x.chatId === 'oc_p2p_reuse'))
+  }
+
+  // 8b. dmSessionMode=topic: DM replies MUST stay on io.reply (reply_in_thread: true), zero chatSends
+  {
+    const s = config()
+    s.rules.features.forEach((feat) => (feat.dmSessionMode = 'topic'))
+    const f = fixture(s)
+    f.io.upload = async (): Promise<Attachment> => ({ type: 'file', content: { file_key: 'fk_topic_md' } })
+
+    const huge = '# 话题模式报告\n' + '明细内容行。\n'.repeat(1300)
+    f.bot.status = { answer: huge }
+    await f.engine.receive(incoming({ id: 'om_dm_t1', dm: true, at: false, room: 'oc_p2p_topic', text: '话题模式查报告' }))
+    await f.ticks(3)
+    await f.engine.receive(incoming({ id: 'om_dm_t_new', dm: true, at: false, room: 'oc_p2p_topic', text: '/new' }))
+    await f.engine.receive(incoming({ id: 'om_dm_t_bad', dm: true, at: false, room: 'oc_p2p_topic', text: '/unknown hi' }))
+
+    assert.equal(f.io.chatSends.length, 0, 'DM topic mode must NOT use direct chat sendMessage')
+    assert(f.io.sends.length >= 4, 'DM topic mode must use io.reply (reply_in_thread) for progress, reply.md, /new, and hints')
+    assert(Object.values(f.state().topics)[0].thread, 'DM topic mode must record thread_id')
+  }
+
+  // 8c. Group chat: ALL behavior stays 100% unchanged (io.reply with reply_in_thread, zero chatSends)
+  {
+    const s = config()
+    s.rules.features.forEach((feat) => (feat.dmSessionMode = 'reuse'))
+    const f = fixture(s)
+    f.io.upload = async (): Promise<Attachment> => ({ type: 'file', content: { file_key: 'fk_grp_md' } })
+    const huge = '# 群聊报告\n' + '群聊明细数据。\n'.repeat(1300)
+    f.bot.status = { answer: huge }
+    await f.engine.receive(incoming({ id: 'om_grp_1', dm: false, at: true, room: 'oc_group_1', text: '群里出报告' }))
+    await f.ticks(3)
+    assert.equal(f.io.chatSends.length, 0, 'Group chat must never use DM direct sendMessage')
+    assert.equal(f.io.sends.length, 2, 'Group chat must keep reply_in_thread for progress card + reply.md')
+    assert(Object.values(f.state().topics)[0].thread, 'Group topic must keep thread_id')
   }
 })

@@ -66,7 +66,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.8/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.9/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -99,7 +99,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.8', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.9', { recursive: true })
   const url = await ready
   page = (await command('tab', 'create', '--url', url + '/')).browserPageId
   assert(page)
@@ -172,7 +172,7 @@ try {
   // Verify 私聊会话模式 dropdown defaults to reuse and exposes the exact 2 options without clipping
   assert.equal(
     await evaluate(
-      'document.querySelector("#dmSessionMode")?.value === "reuse" && Array.from(document.querySelectorAll("#dmSessionMode option")).map(o => o.textContent.trim()).join("|") === "连续复用同一会话（发 /new 开新会话）|按每条私聊独立建会话（话题隔离）"'
+      'document.querySelector("#dmSessionMode")?.value === "reuse" && Array.from(document.querySelectorAll("#dmSessionMode option")).map(o => o.textContent.trim()).join("|") === "连续复用同一会话（直接回复，发 /new 开新会话）|按每条私聊独立建会话（用飞书话题隔离）"'
     ),
     true,
     '私聊会话模式 dropdown must default to reuse and expose exact 2 options'

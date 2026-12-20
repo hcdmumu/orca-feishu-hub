@@ -208,8 +208,10 @@ test('4. 私聊（P2P）默认 reply_in_thread: true 开话题，遇 230072 优�
   assert.equal(retryCalls[1].reply_in_thread, false)
   assert(logs.some((l) => l.includes('不支持话题回复')))
 
-  // 4c. 私聊话题内后续追问与 Needs you 卡片均留在同一私聊话题
-  const f = fixture()
+  // 4c. 私聊话题隔离模式（dmSessionMode=topic）下后续追问与 Needs you 卡片均留在同一私聊话题
+  const s = config()
+  s.rules.features.forEach((feat) => (feat.dmSessionMode = 'topic'))
+  const f = fixture(s)
   const dmFirst = incoming({ id: 'dm_m1', dm: true, room: 'oc_dm' })
   await f.engine.receive(dmFirst)
   await f.ticks(2)

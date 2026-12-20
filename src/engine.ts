@@ -427,10 +427,10 @@ function aliasTopic(
 ) {
   const t = s.topics[topicKey]
   if (!t) return
-  if (d.thread && !t.thread) t.thread = d.thread
+  if (d.thread && !t.thread && !t.dmReuse) t.thread = d.thread
   const idKey = ref(channel, d.id)
   if (!s.refs[idKey] || s.refs[idKey] === topicKey) s.refs[idKey] = topicKey
-  if (d.thread) {
+  if (d.thread && !t.dmReuse) {
     const thKey = ref(channel, d.thread)
     if (!s.refs[thKey] || s.refs[thKey] === topicKey) s.refs[thKey] = topicKey
   }
@@ -533,6 +533,72 @@ export class Engine {
       '权限或绑定变更，停止投递'
     )
     return this.s.rules.features.find((x) => x.key === t.key)!
+  }
+  private shouldSendDmDirect(
+    m: Incoming,
+    t?: Topic,
+    f?: Feature,
+    choices?: readonly string[]
+  ): boolean {
+    if (!m.dm) return false
+    if (f) return effectiveDmSessionMode(f) === 'reuse'
+    if (t) {
+      const tf = this.s.rules.features.find((x) => x.key === t.key && x.bot === t.bot)
+      if (tf) return effectiveDmSessionMode(tf) === 'reuse'
+      if (t.dmReuse) return true
+    }
+    if (choices?.length) {
+      const choiceFeatures = choices
+        .map((k) => this.s.rules.features.find((x) => x.key === k))
+        .filter((x): x is Feature => Boolean(x))
+      if (choiceFeatures.length > 0) {
+        return choiceFeatures.some((x) => effectiveDmSessionMode(x) === 'reuse')
+      }
+    }
+    const alias = m.text?.match(/^\/([^\s]+)/u)?.[1]
+    if (alias) {
+      const byAlias = this.s.rules.features.find((x) => normalize(x.alias) === normalize(alias))
+      if (byAlias) return effectiveDmSessionMode(byAlias) === 'reuse'
+    }
+    try {
+      const existing = findTopic(this.s, m)
+      const bound = existing ? this.s.topics[existing] : undefined
+      if (bound) {
+        const bf = this.s.rules.features.find((x) => x.key === bound.key && x.bot === bound.bot)
+        if (bf) return effectiveDmSessionMode(bf) === 'reuse'
+        if (bound.dmReuse) return true
+      }
+    } catch {}
+    if (this.s.rules.fallback) {
+      const fb = this.s.rules.features.find((x) => x.key === this.s.rules.fallback)
+      if (fb) return effectiveDmSessionMode(fb) === 'reuse'
+    }
+    const dmAllowed = this.s.rules.features.filter((x) => allowed(this.s, m, x))
+    if (dmAllowed.length > 0) {
+      return dmAllowed.some((x) => effectiveDmSessionMode(x) === 'reuse')
+    }
+    const enabled = this.s.rules.features.filter((x) => x.enabled)
+    if (enabled.length > 0) {
+      return enabled.some((x) => effectiveDmSessionMode(x) === 'reuse')
+    }
+    if (this.s.rules.features.length > 0) {
+      return this.s.rules.features.some((x) => effectiveDmSessionMode(x) === 'reuse')
+    }
+    return true
+  }
+  private async sendOutbound(
+    m: Incoming,
+    body: Card | string | Attachment,
+    key: string,
+    ctx?: { topic?: Topic; feature?: Feature; choices?: readonly string[] }
+  ): Promise<Delivery> {
+    if (
+      this.shouldSendDmDirect(m, ctx?.topic, ctx?.feature, ctx?.choices) &&
+      typeof this.io.sendMessage === 'function'
+    ) {
+      return this.io.sendMessage(m.room, body, key)
+    }
+    return this.io.reply(m, body, key)
   }
   private async resolveRoomName(m: Incoming): Promise<string | undefined> {
     if (m.dm) return undefined
@@ -670,10 +736,12 @@ export class Engine {
       })
       return
     }
-    const card = ticketCard(c, '等待确认 · 请在原话题答复', labels)
+    const f = t ? this.s.rules.features.find((x) => x.key === t.key && x.bot === t.bot) : undefined
+    const directDm = this.shouldSendDmDirect(m, t, f, c.choices)
+    const card = ticketCard(c, directDm ? '等待确认' : '等待确认 · 请在原话题答复', labels)
     let d: Delivery
     try {
-      d = await this.io.reply(m, card, token)
+      d = await this.sendOutbound(m, card, token, { topic: t, feature: f, choices: c.choices })
     } catch (e) {
       if (c.type === 'ask') {
         const msg = 'Needs you 交互卡片发送失败：' + reason(e)
@@ -687,7 +755,7 @@ export class Engine {
     }
     await this.db.edit((s) => {
       s.cards[token].card = d.id
-      s.jobs[j.id].input.thread ||= d.thread
+      if (!directDm && d.thread) s.jobs[j.id].input.thread ||= d.thread
       alias(s, s.jobs[j.id], d)
     })
   }
@@ -851,9 +919,9 @@ export class Engine {
     }
     if (result.stop) {
       if (result.hint && allowed(this.s, m))
-        await this.io
-          .reply(m, result.stop, uid())
-          .catch(() => this.issue('', new Issue('提示未能投递'), true, { input: m }))
+        await this.sendOutbound(m, result.stop, uid()).catch(() =>
+          this.issue('', new Issue('提示未能投递'), true, { input: m })
+        )
       return
     }
     if (result.ticket)
@@ -883,7 +951,7 @@ export class Engine {
         if (until <= now) this.denyNoticeUntil.delete(k)
       }
     }
-    await this.io.reply(m, denial.message, hash('deny-reply', m.id).slice(0, 32)).catch(() => {})
+    await this.sendOutbound(m, denial.message, hash('deny-reply', m.id).slice(0, 32)).catch(() => {})
   }
   private async handleAutoWatchCandidate(
     m: Incoming
@@ -1335,7 +1403,10 @@ export class Engine {
       identity(s, x) &&
       (c.type === 'ask' ? askAllowed : allowed(s, x) && m.actor === x.actor) &&
       c.expires > this.clock() &&
-      (!x.thread || x.thread === m.thread || (!t?.dmReuse && x.thread === t?.thread))
+      (!x.thread ||
+        (t?.dmReuse && m.dm && !m.thread) ||
+        x.thread === m.thread ||
+        (!t?.dmReuse && x.thread === t?.thread))
     )
   }
   async submit(x: Click) {
@@ -1994,7 +2065,10 @@ export class Engine {
           if (cur.progress && cur.stream && !cur.stream.failed && !cur.stream.closed) {
             const ok = await this.streamText(cur, errMsg, true)
             if (!ok) {
-              const d = await this.io.reply(cur.input, errMsg, sendingKey(cur, 'err'))
+              const d = await this.sendOutbound(cur.input, errMsg, sendingKey(cur, 'err'), {
+                topic: curTopic,
+                feature: f
+              })
               await this.db.edit((s) => alias(s, cur, d))
             }
           } else if (cur.progress) {
@@ -2002,15 +2076,19 @@ export class Engine {
               await this.io.patch(cur.progress, statusCard(f, curTopic, cur, '暂时无法处理', errMsg))
             } catch (patchErr) {
               if (patchErr instanceof Issue && patchErr.message.startsWith('飞书接口未通过')) {
-                const d = await this.io.reply(cur.input, errMsg, sendingKey(cur, 'err'))
+                const d = await this.sendOutbound(cur.input, errMsg, sendingKey(cur, 'err'), {
+                  topic: curTopic,
+                  feature: f
+                })
                 await this.db.edit((s) => alias(s, cur, d))
               }
             }
           } else {
-            const d = await this.io.reply(
+            const d = await this.sendOutbound(
               cur.input,
               f.mode === '简洁文本' ? errMsg : statusCard(f, curTopic, cur, '暂时无法处理', errMsg),
-              sendingKey(cur, 'err')
+              sendingKey(cur, 'err'),
+              { topic: curTopic, feature: f }
             )
             await this.db.edit((s) => alias(s, cur, d))
           }
@@ -2152,16 +2230,25 @@ export class Engine {
           } else if (allowProgressPatch && cardJob.progress) {
             await this.io.patch(cardJob.progress, previewCard)
           } else {
-            previewDelivery = await this.io.reply(input, previewCard, keyFor('overflow_preview'))
+            previewDelivery = await this.sendOutbound(input, previewCard, keyFor('overflow_preview'), {
+              topic: t,
+              feature: f
+            })
           }
         } catch (e) {
           if (!(e instanceof Issue) || !e.message.startsWith('飞书接口未通过')) throw e
           if (!checkGuard()) return
-          previewDelivery = await this.io.reply(input, previewMd, keyFor('overflow_preview'))
+          previewDelivery = await this.sendOutbound(input, previewMd, keyFor('overflow_preview'), {
+            topic: t,
+            feature: f
+          })
         }
         await onStep(previewDelivery, 0, 2)
         if (!checkGuard()) return
-        const fileDelivery = await this.io.reply(input, uploaded, keyFor('overflow_file'))
+        const fileDelivery = await this.sendOutbound(input, uploaded, keyFor('overflow_file'), {
+          topic: t,
+          feature: f
+        })
         await onStep(fileDelivery, 1, 2)
         return
       }
@@ -2186,7 +2273,7 @@ export class Engine {
         return
       }
       if (f.mode === '简洁文本') {
-        delivery = await this.io.reply(input, answer, keyFor('0'))
+        delivery = await this.sendOutbound(input, answer, keyFor('0'), { topic: t, feature: f })
         await onStep(delivery, 0, 1)
         return
       }
@@ -2194,7 +2281,7 @@ export class Engine {
         if (allowProgressPatch && cardJob.progress) {
           await this.io.patch(cardJob.progress, fullCard)
         } else {
-          delivery = await this.io.reply(input, fullCard, keyFor('0'))
+          delivery = await this.sendOutbound(input, fullCard, keyFor('0'), { topic: t, feature: f })
         }
         await onStep(delivery, 0, 1)
         return
@@ -2223,11 +2310,14 @@ export class Engine {
         ) {
           // Confirmed stream carries chunk 0.
         } else if (f.mode === '简洁文本' || i > 0 || cardRejected) {
-          delivery = await this.io.reply(input, text, key)
+          delivery = await this.sendOutbound(input, text, key, { topic: t, feature: f })
         } else if (allowProgressPatch && cardJob.progress) {
           await this.io.patch(cardJob.progress, statusCard(f, t, cardJob, cardStatus, text))
         } else {
-          delivery = await this.io.reply(input, statusCard(f, t, cardJob, cardStatus, text), key)
+          delivery = await this.sendOutbound(input, statusCard(f, t, cardJob, cardStatus, text), key, {
+            topic: t,
+            feature: f
+          })
         }
       } catch (e) {
         if (
@@ -2239,7 +2329,7 @@ export class Engine {
           throw e
         if (!checkGuard()) return
         cardRejected = true
-        delivery = await this.io.reply(input, text, key)
+        delivery = await this.sendOutbound(input, text, key, { topic: t, feature: f })
       }
       await onStep(delivery, i, parts.length)
     }
@@ -2414,7 +2504,13 @@ export class Engine {
           if (id) {
             this.assert(j)
             try {
-              const d = await kit.attach(j.input, id, sendingKey(j, status))
+              const directDm = this.shouldSendDmDirect(j.input, t, f)
+              const d = await kit.attach(
+                j.input,
+                id,
+                sendingKey(j, status),
+                directDm ? { direct: true } : undefined
+              )
               await this.db.edit((s) => {
                 alias(s, j, d)
                 s.jobs[j.id].progress = d.id
@@ -2433,7 +2529,10 @@ export class Engine {
       this.assert(j)
       if (j.progress) await this.io.patch(j.progress, card)
       else {
-        const d = await this.io.reply(j.input, card, sendingKey(j, status))
+        const d = await this.sendOutbound(j.input, card, sendingKey(j, status), {
+          topic: t,
+          feature: f
+        })
         await this.db.edit((s) => {
           alias(s, j, d)
           s.jobs[j.id].progress = d.id
@@ -2558,8 +2657,12 @@ export class Engine {
     try {
       this.assert(job)
       const post = await this.io.upload(b, ext, image)
-      this.assert(job)
-      const d = await this.io.reply(job.input, post, sendingKey(job, 'attachment'))
+      const f = this.assert(job)
+      const t = this.s.topics[job.topic]
+      const d = await this.sendOutbound(job.input, post, sendingKey(job, 'attachment'), {
+        topic: t,
+        feature: f
+      })
       await this.db.edit((s) => {
         alias(s, job, d)
         s.jobs[id].shared = '已回传'

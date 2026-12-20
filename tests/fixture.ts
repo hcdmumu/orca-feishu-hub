@@ -138,10 +138,12 @@ export class Bot implements BotPort {
 export class IO implements Transport {
   reads: string[] = []
   sends: { m: Incoming; body: Card | string | Attachment; key: string; id: string; thread?: string }[] = []
+  chatSends: { chatId: string; body: Card | string | Attachment; key: string; id: string }[] = []
   directSends: { openId: string; body: Card | string; key: string; id: string; room: string }[] = []
   edits: { id: string; body: Card }[] = []
   reactions: string[] = []
   rows: Msg[] = []
+  cardkit?: Transport['cardkit']
   roomName?: (room: string) => Promise<string | undefined>
   pollRoomBotMessages?: Transport['pollRoomBotMessages']
   upload?: Transport['upload']
@@ -154,6 +156,11 @@ export class IO implements Transport {
     const thread = m.thread || parentThread || 'th-' + (m.root || m.id)
     this.sends.push({ m, body, key, id, thread })
     return { id, thread }
+  }
+  async sendMessage(chatId: string, body: Card | string | Attachment, key: string) {
+    const id = uid()
+    this.chatSends.push({ chatId, body, key, id })
+    return { id, room: chatId }
   }
   async sendDirect(openId: string, body: Card | string, key: string) {
     const id = uid()

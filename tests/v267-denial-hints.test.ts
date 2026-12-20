@@ -5,7 +5,7 @@ import { Engine } from '../src/engine'
 import { config, fixture, incoming, Bot, IO } from './fixture'
 
 test('P2: 显式 @ 与私聊命中无权限/关闭/全部暂停/未知别名时回复清晰提示，且绝不调用 Bot', async () => {
-  // 1. 私聊已关闭
+  // 1. 私聊已关闭（默认 reuse 模式下走私聊 chat_id 直发提示，不走 reply_in_thread）
   {
     const s = config()
     s.rules.features.forEach((f) => (f.dm = false))
@@ -13,8 +13,9 @@ test('P2: 显式 @ 与私聊命中无权限/关闭/全部暂停/未知别名时�
     await f.engine.receive(incoming({ dm: true, at: false, text: '你好' }))
     await f.ticks(2)
     assert.equal(f.bot.calls.length, 0)
-    assert.equal(f.io.sends.length, 1)
-    assert(String(f.io.sends[0].body).includes('未开启私聊响应'))
+    assert.equal(f.io.sends.length, 0)
+    assert.equal(f.io.chatSends.length, 1)
+    assert(String(f.io.chatSends[0].body).includes('未开启私聊响应'))
   }
 
   // 2. 群内 @ 已关闭
@@ -59,8 +60,9 @@ test('P2: 显式 @ 与私聊命中无权限/关闭/全部暂停/未知别名时�
     await f.engine.receive(incoming({ actor: 'outsider', dm: true, at: false, text: '私聊测试' }))
     await f.ticks(2)
     assert.equal(f.bot.calls.length, 0)
-    assert.equal(f.io.sends.length, 1)
-    assert(String(f.io.sends[0].body).includes('私聊仅对已配对主人或白名单成员开放'))
+    assert.equal(f.io.sends.length, 0)
+    assert.equal(f.io.chatSends.length, 1)
+    assert(String(f.io.chatSends[0].body).includes('私聊仅对已配对主人或白名单成员开放'))
   }
 
   // 5. 全部绑定 Bot 均在插件内暂停
