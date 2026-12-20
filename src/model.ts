@@ -53,6 +53,8 @@ import {
   type AutoWatchRuntimeState
 } from './autowatch'
 export const modes = ['流式卡片', '简洁文本', '分步折叠'] as const
+export const dmSessionModes = ['reuse', 'topic'] as const
+export type DmSessionMode = (typeof dmSessionModes)[number]
 export const memberAccessModes = ['owner_and_group_members', 'owner_only', 'selected'] as const
 export type MemberAccessMode = (typeof memberAccessModes)[number]
 export const groupConfirmModes = ['group_owner_and_requester', 'group_authorized', 'owner_dm'] as const
@@ -109,6 +111,7 @@ const feature = z.object({
   enabled: z.boolean(),
   public: z.boolean(),
   dm: z.boolean().default(true),
+  dmSessionMode: z.enum(dmSessionModes).default('reuse'),
   groupAt: z.boolean().default(true),
   members: ids,
   groups: ids,
@@ -176,6 +179,7 @@ export type Msg = {
   root?: string
   parent?: string
   thread?: string
+  containerId?: string
   text: string
   files: Resource[]
   forward?: boolean
@@ -236,6 +240,8 @@ export type Topic = {
   seen: string[]
   lastSeenMessageId?: string
   lastSeenAtMs?: number
+  lastHandledCreateTime?: string
+  dmReuse?: boolean
   syncedRulesHash?: string
   syncedChatId?: string
   policyVersion: number
@@ -296,6 +302,8 @@ export type Job = {
   present?: string[]
   latestMessageId?: string
   latestAtMs?: number
+  historyFailed?: boolean
+  ambientIds?: string[]
   rulesHash?: string
   outAt?: number
   parts?: number
@@ -344,6 +352,7 @@ export type State = {
   checks: Record<string, number>
   grants: string[] | null
   chatRules?: Record<string, string>
+  dmSessions?: Record<string, string>
   autoWatchState?: AutoWatchRuntimeState
 }
 export function fresh(identity: Identity): State {
@@ -410,6 +419,11 @@ function migratePoliciesInRules(obj: Record<string, any>): Record<string, any> {
       })
     : obj.overrides
   return changed ? { ...obj, features, overrides } : obj
+}
+export function effectiveDmSessionMode(
+  f: { dmSessionMode?: DmSessionMode } | undefined
+): DmSessionMode {
+  return f?.dmSessionMode === 'topic' ? 'topic' : 'reuse'
 }
 export function effectiveMemberAccessMode(
   f: Pick<Feature, 'members'> & { memberAccessMode?: MemberAccessMode }
@@ -610,6 +624,8 @@ export function allowed(s: State, c: Channel, f?: Feature) {
 }
 export const scope = (m: Channel) => [m.dm ? 'dm' : 'group', m.room, m.dm ? m.actor : '']
 export const ref = (m: Channel, value: string) => hash(...scope(m), value)
+export const dmReuseSlot = (featureKey: string, room: string, actor: string) =>
+  hash('dm-reuse', featureKey, room, actor)
 export function findTopic(s: State, m: Incoming) {
   const hits = [m.thread, m.root, m.parent, m.id]
     .filter(Boolean)
@@ -732,20 +748,44 @@ export function diagnoseAccessDenial(
       : '⚠️ 暂无权限：你当前不在允许人员范围内，请联系机器人管理员在 Feishu Hub 添加权限。'
   }
 }
-export function route(s: State, m: Incoming, selected?: string) {
+export function route(
+  s: State,
+  m: Incoming,
+  selected?: string,
+  opts?: { forceNewDmTopic?: boolean }
+) {
   if (m.app !== s.identity.app || m.tenant !== s.identity.tenant || !allowed(s, m))
     return { stop: '消息来源或发送人未获授权' }
-  const topic = findTopic(s, m),
-    bound = s.topics[topic]
-  if (!m.dm && !m.at && !bound) return { stop: '群首问需要真实 @' }
-  if (!bound && m.parent && m.dm)
-    return { stop: '无法确认原话题，请引用原问题或回复卡，或另发新消息', hint: true }
   const list = s.rules.features.filter((f) => allowed(s, m, f))
   const alias = m.text.match(/^\/([^\s]+)/u)?.[1]
   const override = !m.dm ? s.rules.overrides.find((o) => o.group === m.room) : undefined
   const exact = alias ? list.find((f) => normalize(f.alias) === normalize(alias)) : undefined
+
+  let topic = opts?.forceNewDmTopic ? '' : findTopic(s, m)
+  let bound = topic ? s.topics[topic] : undefined
+  if (m.dm && bound && !opts?.forceNewDmTopic) {
+    const boundFeat = s.rules.features.find((f) => f.key === bound!.key)
+    const isReuse = bound.dmReuse || effectiveDmSessionMode(boundFeat) === 'reuse'
+    if (isReuse) {
+      // If user explicitly invokes another Bot via /alias in DM reuse mode, switch cleanly to that Bot.
+      if (alias && exact && exact.key !== bound.key) {
+        topic = ''
+        bound = undefined
+      } else {
+        // If /new rotated this DM reuse slot away from an older quoted topic, do not jump back to the stale topic.
+        const activeKey = s.dmSessions?.[dmReuseSlot(bound.key, m.room, m.actor)]
+        if (activeKey !== topic) {
+          topic = ''
+          bound = undefined
+        }
+      }
+    }
+  }
+
+  if (!m.dm && !m.at && !bound) return { stop: '群首问需要真实 @' }
   if (bound && !permitted(s, bound, m)) {
-    const boundFeat = s.rules.features.find((f) => f.key === bound.key)
+    const boundKey = bound.key
+    const boundFeat = s.rules.features.find((f) => f.key === boundKey)
     const msg = !boundFeat
       ? '⚠️ 暂时无法处理：该话题对应的 Bot 绑定已移除，请另开新话题。'
       : !boundFeat.enabled
@@ -776,14 +816,33 @@ export function route(s: State, m: Incoming, selected?: string) {
   }
   const f = key ? list.find((f) => f.key === key) : list.length === 1 ? list[0] : undefined
   if (key && !f) return { stop: '⚠️ 暂时无法处理：指定的 Bot 已暂停或不可用', hint: true }
-  if (!f) return { choices: list.filter((x) => x.public), topic }
+  if (!f) {
+    if (!bound && m.parent && m.dm && list.every((x) => effectiveDmSessionMode(x) === 'topic')) {
+      return { stop: '无法确认原话题，请引用原问题或回复卡，或另发新消息', hint: true }
+    }
+    return { choices: list.filter((x) => x.public), topic }
+  }
+  const dmMode = effectiveDmSessionMode(f)
+  if (!bound && m.parent && m.dm && dmMode === 'topic') {
+    return { stop: '无法确认原话题，请引用原问题或回复卡，或另发新消息', hint: true }
+  }
+  if (m.dm && !bound && !opts?.forceNewDmTopic && dmMode === 'reuse') {
+    const activeKey = s.dmSessions?.[dmReuseSlot(f.key, m.room, m.actor)]
+    const activeTopic = activeKey ? s.topics[activeKey] : undefined
+    if (activeKey && activeTopic && permitted(s, activeTopic, m)) {
+      topic = activeKey
+      bound = activeTopic
+    }
+  }
   const policy = override?.policies.find((p) => p.key === f.key)?.policy || f.policy
   return {
     feature: f,
     topic,
     policy,
     why: bound
-      ? '续用原话题'
+      ? m.dm && bound.dmReuse
+        ? '续用私聊会话'
+        : '续用原话题'
       : selected
         ? '发起人选择'
         : alias

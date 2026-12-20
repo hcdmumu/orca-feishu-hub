@@ -24,6 +24,20 @@ export class LostReceipt extends Issue {
   }
 }
 
+export class ChatGoneError extends Issue {
+  constructor(message = '会话已关闭或不存在') {
+    super(message)
+  }
+}
+
+export function isChatGoneError(error: unknown): boolean {
+  if (error instanceof ChatGoneError) return true
+  if (!(error instanceof Error)) return false
+  return /(?:chat_gone|session_not_found|chat_not_found|会话已关闭|会话不存在|已删除|not found|chat.*gone|session.*gone|no such session|does not exist)/i.test(
+    error.message
+  )
+}
+
 export type Receipt = { chat: string; request?: string }
 
 export function historyGrant(id: string, n: number, scope: 'room' | 'thread') {
@@ -125,6 +139,13 @@ export const run: Run = (args, body) =>
             /^[\w-]{6,100}$/.test(key)
           )
             return reject(new LostReceipt(key))
+          const errCode = String(doc.error?.code || '')
+          const errMsg = String(doc.error?.message || '')
+          if (
+            ['chat_gone', 'session_not_found', 'chat_not_found', 'not_found'].includes(errCode) ||
+            /(?:chat_gone|chat.*gone|session.*gone|not found|closed)/i.test(errMsg)
+          )
+            return reject(new ChatGoneError('会话已关闭或不存在'))
         } catch {}
         reject(new Issue('Orca 命令未获确认，请在本机核对'))
       }
@@ -583,7 +604,7 @@ export class NativeBots implements BotPort {
   }
   private async findChat(bot: string, chat: string): Promise<Chat> {
     const hit = (await this.chats(bot)).find((c) => c.id === chat && !c.closed)
-    requireThat(hit, '会话已关闭或属于其他 Bot，请重新选择')
+    if (!hit) throw new ChatGoneError('会话已关闭或属于其他 Bot，请重新选择')
     return hit
   }
   async verify(bot: string, chat: string) {

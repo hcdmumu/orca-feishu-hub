@@ -157,8 +157,10 @@ test('同根并发排队，实际 Thread、回复卡及重启均复用同一 Cha
   assert.equal(g.bot.calls.length, 1)
   assert.match(String(g.io.sends.at(-1)?.body), /另开/)
 })
-test('私聊引用卡复用相同逻辑会话，独立新根不共享', async () => {
-  const f = fixture()
+test('私聊引用卡复用相同逻辑会话，独立新根不共享（话题隔离模式）', async () => {
+  const s = config()
+  s.rules.features.forEach((feat) => (feat.dmSessionMode = 'topic'))
+  const f = fixture(s)
   await f.engine.receive(incoming({ dm: true, room: 'dm' }))
   await f.ticks(2)
   await f.engine.receive(incoming({ dm: true, room: 'dm', parent: f.io.sends[0].id }))

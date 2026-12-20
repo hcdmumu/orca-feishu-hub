@@ -27,6 +27,7 @@ export function config() {
     enabled: true,
     public: true,
     dm: true,
+    dmSessionMode: 'reuse',
     groupAt: true,
     groups: [],
     members: [],
@@ -143,6 +144,7 @@ export class IO implements Transport {
   rows: Msg[] = []
   roomName?: (room: string) => Promise<string | undefined>
   pollRoomBotMessages?: Transport['pollRoomBotMessages']
+  upload?: Transport['upload']
   async react(m: Incoming, emoji: string) {
     this.reactions.push(emoji)
   }

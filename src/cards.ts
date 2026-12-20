@@ -274,6 +274,38 @@ export function decode(c: Ticket, x: Click) {
     .join('\n')
 }
 
+export const MAX_CARD_BYTES = 24 * 1024
+const OVERFLOW_PREVIEW_LINES = 24
+const OVERFLOW_PREVIEW_CHARS = 1500
+
+export function cardByteLength(card: Card): number {
+  return Buffer.byteLength(JSON.stringify(card), 'utf8')
+}
+
+export function buildOverflowPreviewMarkdown(answer: string, fileName = 'reply.md'): string {
+  const preview = buildBodyPreview(answer, OVERFLOW_PREVIEW_LINES, OVERFLOW_PREVIEW_CHARS)
+  const kb = (Buffer.byteLength(answer, 'utf8') / 1024).toFixed(1)
+  return [
+    preview,
+    '---',
+    `📎 **内容较长（约 ${kb} KB，已超单张卡片上限）**，完整 Markdown 报告已作为附件 \`${fileName}\` 发送在下方。`
+  ].join('\n\n')
+}
+
+export function overflowPreviewCard(
+  f: Feature,
+  t: Topic,
+  j: Job,
+  status: string,
+  answer: string,
+  fileName = 'reply.md'
+): Card {
+  const previewMd = buildOverflowPreviewMarkdown(answer, fileName)
+  const card = statusCard(f, t, j, status, previewMd)
+  card.config.summary.content = summaryFromMarkdown(answer, 72) || `完整报告见附件 ${fileName}`
+  return card
+}
+
 export function statusCard(f: Feature, _t: Topic, j: Job, status: string, answer?: string) {
   const title = [f.name, status].filter(Boolean).join(' · ')
   const elapsed = Math.max(0, Math.floor((Date.now() - j.start) / 1000))

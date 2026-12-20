@@ -895,6 +895,11 @@ class Robot {
       for (const [refKey, topicKey] of Object.entries(s.refs)) {
         if (removedTopics.has(topicKey)) delete s.refs[refKey]
       }
+      if (s.dmSessions) {
+        for (const [slot, topicKey] of Object.entries(s.dmSessions)) {
+          if (removedTopics.has(topicKey)) delete s.dmSessions[slot]
+        }
+      }
       if (s.chatRules && removedChats.size) {
         const stillUsed = new Set(
           Object.values(s.topics)
@@ -1170,6 +1175,7 @@ class Robot {
             s.topics = {}
             s.refs = {}
             s.chatRules = {}
+            s.dmSessions = {}
             for (const j of Object.values(s.jobs)) {
               if (j.stage === 'review') j.stage = 'done'
             }

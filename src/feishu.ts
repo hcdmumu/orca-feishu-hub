@@ -139,6 +139,7 @@ export type CardKit = {
   close: (id: string, seq: number, summary?: string) => Promise<void>
 }
 export type Delivery = { id: string; thread?: string; room?: string }
+export type HistoryResult = Msg[] & { hasMoreOmitted?: boolean; rootId?: string }
 export type PollBotMessagesOptions = {
   pageSize?: number
   tenant?: string
@@ -159,11 +160,17 @@ export interface Transport {
   react(m: Incoming, emoji: string): Promise<void>
   reply(m: Incoming, body: Card | string | Attachment, key: string): Promise<Delivery>
   sendDirect?(openId: string, body: Card | string, key: string): Promise<Delivery>
-  upload?(b: Buffer, ext: string, image: boolean): Promise<Attachment>
+  upload?(b: Buffer, ext: string, image: boolean, fileName?: string): Promise<Attachment>
   patch(id: string, body: Card): Promise<void>
-  history(m: Incoming, thread: boolean, after: number, limit: number, guard?: () => void): Promise<Msg[]>
+  history(
+    m: Incoming,
+    thread: boolean,
+    after: number,
+    limit: number,
+    guard?: () => void
+  ): Promise<HistoryResult>
   read(m: Incoming, id: string): Promise<Msg[]>
-  file(id: string, r: Resource): Promise<Buffer>
+  file(id: string, r: Resource, fallbackId?: string): Promise<Buffer>
 }
 function extractInteractive(
   node: any,
@@ -641,6 +648,36 @@ export class Feishu implements Transport {
   private userCache = new Map<string, { at: number; name: string }>()
   private groupCache = new Map<string, { at: number; name: string }>()
   private groupListAt = 0
+  private sentReplyCache = new Map<string, string>()
+  private cardMsgMap = new Map<string, string>()
+  private rememberSent(messageId: string, text: string) {
+    const cleaned = String(text || '').trim().slice(0, 8000)
+    if (!messageId || !cleaned) return
+    if (this.sentReplyCache.has(messageId)) this.sentReplyCache.delete(messageId)
+    this.sentReplyCache.set(messageId, cleaned)
+    if (this.sentReplyCache.size > 200) {
+      const oldest = this.sentReplyCache.keys().next().value
+      if (oldest) this.sentReplyCache.delete(oldest)
+    }
+  }
+  private extractSentText(body: unknown): string {
+    if (typeof body === 'string') return body.trim()
+    if (!body || typeof body !== 'object') return ''
+    if ('type' in body) return ''
+    const parts: string[] = []
+    extractInteractive(body, parts, () => {}, this.self)
+    return parts.join('\n').trim()
+  }
+  private restoreCachedCard(raw: any, parsed: Msg): Msg {
+    const type = raw?.msg_type ?? raw?.message_type
+    if (type !== 'interactive') return parsed
+    const cached = this.sentReplyCache.get(parsed.id)
+    if (!cached) return parsed
+    const degraded =
+      !parsed.text.trim() ||
+      /请升级至最新版本客户端|升级飞书.*查看|Please upgrade.*view/i.test(parsed.text)
+    return degraded ? { ...parsed, text: cached } : parsed
+  }
   scopeTo(self: string) {
     this.self = self
   }
@@ -1122,16 +1159,20 @@ export class Feishu implements Transport {
       reaction_type: { emoji_type: emoji }
     })
   }
-  async upload(b: Buffer, ext: string, image: boolean): Promise<Attachment> {
+  async upload(b: Buffer, ext: string, image: boolean, fileName?: string): Promise<Attachment> {
     const form = new FormData()
     const file = new Blob([new Uint8Array(b)])
     if (image) {
       form.append('image_type', 'message')
       form.append('image', file, 'image' + ext)
     } else {
+      const safeName =
+        fileName && fileName.length <= 180 && !/[\/\\:\x00-\x1F]|\.\./.test(fileName)
+          ? fileName
+          : 'attachment' + ext
       form.append('file_type', 'stream')
-      form.append('file_name', 'attachment' + ext)
-      form.append('file', file, 'attachment' + ext)
+      form.append('file_name', safeName)
+      form.append('file', file, safeName)
     }
     const res = await this.fetcher(api + 'im/v1/' + (image ? 'images' : 'files'), {
       method: 'POST',
@@ -1170,14 +1211,29 @@ export class Feishu implements Transport {
       requireThat(data?.card_id, 'CardKit 未返回卡片标识')
       return enc(data.card_id)
     },
-    attach: async (m, id, key) =>
-      this.reply(m, { type: 'interactive', content: { type: 'card', data: { card_id: enc(id) } } }, key),
+    attach: async (m, id, key) => {
+      const cardId = enc(id)
+      const delivery = await this.reply(
+        m,
+        { type: 'interactive', content: { type: 'card', data: { card_id: cardId } } },
+        key
+      )
+      this.cardMsgMap.set(cardId, delivery.id)
+      if (this.cardMsgMap.size > 100) {
+        const oldest = this.cardMsgMap.keys().next().value
+        if (oldest) this.cardMsgMap.delete(oldest)
+      }
+      return delivery
+    },
     update: async (id, seq, text) => {
-      await this.request('cardkit/v1/cards/' + enc(id) + '/elements/body/content', 'PUT', {
+      const cardId = enc(id)
+      await this.request('cardkit/v1/cards/' + cardId + '/elements/body/content', 'PUT', {
         content: text,
         sequence: seq,
         uuid: 'c_' + id + '_' + seq
       })
+      const msgId = this.cardMsgMap.get(cardId)
+      if (msgId) this.rememberSent(msgId, text)
     },
     close: async (id, seq, summary) => {
       const summaryText = summary ? summaryFromMarkdown(summary, 72) : '查看回复'
@@ -1242,6 +1298,8 @@ export class Feishu implements Transport {
         (!m.thread || !data.thread_id || m.thread === data.thread_id),
       '原话题无法核验，已停止发送'
     )
+    const sentText = this.extractSentText(body)
+    if (sentText) this.rememberSent(data.message_id, sentText)
     return { id: data.message_id, thread: data.thread_id || undefined }
   }
   async sendDirect(openId: string, body: Card | string, key: string): Promise<Delivery> {
@@ -1287,6 +1345,8 @@ export class Feishu implements Transport {
   }
   async patch(id: string, body: Card) {
     await this.request('im/v1/messages/' + enc(id), 'PATCH', { content: JSON.stringify(body) })
+    const sentText = this.extractSentText(body)
+    if (sentText) this.rememberSent(id, sentText)
   }
   async hydrate(m: Incoming): Promise<Incoming> {
     requireThat(m.app === this.app && !!m.actor && !!m.room, '消息不属于此应用')
@@ -1322,19 +1382,124 @@ export class Feishu implements Transport {
     const { data } = await this.request('im/v1/messages/' + enc(id))
     const raw = data.items || []
     requireThat(raw.length && raw[0].message_id === id && raw[0].chat_id === m.room, '引用不在当前会话')
+    const isForwardContainer =
+      raw[0].msg_type === 'merge_forward' || raw[0].message_type === 'merge_forward'
     return raw
       .filter(
-        (x: any) =>
+        (x: any, idx: number) =>
           (!x.sender?.tenant_key || x.sender.tenant_key === m.tenant) &&
-          x.chat_id === m.room &&
-          Number(x.create_time) <= m.time
+          (x.chat_id === m.room || (isForwardContainer && idx > 0 && !x.chat_id)) &&
+          (!Number.isFinite(Number(x.create_time)) || Number(x.create_time) <= m.time)
       )
       .slice(0, 40)
-      .map((x: any) => parseMessage(x, this.self, this.app))
+      .map((x: any, idx: number) => {
+        const parsed = this.restoreCachedCard(x, parseMessage(x, this.self, this.app))
+        if (isForwardContainer && idx > 0 && parsed.id !== id) {
+          return { ...parsed, containerId: id }
+        }
+        return parsed
+      })
   }
-  async history(m: Incoming, thread: boolean, after: number, limit: number, guard = () => {}) {
+  async history(
+    m: Incoming,
+    thread: boolean,
+    after: number,
+    limit: number,
+    guard = () => {}
+  ): Promise<HistoryResult> {
     requireThat(m.app === this.app, '历史不属于此应用')
     requireThat(!thread || m.thread, '缺少话题标识')
+    const effLimit = Math.min(Math.max(1, limit), 20)
+    const deadline = Date.now() + 15000
+    const acceptRow = (x: any, minTimeExclusive: number): Msg | undefined => {
+      if (
+        !this.inScope(x, m) ||
+        x.chat_id !== m.room ||
+        (thread && x.thread_id !== m.thread) ||
+        (!thread && x.thread_id && x.root_id)
+      )
+        return undefined
+      const msg = this.restoreCachedCard(x, parseMessage(x, this.self, this.app))
+      if (msg.own || msg.removed || msg.id === m.id || msg.time >= m.time) return undefined
+      if (minTimeExclusive > 0 ? msg.time <= minTimeExclusive : msg.time < 0) return undefined
+      return msg
+    }
+
+    // First-entry / rebuilt thread fetch (no watermark): fetch latest desc page and, if older messages exist,
+    // lock the thread root via an ascending top-2 fetch so long threads return [root] + [omitted] + [latest 19].
+    if (!after && thread) {
+      guard()
+      const descQ = new URLSearchParams({
+        container_id_type: 'thread',
+        container_id: m.thread!,
+        sort_type: 'ByCreateTimeDesc',
+        page_size: String(Math.max(20, effLimit)),
+        end_time: String(Math.floor(m.time / 1000) + 1)
+      })
+      const { data } = await this.request('im/v1/messages?' + descQ)
+      const valid: Msg[] = []
+      const seenIds = new Set<string>()
+      for (const x of data?.items || []) {
+        const msg = acceptRow(x, 0)
+        if (msg && !seenIds.has(msg.id)) {
+          seenIds.add(msg.id)
+          valid.push(msg)
+        }
+      }
+      const recentCap = Math.max(1, effLimit - 1)
+      if (data?.has_more) {
+        const recent = valid.slice(0, recentCap)
+        const recentIds = new Set(recent.map((x) => x.id))
+        let rootMsg: Msg | undefined
+        if (Date.now() < deadline) {
+          guard()
+          try {
+            const ascQ = new URLSearchParams({
+              container_id_type: 'thread',
+              container_id: m.thread!,
+              sort_type: 'ByCreateTimeAsc',
+              page_size: '2',
+              end_time: String(Math.floor(m.time / 1000) + 1)
+            })
+            const ascRes = await this.request('im/v1/messages?' + ascQ)
+            const ascValid: Msg[] = []
+            for (const x of ascRes?.data?.items || []) {
+              const msg = acceptRow(x, 0)
+              if (msg) ascValid.push(msg)
+            }
+            rootMsg =
+              (m.root ? ascValid.find((x) => x.id === m.root) : undefined) || ascValid[0]
+          } catch {
+            // Gracefully keep recent page even if root anchor lookup fails.
+          }
+        }
+        if (rootMsg && !recentIds.has(rootMsg.id)) {
+          return Object.assign([...recent, rootMsg], {
+            hasMoreOmitted: true,
+            rootId: rootMsg.id
+          })
+        }
+        return Object.assign(recent, {
+          hasMoreOmitted: !rootMsg || !recentIds.has(rootMsg.id),
+          ...(rootMsg ? { rootId: rootMsg.id } : {})
+        })
+      }
+      if (valid.length > effLimit) {
+        const recent = valid.slice(0, recentCap)
+        const recentIds = new Set(recent.map((x) => x.id))
+        const rootMsg =
+          (m.root ? valid.find((x) => x.id === m.root) : undefined) || valid[valid.length - 1]
+        if (rootMsg && !recentIds.has(rootMsg.id)) {
+          return Object.assign([...recent, rootMsg], {
+            hasMoreOmitted: true,
+            rootId: rootMsg.id
+          })
+        }
+        return valid.slice(0, effLimit)
+      }
+      return valid.slice(0, effLimit)
+    }
+
     const q = new URLSearchParams({
       container_id_type: thread ? 'thread' : 'chat',
       container_id: thread ? m.thread! : m.room,
@@ -1346,35 +1511,41 @@ export class Feishu implements Transport {
     const rows: Msg[] = []
     for (let p = 0; p < 10; p++) {
       guard()
+      if (Date.now() > deadline) break
       const { data } = await this.request('im/v1/messages?' + q)
-      for (const x of data.items || []) {
-        if (
-          !this.inScope(x, m) ||
-          x.chat_id !== m.room ||
-          (thread && x.thread_id !== m.thread) ||
-          (!thread && x.thread_id && x.root_id)
-        )
-          continue
-        const msg = parseMessage(x, this.self, this.app)
-        if (!msg.own && !msg.removed && msg.id !== m.id && msg.time < m.time && msg.time >= after)
-          rows.push(msg)
+      for (const x of data?.items || []) {
+        const msg = acceptRow(x, after)
+        if (msg) rows.push(msg)
       }
-      if (rows.length >= limit || !data.has_more || !data.page_token) break
+      if (rows.length >= effLimit || !data?.has_more || !data?.page_token) break
       q.set('page_token', data.page_token)
     }
-    return rows.slice(0, limit)
+    return rows.slice(0, effLimit)
   }
-  async file(id: string, r: Resource) {
+  private async downloadResource(
+    msgId: string,
+    r: Resource
+  ): Promise<{ ok: true; data: Buffer } | { ok: false; retryable: boolean }> {
     const res = await this.fetcher(
-      api + 'im/v1/messages/' + enc(id) + '/resources/' + enc(r.key) + '?type=' + r.kind,
+      api + 'im/v1/messages/' + enc(msgId) + '/resources/' + enc(r.key) + '?type=' + r.kind,
       {
         headers: { Authorization: 'Bearer ' + (await this.token()) },
         redirect: 'error',
         signal: AbortSignal.timeout(20000)
       }
     )
+    if (!res.ok) {
+      let code: number | undefined
+      try {
+        const text = await res.text()
+        const parsed = JSON.parse(text)
+        if (typeof parsed?.code === 'number') code = parsed.code
+      } catch {}
+      const retryable = res.status === 400 || res.status === 404 || code === 234003
+      return { ok: false, retryable }
+    }
     requireThat(
-      res.ok && res.body && Number(res.headers.get('content-length') || 0) <= maxBytes,
+      res.body && Number(res.headers.get('content-length') || 0) <= maxBytes,
       '附件不可用或超过 12 MB'
     )
     const reader = res.body.getReader(),
@@ -1391,6 +1562,25 @@ export class Feishu implements Transport {
     } finally {
       await reader.cancel().catch(() => {})
     }
-    return Buffer.concat(parts)
+    const buf = Buffer.concat(parts)
+    const ct = (res.headers.get('content-type') || '').toLowerCase()
+    if ((ct.includes('application/json') || r.kind === 'image') && buf.length < 4096) {
+      try {
+        const parsed = JSON.parse(buf.toString('utf8'))
+        if (parsed && parsed.code === 234003 && typeof parsed.msg === 'string') {
+          return { ok: false, retryable: true }
+        }
+      } catch {}
+    }
+    return { ok: true, data: buf }
+  }
+  async file(id: string, r: Resource, fallbackId?: string) {
+    const primary = await this.downloadResource(id, r)
+    if (primary.ok) return primary.data
+    if (primary.retryable && fallbackId && fallbackId !== id) {
+      const secondary = await this.downloadResource(fallbackId, r)
+      if (secondary.ok) return secondary.data
+    }
+    throw new Issue('附件不可用或超过 12 MB')
   }
 }

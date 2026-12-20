@@ -66,7 +66,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.7/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.8/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -99,7 +99,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.7', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.8', { recursive: true })
   const url = await ready
   page = (await command('tab', 'create', '--url', url + '/')).browserPageId
   assert(page)
@@ -169,6 +169,15 @@ try {
     true,
     'Member picker must be hidden unless 仅限指定人员 is selected'
   )
+  // Verify 私聊会话模式 dropdown defaults to reuse and exposes the exact 2 options without clipping
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#dmSessionMode")?.value === "reuse" && Array.from(document.querySelectorAll("#dmSessionMode option")).map(o => o.textContent.trim()).join("|") === "连续复用同一会话（发 /new 开新会话）|按每条私聊独立建会话（话题隔离）"'
+    ),
+    true,
+    '私聊会话模式 dropdown must default to reuse and expose exact 2 options'
+  )
+  await assertNotClipped('#dmSessionMode')
   // Verify 群内待确认卡片 has all 3 options
   assert.equal(
     await evaluate(
@@ -195,6 +204,8 @@ try {
   await wait('同事小林')
   await assertNotClipped('#member-feedback')
   await assertNotClipped('.setting-sub .check-grid')
+  await select('#dmSessionMode', 'topic')
+  await assertNotClipped('#dmSessionMode')
   await select('#groupConfirmMode', 'owner_dm')
   await size(582, 860)
   await theme('dark')
@@ -386,6 +397,7 @@ try {
   await shot('12d-editor-watch-1080-dark', '读取成员与机器人')
   await size(390, 820)
   await theme('dark')
+  await assertNotClipped('#dmSessionMode')
   await assertNotClipped('details.watch-advanced')
   await shot('12e-editor-watch-390-dark', '群消息监听（免@监听）')
 
@@ -410,6 +422,7 @@ try {
   await wait('已保存「云帆助手」')
   await command('reload')
   await wait('复用固定会话')
+  await wait('私聊话题隔离')
   await wait('私发主人确认')
   await wait('免@监听 1 条')
   console.log('PASS Bot 编辑页 3 种回复样式预览 + 允许人员范围/群内待确认卡片三选一 + 群消息监听复选框勾选保存与重载')

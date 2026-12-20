@@ -1,5 +1,6 @@
 import type {
   AutoWatchRule,
+  DmSessionMode,
   Feature,
   GroupConfirmMode,
   MemberAccessMode,
@@ -58,6 +59,26 @@ const TOPIC_POLICIES = [
     desc: '新话题直接续写指定的已有 Orca 会话（含 Home 当前主会话），持续共享上下文并命中 Prompt Cache。'
   }
 ] as const
+
+const DM_SESSION_MODES: readonly {
+  id: DmSessionMode
+  label: string
+  desc: string
+}[] = [
+  {
+    id: 'reuse',
+    label: '连续复用同一会话（发 /new 开新会话）',
+    desc: '同一私聊默认连续复用独立 Orca 会话，发 /new 可随时新开上下文'
+  },
+  {
+    id: 'topic',
+    label: '按每条私聊独立建会话（话题隔离）',
+    desc: '每条私聊顶层消息独立创建新会话，不同话题上下文互不干扰'
+  }
+] as const
+
+const resolveDmSessionMode = (f: Feature): DmSessionMode =>
+  f.dmSessionMode === 'topic' ? 'topic' : 'reuse'
 
 const MEMBER_ACCESS_MODES: readonly {
   id: MemberAccessMode
@@ -512,7 +533,7 @@ function botSummary(f: Feature) {
     : !f.groups.length
       ? '全部群'
       : `已选 ${f.groups.length} 群`
-  const dmText = f.dm ? '可私聊' : '禁私聊'
+  const dmText = !f.dm ? '禁私聊' : resolveDmSessionMode(f) === 'topic' ? '私聊话题隔离' : '可私聊'
   const activeWatch = (f.autoWatch || []).filter((r) => r.enabled).length
   const parts = [f.mode, policyText, whoText]
   if (confirmShort) parts.push(confirmShort)
@@ -822,10 +843,13 @@ function editorView(f: Feature) {
   const confirmModeInfo =
     GROUP_CONFIRM_MODES.find((m) => m.id === confirmMode) || GROUP_CONFIRM_MODES[0]
   const selectedRoom = resolveMemberRoom(f)
+  const dmSessionMode = resolveDmSessionMode(f)
+  const dmSessionInfo =
+    DM_SESSION_MODES.find((m) => m.id === dmSessionMode) || DM_SESSION_MODES[0]
   const dmDesc =
     memberMode === 'selected'
-      ? '允许已配对主人及指定人员在飞书私聊直接提问，结果回复在原私聊话题'
-      : '仅允许已配对主人在飞书私聊直接提问，结果回复在原私聊话题'
+      ? '允许已配对主人及指定人员在飞书私聊直接提问'
+      : '仅允许已配对主人在飞书私聊直接提问'
   const groupsDesc =
     botGroupScopeMode === 'all' && !f.groups.length
       ? '全部已加入群'
@@ -948,6 +972,23 @@ function editorView(f: Feature) {
               </div>
             </div>
             <div class="setting-ctrl">${switchEl(f.dm, 'data-f="dm"', false, '允许私聊')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-lead">
+              <span class="row-ico">${ICONS.clock}</span>
+              <div class="setting-copy">
+                <strong>私聊会话模式</strong>
+                <small>${e(dmSessionInfo.desc)}</small>
+              </div>
+            </div>
+            <div class="setting-ctrl">
+              <select id="dmSessionMode" class="wide-select" aria-label="私聊会话模式">
+                ${DM_SESSION_MODES.map((m) => option(m.id, m.label, dmSessionMode)).join('')}
+              </select>
+            </div>
           </div>
         </div>
 
@@ -1788,6 +1829,13 @@ async function change(el: HTMLInputElement) {
       }
       render()
       return
+    case 'dmSessionMode':
+      if (feat && DM_SESSION_MODES.some((m) => m.id === v)) {
+        feat.dmSessionMode = v as DmSessionMode
+        mark()
+        render()
+      }
+      return
     case 'memberAccessMode':
       if (feat && MEMBER_ACCESS_MODES.some((m) => m.id === v)) {
         feat.memberAccessMode = v as MemberAccessMode
@@ -2116,6 +2164,7 @@ async function act(a: string, v: string, ruleRef = '') {
         enabled: true,
         public: true,
         dm: true,
+        dmSessionMode: 'reuse',
         groupAt: true,
         memberAccessMode: 'owner_and_group_members',
         groupConfirmMode: 'group_owner_and_requester',

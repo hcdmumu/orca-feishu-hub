@@ -16,11 +16,14 @@ import {
 import {
   allowed,
   diagnoseAccessDenial,
+  dmReuseSlot,
+  effectiveDmSessionMode,
   effectiveGroupConfirmMode,
   findTopic,
   hash,
   Issue,
   log,
+  normalize,
   permitted,
   reason,
   ref,
@@ -48,6 +51,7 @@ import {
   extractTaskSummary,
   formatSessionTitle,
   isAsyncWakePrompt,
+  isChatGoneError,
   isFeishuPrompt,
   isFinishedChatState,
   LostReceipt,
@@ -58,8 +62,18 @@ import {
   type BotPort,
   type ChatEntry
 } from './orca'
-import { FeishuApiError, type Delivery, type Transport } from './feishu'
-import { decode, statusCard, summaryFromMarkdown, ticketCard, type Card } from './cards'
+import { FeishuApiError, type Attachment, type Delivery, type Transport } from './feishu'
+import {
+  buildOverflowPreviewMarkdown,
+  cardByteLength,
+  decode,
+  MAX_CARD_BYTES,
+  overflowPreviewCard,
+  statusCard,
+  summaryFromMarkdown,
+  ticketCard,
+  type Card
+} from './cards'
 
 const minute = 60000
 const ACTIVE_WINDOW_MS = 30 * minute
@@ -71,6 +85,100 @@ const AUTO_WATCH_POLL_OVERLAP_SEC = 5
 const AUTO_WATCH_POLL_BACKOFF_BASE_MS = 30000
 const AUTO_WATCH_POLL_BACKOFF_MAX_MS = 60000
 const AUTO_WATCH_POLL_SEEN_TTL_MS = 5 * minute
+const MAX_AMBIENT_PER_TOPIC = 20
+const MAX_AMBIENT_TOPICS = 200
+const AMBIENT_TTL_MS = 24 * 60 * minute
+
+class AmbientBuffer {
+  private buckets = new Map<string, { updatedAt: number; items: Msg[] }>()
+  private key(botId: string, threadId: string) {
+    return `${botId}::${threadId}`
+  }
+  push(botId: string, threadId: string, m: Incoming, now: number) {
+    if (!botId || !threadId || !m.id || (!m.text.trim() && !m.files.length)) return
+    this.prune(now)
+    const k = this.key(botId, threadId)
+    const existing = this.buckets.get(k)
+    const items = existing ? existing.items : []
+    if (existing) this.buckets.delete(k)
+    if (!items.some((x) => x.id === m.id)) {
+      items.push({
+        id: m.id,
+        time: m.time,
+        root: m.root,
+        parent: m.parent,
+        thread: m.thread,
+        text: m.text.slice(0, 1600),
+        files: [],
+        senderId: m.senderId || m.actor,
+        senderName: m.senderName,
+        senderType: m.senderType || 'user'
+      })
+      if (items.length > MAX_AMBIENT_PER_TOPIC) {
+        items.splice(0, items.length - MAX_AMBIENT_PER_TOPIC)
+      }
+    }
+    this.buckets.set(k, { updatedAt: now, items })
+    while (this.buckets.size > MAX_AMBIENT_TOPICS) {
+      const oldest = this.buckets.keys().next().value
+      if (!oldest) break
+      this.buckets.delete(oldest)
+    }
+  }
+  peek(botId: string, threadId: string, now: number): Msg[] {
+    if (!botId || !threadId) return []
+    const k = this.key(botId, threadId)
+    const entry = this.buckets.get(k)
+    if (!entry) return []
+    if (now - entry.updatedAt > AMBIENT_TTL_MS) {
+      this.buckets.delete(k)
+      return []
+    }
+    this.buckets.delete(k)
+    this.buckets.set(k, { updatedAt: entry.updatedAt, items: entry.items })
+    return [...entry.items]
+  }
+  consume(botId: string, threadId: string, ids: readonly string[]) {
+    if (!botId || !threadId || !ids.length) return
+    const k = this.key(botId, threadId)
+    const entry = this.buckets.get(k)
+    if (!entry) return
+    const drop = new Set(ids)
+    const kept = entry.items.filter((x) => !drop.has(x.id))
+    if (kept.length) this.buckets.set(k, { updatedAt: entry.updatedAt, items: kept })
+    else this.buckets.delete(k)
+  }
+  clear() {
+    this.buckets.clear()
+  }
+  private prune(now: number) {
+    for (const [k, entry] of this.buckets) {
+      if (now - entry.updatedAt > AMBIENT_TTL_MS) this.buckets.delete(k)
+    }
+  }
+}
+
+function chunkText(answer: string, size = 3000): string[] {
+  return Array.from(answer).reduce<string[]>((a, v, n) => {
+    if (n % size === 0) a.push('')
+    a[a.length - 1] += v
+    return a
+  }, [])
+}
+
+function resetTopicForChatRebuild(s: State, topicKey: string) {
+  const topic = s.topics[topicKey]
+  if (!topic) return
+  delete topic.chat
+  delete topic.lastHandledCreateTime
+  delete topic.lastSeenAtMs
+  delete topic.lastSeenMessageId
+  delete topic.syncedRulesHash
+  delete topic.syncedChatId
+  topic.cursor = 0
+  topic.seen = []
+  log(s, '原 Orca 会话已不存在，已自动重建独立会话并补拉话题历史')
+}
 
 type AutoWatchPollRoomState = {
   watchStartedAtMs: number
@@ -113,8 +221,14 @@ export function formatAutoWatchLog(params: {
   return parts.join(' ')
 }
 const cards = (s: State, j: Job) => Object.values(s.cards).filter((c) => c.job === j.id)
-function claim(s: State, m: Incoming, chosen?: string, id = uid() as string) {
-  const r = route(s, m, chosen)
+function claim(
+  s: State,
+  m: Incoming,
+  chosen?: string,
+  id = uid() as string,
+  opts?: { forceNewDmTopic?: boolean }
+) {
+  const r = route(s, m, chosen, opts)
   if (r.stop) return { stop: r.stop, hint: r.hint }
   const j: Job = { id, input: m, topic: '', start: Date.now(), stage: 'queued' }
   if (r.choices) {
@@ -134,15 +248,17 @@ function claim(s: State, m: Incoming, chosen?: string, id = uid() as string) {
   const f = r.feature!,
     p = r.policy!,
     root = m.root || m.id
-  const key = r.topic || ref(m, root)
+  const dmReuse = m.dm && effectiveDmSessionMode(f) === 'reuse' && (p.kind === 'new' || p.kind === 'seed')
+  const key = r.topic || (opts?.forceNewDmTopic ? ref(m, m.id) : ref(m, root))
   if (!s.topics[key]) {
     const t: Topic = {
       root,
       key: f.key,
       bot: f.bot,
       room: m.room,
-      thread: m.thread,
+      thread: dmReuse ? undefined : m.thread,
       dm: m.dm,
+      ...(dmReuse ? { dmReuse: true } : {}),
       person: m.actor,
       strategy: p.kind,
       version: p.kind === 'seed' ? p.version : s.revision,
@@ -185,13 +301,18 @@ function claim(s: State, m: Incoming, chosen?: string, id = uid() as string) {
   }
   j.topic = key
   const t = s.topics[key]
-  requireThat(!m.thread || !t.thread || t.thread === m.thread, '实际话题与已绑定话题不一致')
-  t.thread ||= m.thread
+  if (dmReuse) {
+    t.dmReuse = true
+    s.dmSessions = { ...(s.dmSessions || {}), [dmReuseSlot(f.key, m.room, m.actor)]: key }
+  } else {
+    requireThat(!m.thread || !t.thread || t.thread === m.thread, '实际话题与已绑定话题不一致')
+    t.thread ||= m.thread
+  }
   t.lastInputId = m.id
   t.lastActiveAt = Date.now()
   t.jobTags = [...new Set([...(t.jobTags || []), marker(id)])].slice(-20)
   delete t.desktopInterruptedAt
-  for (const a of [t.root, m.id, m.thread].filter(Boolean)) s.refs[ref(m, a!)] = key
+  for (const a of [t.root, m.id, ...(dmReuse ? [] : [m.thread])].filter(Boolean)) s.refs[ref(m, a!)] = key
   s.jobs[id] = j
   return { id }
 }
@@ -329,6 +450,8 @@ const finish = (j: Job) => {
   delete j.present
   delete j.latestMessageId
   delete j.latestAtMs
+  delete j.historyFailed
+  delete j.ambientIds
   delete j.rulesHash
   delete j.interimHash
   delete j.activityAt
@@ -357,6 +480,7 @@ export class Engine {
   private autoWatchPollRooms = new Map<string, AutoWatchPollRoomState>()
   private polledMessageIds = new Map<string, number>()
   private denyNoticeUntil = new Map<string, number>()
+  private ambientBuffer = new AmbientBuffer()
   constructor(
     readonly db: Store,
     readonly bot: BotPort,
@@ -400,6 +524,7 @@ export class Engine {
     this.debounceBuckets.clear()
     this.autoWatchPollRooms.clear()
     this.polledMessageIds.clear()
+    this.ambientBuffer.clear()
   }
   private assert(j: Job, actor?: string) {
     const t = this.s.topics[j.topic]
@@ -595,21 +720,29 @@ export class Engine {
         try {
           existingTopic = findTopic(this.s, m)
         } catch {}
-        const explicit = m.dm || m.at || Boolean(existingTopic && this.s.topics[existingTopic])
+        const bound = existingTopic ? this.s.topics[existingTopic] : undefined
+        const boundFeat = bound
+          ? this.s.rules.features.find((f) => f.key === bound.key)
+          : undefined
+        // Unauthorized regular member speaking WITHOUT @Bot inside a bound group topic:
+        // stay silent (no denial) and buffer as untrusted ambient context for the next authorized turn.
+        if (!m.dm && !m.at && bound && boundFeat?.enabled) {
+          this.ambientBuffer.push(bound.bot, bound.thread || bound.root || existingTopic, m, now)
+          return undefined
+        }
+        const explicit = m.dm || m.at || Boolean(bound)
         if (explicit) {
-          const bound = existingTopic ? this.s.topics[existingTopic] : undefined
           const denial = bound
             ? (() => {
-                const bf = this.s.rules.features.find((f) => f.key === bound.key)
-                if (!bf)
+                if (!boundFeat)
                   return {
                     code: 'topic_removed:' + bound.key,
                     message: '⚠️ 暂时无法处理：该话题对应的 Bot 绑定已移除，请另开新话题。'
                   }
-                if (!bf.enabled)
+                if (!boundFeat.enabled)
                   return {
                     code: 'topic_disabled:' + bound.key,
-                    message: `⚠️ 暂时无法处理：该话题对应的 Bot「${bf.name}」已暂停。`
+                    message: `⚠️ 暂时无法处理：该话题对应的 Bot「${boundFeat.name}」已暂停。`
                   }
                 return diagnoseAccessDenial(this.s, m)
               })()
@@ -625,6 +758,18 @@ export class Engine {
         if (this.closing || !identity(s, m) || !allowed(s, m)) return
         const existing = findTopic(s, m)
         if (!m.dm && !m.at && !existing) return { tryAutoWatch: true as const }
+        const existingBound = existing ? s.topics[existing] : undefined
+        if (!m.dm && !m.at && existingBound && !permitted(s, existingBound, m)) {
+          const bf = s.rules.features.find((f) => f.key === existingBound.key)
+          if (bf?.enabled) {
+            return {
+              ambientBound: {
+                bot: existingBound.bot,
+                threadId: existingBound.thread || existingBound.root || existing
+              }
+            }
+          }
+        }
         if (!this.mark(s, m, m.id)) return
         s.checks.event = s.checks[eventKey(m)] = Date.now()
         if (m.actor === s.identity.owner && m.text === '/测试按钮') {
@@ -644,6 +789,42 @@ export class Engine {
                 : '请另开话题，用 /别名 选择 Orca Bot。'
           }
         }
+        // DM /new command: clear/rotate active DM reuse session (pure /new) or start fresh session immediately (/new <text>).
+        const hasNewAlias = s.rules.features.some((f) => normalize(f.alias) === 'new')
+        const dmNewMatch =
+          m.dm && !hasNewAlias ? m.text.trim().match(/^\/new(?:\s+([\s\S]*))?$/i) : null
+        if (dmNewMatch) {
+          const dmFeatures = s.rules.features.filter((f) => allowed(s, m, f))
+          const rest = (dmNewMatch[1] || '').trim()
+          if (!rest) {
+            let cleared = false
+            const anyReuse = dmFeatures.some((f) => effectiveDmSessionMode(f) === 'reuse')
+            if (s.dmSessions) {
+              for (const f of dmFeatures) {
+                const slot = dmReuseSlot(f.key, m.room, m.actor)
+                if (s.dmSessions[slot]) {
+                  delete s.dmSessions[slot]
+                  cleared = true
+                }
+              }
+            }
+            return {
+              hint: true,
+              stop: anyReuse
+                ? '已开启新会话，下一条消息将在全新上下文中开始。'
+                : cleared
+                  ? '已重置私聊会话。'
+                  : '当前为话题隔离模式，每条新私聊已自动开启独立会话。'
+            }
+          }
+          if (s.dmSessions) {
+            for (const f of dmFeatures) {
+              delete s.dmSessions[dmReuseSlot(f.key, m.room, m.actor)]
+            }
+          }
+          const nextMsg: Incoming = { ...m, text: rest }
+          return claim(s, nextMsg, undefined, undefined, { forceNewDmTopic: true })
+        }
         if (
           Object.values(s.jobs).some(
             (j) =>
@@ -661,6 +842,10 @@ export class Engine {
       return
     }
     if (!result) return
+    if ('ambientBound' in result && result.ambientBound) {
+      this.ambientBuffer.push(result.ambientBound.bot, result.ambientBound.threadId, m, now)
+      return undefined
+    }
     if ('tryAutoWatch' in result) {
       return this.handleAutoWatchCandidate(m)
     }
@@ -1150,7 +1335,7 @@ export class Engine {
       identity(s, x) &&
       (c.type === 'ask' ? askAllowed : allowed(s, x) && m.actor === x.actor) &&
       c.expires > this.clock() &&
-      (!x.thread || x.thread === (t?.thread || m.thread))
+      (!x.thread || x.thread === m.thread || (!t?.dmReuse && x.thread === t?.thread))
     )
   }
   async submit(x: Click) {
@@ -1428,22 +1613,8 @@ export class Engine {
       if (j.stage === 'queued' || j.stage === 'recovering') {
         let prompt = j.replay?.text
         let subject = j.replay?.subject
-        if (!prompt) {
-          if (t.chat) {
-            await this.bot.verify(t.bot, t.chat)
-            if (t.strategy === 'branch' && !t.cursor) {
-              requireThat(t.source && t.anchor, '缺少可核实的分支来源')
-              await this.bot.verifyBranch(t.bot, t.source, t.anchor, t.chat)
-            }
-          } else {
-            requireThat(
-              (await this.bot.bots()).some((b) => b.id === t.bot),
-              'Bot 已暂停，未读取资料'
-            )
-          }
-          if (!j.progress) await this.progress(j, t, '正在处理…')
-          j = this.s.jobs[id]
-          t = this.s.topics[j.topic]
+        let chatRebuilt = false
+        const buildContextForJob = async (ignoreWatermark: boolean) => {
           const sender = await this.resolveSenderName(j.input)
           const rulesInfo = this.rulesProvider()
           const targetChatId = t.chat || ''
@@ -1451,7 +1622,11 @@ export class Engine {
             ? this.s.chatRules?.[targetChatId] ||
               (t.syncedChatId === targetChatId ? t.syncedRulesHash : undefined)
             : undefined
-          const rulesSynced = Boolean(targetChatId && syncedHash === rulesInfo.hash)
+          const rulesSynced = Boolean(!ignoreWatermark && targetChatId && syncedHash === rulesInfo.hash)
+          const ambientThreadId = t.thread || t.root || j.topic
+          const ambientMessages = !t.dm
+            ? this.ambientBuffer.peek(t.bot, ambientThreadId, this.clock())
+            : undefined
           const data = await context(
             this.io,
             t,
@@ -1464,7 +1639,9 @@ export class Engine {
               rulesSynced,
               rules: rulesInfo,
               currentSpeaker: sender,
-              resolveSpeaker: (msg) => this.resolveMsgSpeaker(j.input, msg)
+              resolveSpeaker: (msg) => this.resolveMsgSpeaker(j.input, msg),
+              ignoreWatermark,
+              ambientMessages
             }
           )
           this.assert(j)
@@ -1474,6 +1651,8 @@ export class Engine {
             a.present = data.ids
             a.latestMessageId = data.latestMessageId
             a.latestAtMs = data.latestAtMs
+            a.historyFailed = data.historyFailed
+            a.ambientIds = data.ambientIds
             a.rulesHash = data.rulesHash
             a.before = data.before
             a.sourceCount = data.ids.length - 1
@@ -1483,15 +1662,50 @@ export class Engine {
             if (a.sourceCount) s.checks.history = Date.now()
           })
           this.assert(j)
-          prompt = data.prompt
-          if (!t.chat && !subject) {
+          let nextSubject = subject
+          if (!t.chat && !nextSubject) {
             const summary = extractTaskSummary({
               text: data.userText,
               quotedText: data.quotedText,
               files: data.userFiles
             })
-            subject = formatSessionTitle(sender, j.start, summary)
+            nextSubject = formatSessionTitle(sender, j.start, summary)
           }
+          return { prompt: data.prompt, subject: nextSubject }
+        }
+        if (!prompt) {
+          if (t.chat) {
+            try {
+              await this.bot.verify(t.bot, t.chat)
+              if (t.strategy === 'branch' && !t.cursor) {
+                requireThat(t.source && t.anchor, '缺少可核实的分支来源')
+                await this.bot.verifyBranch(t.bot, t.source, t.anchor, t.chat)
+              }
+            } catch (e) {
+              if ((t.strategy === 'new' || t.strategy === 'seed') && isChatGoneError(e)) {
+                requireThat(
+                  (await this.bot.bots()).some((b) => b.id === t.bot),
+                  'Bot 已暂停，未读取资料'
+                )
+                await this.db.edit((s) => resetTopicForChatRebuild(s, j.topic))
+                t = this.s.topics[j.topic]
+                chatRebuilt = true
+              } else {
+                throw e
+              }
+            }
+          } else {
+            requireThat(
+              (await this.bot.bots()).some((b) => b.id === t.bot),
+              'Bot 已暂停，未读取资料'
+            )
+          }
+          if (!j.progress) await this.progress(j, t, '正在处理…')
+          j = this.s.jobs[id]
+          t = this.s.topics[j.topic]
+          const built = await buildContextForJob(chatRebuilt)
+          prompt = built.prompt
+          subject = built.subject
         }
         if (!t.chat && !subject) {
           const sender = await this.resolveSenderName(j.input)
@@ -1517,7 +1731,34 @@ export class Engine {
             subject
           )
         } catch (e) {
-          if (e instanceof LostReceipt && !j.replay) {
+          if (
+            t.chat &&
+            !j.replay &&
+            (t.strategy === 'new' || t.strategy === 'seed') &&
+            isChatGoneError(e)
+          ) {
+            requireThat(
+              (await this.bot.bots()).some((b) => b.id === t.bot),
+              'Bot 已暂停，未读取资料'
+            )
+            await this.db.edit((s) => resetTopicForChatRebuild(s, j.topic))
+            j = this.s.jobs[id]
+            t = this.s.topics[j.topic]
+            const rebuilt = await buildContextForJob(true)
+            prompt = rebuilt.prompt
+            subject = rebuilt.subject
+            rec = await this.bot.start(
+              t.bot,
+              undefined,
+              prompt,
+              id,
+              () => {
+                this.assert(j)
+              },
+              undefined,
+              subject
+            )
+          } else if (e instanceof LostReceipt && !j.replay) {
             await this.db.edit((s) => {
               const a = s.jobs[id]
               a.replay = { key: e.key, terminal: e.terminal, text: prompt!, subject }
@@ -1525,9 +1766,12 @@ export class Engine {
               a.retry = Date.now() + 3000
             })
             return
+          } else {
+            throw e
           }
-          throw e
         }
+        const acceptedAmbientIds = this.s.jobs[id]?.ambientIds || []
+        const ambientThreadId = t.thread || t.root || j.topic
         await this.db.edit((s) => {
           const a = s.jobs[id],
             topic = s.topics[j.topic],
@@ -1557,6 +1801,15 @@ export class Engine {
           topic.syncedRulesHash = appliedRulesHash
           topic.syncedChatId = rec.chat
           s.chatRules = { ...(s.chatRules || {}), [rec.chat]: appliedRulesHash }
+          if (!a.historyFailed) {
+            const nextWm = Math.max(
+              Number(topic.lastHandledCreateTime || 0) || 0,
+              a.latestAtMs || a.input.time
+            )
+            if (Number.isFinite(nextWm) && nextWm > 0) {
+              topic.lastHandledCreateTime = String(nextWm)
+            }
+          }
           a.request = rec.request
           a.stage = 'verifying'
           a.input.text = ''
@@ -1564,7 +1817,11 @@ export class Engine {
           delete a.policy
           delete a.replay
           delete a.retry
+          delete a.ambientIds
         })
+        if (acceptedAmbientIds.length) {
+          this.ambientBuffer.consume(t.bot, ambientThreadId, acceptedAmbientIds)
+        }
         j = this.s.jobs[id]
         t = this.s.topics[j.topic]
       }
@@ -1836,6 +2093,157 @@ export class Engine {
     }
     return isOwner ? '本人' : '飞书成员'
   }
+  private async deliverPayload(params: {
+    f: Feature
+    t: Topic
+    input: Incoming
+    answer: string
+    cardStatus: string
+    cardJob: Job
+    allowStream: boolean
+    allowProgressPatch: boolean
+    startPart?: number
+    keyFor: (step: string) => string
+    checkGuard: () => boolean
+    onStep: (delivery: Delivery | undefined, partIndex: number, totalParts: number) => Promise<void>
+  }) {
+    const {
+      f,
+      t,
+      input,
+      answer,
+      cardStatus,
+      cardJob,
+      allowStream,
+      allowProgressPatch,
+      startPart = 0,
+      keyFor,
+      checkGuard,
+      onStep
+    } = params
+    const fullCard = statusCard(f, t, cardJob, cardStatus, answer)
+    const cardBytes = cardByteLength(fullCard)
+
+    // 1. Over 24 KB card payload -> upload full Markdown as reply.md + concise summary preview card + file message.
+    if (cardBytes > MAX_CARD_BYTES && startPart === 0) {
+      let uploaded: Attachment | undefined
+      if (this.io.upload) {
+        try {
+          if (!checkGuard()) return
+          uploaded = await this.io.upload(Buffer.from(answer, 'utf8'), '.md', false, 'reply.md')
+        } catch {
+          uploaded = undefined
+        }
+      }
+      if (uploaded) {
+        const previewCard = overflowPreviewCard(f, t, cardJob, cardStatus, answer, 'reply.md')
+        const previewMd = buildOverflowPreviewMarkdown(answer, 'reply.md')
+        if (!checkGuard()) return
+        let previewDelivery: Delivery | undefined
+        try {
+          if (
+            allowStream &&
+            cardJob.progress &&
+            cardJob.stream &&
+            !cardJob.stream.failed &&
+            (cardJob.stream.closed || (await this.streamText(cardJob, previewMd, true)))
+          ) {
+            // Stream closed with preview markdown.
+          } else if (allowProgressPatch && cardJob.progress) {
+            await this.io.patch(cardJob.progress, previewCard)
+          } else {
+            previewDelivery = await this.io.reply(input, previewCard, keyFor('overflow_preview'))
+          }
+        } catch (e) {
+          if (!(e instanceof Issue) || !e.message.startsWith('飞书接口未通过')) throw e
+          if (!checkGuard()) return
+          previewDelivery = await this.io.reply(input, previewMd, keyFor('overflow_preview'))
+        }
+        await onStep(previewDelivery, 0, 2)
+        if (!checkGuard()) return
+        const fileDelivery = await this.io.reply(input, uploaded, keyFor('overflow_file'))
+        await onStep(fileDelivery, 1, 2)
+        return
+      }
+      await this.db
+        .edit((s) => log(s, '超长回复附件上传失败或不可用，已自动改用分段投递'))
+        .catch(() => {})
+    }
+
+    // 2. Within 24 KB -> single complete card or message without needless splitting.
+    let cardRejected = false
+    if (cardBytes <= MAX_CARD_BYTES && startPart === 0) {
+      if (!checkGuard()) return
+      let delivery: Delivery | undefined
+      if (
+        allowStream &&
+        cardJob.progress &&
+        cardJob.stream &&
+        !cardJob.stream.failed &&
+        (cardJob.stream.closed || (await this.streamText(cardJob, answer, true)))
+      ) {
+        await onStep(undefined, 0, 1)
+        return
+      }
+      if (f.mode === '简洁文本') {
+        delivery = await this.io.reply(input, answer, keyFor('0'))
+        await onStep(delivery, 0, 1)
+        return
+      }
+      try {
+        if (allowProgressPatch && cardJob.progress) {
+          await this.io.patch(cardJob.progress, fullCard)
+        } else {
+          delivery = await this.io.reply(input, fullCard, keyFor('0'))
+        }
+        await onStep(delivery, 0, 1)
+        return
+      } catch (e) {
+        if (!(e instanceof Issue) || !e.message.startsWith('飞书接口未通过')) throw e
+        cardRejected = true
+      }
+    }
+
+    // 3. Safe chunked fallback (upload failed for >24 KB, card API rejected, or resuming mid-chunk retry).
+    const parts = chunkText(answer, 3000)
+    for (let i = startPart; i < parts.length; i++) {
+      if (!checkGuard()) return
+      const text = parts[i]
+      const key = keyFor(String(i))
+      let delivery: Delivery | undefined
+      try {
+        if (
+          !i &&
+          !cardRejected &&
+          allowStream &&
+          cardJob.progress &&
+          cardJob.stream &&
+          !cardJob.stream.failed &&
+          (cardJob.stream.closed || (await this.streamText(cardJob, text, true)))
+        ) {
+          // Confirmed stream carries chunk 0.
+        } else if (f.mode === '简洁文本' || i > 0 || cardRejected) {
+          delivery = await this.io.reply(input, text, key)
+        } else if (allowProgressPatch && cardJob.progress) {
+          await this.io.patch(cardJob.progress, statusCard(f, t, cardJob, cardStatus, text))
+        } else {
+          delivery = await this.io.reply(input, statusCard(f, t, cardJob, cardStatus, text), key)
+        }
+      } catch (e) {
+        if (
+          i ||
+          f.mode === '简洁文本' ||
+          !(e instanceof Issue) ||
+          !e.message.startsWith('飞书接口未通过')
+        )
+          throw e
+        if (!checkGuard()) return
+        cardRejected = true
+        delivery = await this.io.reply(input, text, key)
+      }
+      await onStep(delivery, i, parts.length)
+    }
+  }
   private async deliverInterim(
     j: Job,
     t: Topic,
@@ -1885,70 +2293,54 @@ export class Engine {
       })
       return
     }
-    const parts = Array.from(cleanAnswer).reduce<string[]>((a, v, n) => {
-      if (n % 3000 === 0) a.push('')
-      a[a.length - 1] += v
-      return a
-    }, [])
     const cardStatus = shouldRedirectNeedsYouToOwnerDm(this.s, t) ? '已完成' : '等待确认'
     const baseKey = 'interim_' + ansHash.slice(0, 8)
-    for (let i = 0; i < parts.length; i++) {
-      this.assert(j)
-      const text = parts[i]
-      const key = sendingKey(j, i === 0 ? baseKey : `${baseKey}_${i}`)
-      let delivery: Delivery | undefined
-      try {
-        if (!i && j.progress && j.stream && !j.stream.failed && !j.stream.closed) {
-          const ok = await this.streamText(j, text, true)
-          if (!ok) delivery = await this.io.reply(j.input, text, key)
-        } else if (f.mode === '简洁文本' || i > 0) {
-          delivery = await this.io.reply(j.input, text, key)
-        } else if (j.progress) {
-          await this.io.patch(j.progress, statusCard(f, t, j, cardStatus, text))
-        } else {
-          delivery = await this.io.reply(j.input, statusCard(f, t, j, cardStatus, text), key)
-        }
-      } catch (e) {
-        if (
-          i ||
-          f.mode === '简洁文本' ||
-          !(e instanceof Issue) ||
-          !e.message.startsWith('飞书接口未通过')
-        )
-          throw e
+    await this.deliverPayload({
+      f,
+      t,
+      input: j.input,
+      answer: cleanAnswer,
+      cardStatus,
+      cardJob: j,
+      allowStream: true,
+      allowProgressPatch: true,
+      keyFor: (step) => sendingKey(j, step === '0' ? baseKey : `${baseKey}_${step}`),
+      checkGuard: () => {
         this.assert(j)
-        delivery = await this.io.reply(j.input, text, key)
-      }
-      await this.db.edit((s) => {
-        const a = s.jobs[j.id]
-        if (delivery) alias(s, a, delivery)
-        if (i === parts.length - 1) {
-          const topic = s.topics[j.topic]
-          a.interimHash = ansHash
-          delete a.progress
-          delete a.stream
-          const now = this.clock()
-          s.checks.delivered = now
-          if (topic) {
-            topic.lastDeliveredAt = now
-            topic.lastActiveAt = now
-            topic.lastDeliveredTextHash = ansHash
-            topic.lastDeliveredTurnId = activityAt ? String(activityAt) : hash(j.id, cleanAnswer)
-            if (activityAt !== undefined)
-              topic.lastObservedActivityAt = Math.max(
-                topic.lastObservedActivityAt || 0,
-                activityAt
+        return true
+      },
+      onStep: async (delivery, partIndex, totalParts) => {
+        await this.db.edit((s) => {
+          const a = s.jobs[j.id]
+          if (delivery) alias(s, a, delivery)
+          if (partIndex === totalParts - 1) {
+            const topic = s.topics[j.topic]
+            a.interimHash = ansHash
+            delete a.progress
+            delete a.stream
+            const now = this.clock()
+            s.checks.delivered = now
+            if (topic) {
+              topic.lastDeliveredAt = now
+              topic.lastActiveAt = now
+              topic.lastDeliveredTextHash = ansHash
+              topic.lastDeliveredTurnId = activityAt ? String(activityAt) : hash(j.id, cleanAnswer)
+              if (activityAt !== undefined)
+                topic.lastObservedActivityAt = Math.max(
+                  topic.lastObservedActivityAt || 0,
+                  activityAt
+                )
+              if (saidHash) topic.lastObservedSaidHash = saidHash
+              topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(
+                -30
               )
-            if (saidHash) topic.lastObservedSaidHash = saidHash
-            topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(
-              -30
-            )
-            topic.watchActive = true
-            delete topic.desktopInterruptedAt
+              topic.watchActive = true
+              delete topic.desktopInterruptedAt
+            }
           }
-        }
-      })
-    }
+        })
+      }
+    })
   }
   private async streamText(j: Job, text: string, final: boolean) {
     const api = this.io.cardkit
@@ -2093,65 +2485,51 @@ export class Engine {
       })
       return
     }
-    const parts = Array.from(answer).reduce<string[]>((a, v, n) => {
-      if (n % 3000 === 0) a.push('')
-      a[a.length - 1] += v
-      return a
-    }, [])
-    for (let i = j.parts || 0; i < parts.length; i++) {
-      this.assert(j)
-      const text = parts[i],
-        key = sendingKey(j, 'final' + i)
-      let delivery: Delivery | undefined
-      try {
-        if (
-          !i &&
-          j.progress &&
-          j.stream &&
-          (j.stream.closed || (await this.streamText(j, text, true)))
-        ) {
-          // The confirmed stream is the final answer on the original message.
-        } else if (f.mode === '简洁文本' || i > 0) delivery = await this.io.reply(j.input, text, key)
-        else if (j.progress)
-          await this.io.patch(j.progress, statusCard(f, t, j, '已完成', text))
-        else delivery = await this.io.reply(j.input, statusCard(f, t, j, '已完成', text), key)
-      } catch (e) {
-        if (
-          i ||
-          f.mode === '简洁文本' ||
-          !(e instanceof Issue) ||
-          !e.message.startsWith('飞书接口未通过')
-        )
-          throw e
+    await this.deliverPayload({
+      f,
+      t,
+      input: j.input,
+      answer,
+      cardStatus: '已完成',
+      cardJob: j,
+      allowStream: true,
+      allowProgressPatch: true,
+      startPart: j.parts || 0,
+      keyFor: (step) => sendingKey(j, 'final' + step),
+      checkGuard: () => {
         this.assert(j)
-        delivery = await this.io.reply(j.input, text, key)
-      }
-      await this.db.edit((s) => {
-        if (delivery) alias(s, j, delivery)
-        s.jobs[j.id].parts = i + 1
-        if (i === parts.length - 1) {
-          const topic = s.topics[j.topic]
-          const actAt = s.jobs[j.id].activityAt
-          const sHash = s.jobs[j.id].saidHash
-          finish(s.jobs[j.id])
-          const now = Date.now()
-          s.checks.delivered = now
-          if (topic) {
-            const ansHash = hash(answer)
-            topic.lastDeliveredAt = now
-            topic.lastActiveAt = now
-            topic.lastDeliveredTextHash = ansHash
-            topic.lastDeliveredTurnId = actAt ? String(actAt) : hash(j.id, answer)
-            if (actAt !== undefined)
-              topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, actAt)
-            if (sHash) topic.lastObservedSaidHash = sHash
-            topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(-30)
-            topic.watchActive = true
-            delete topic.desktopInterruptedAt
+        return true
+      },
+      onStep: async (delivery, partIndex, totalParts) => {
+        await this.db.edit((s) => {
+          if (delivery) alias(s, j, delivery)
+          s.jobs[j.id].parts = partIndex + 1
+          if (partIndex === totalParts - 1) {
+            const topic = s.topics[j.topic]
+            const actAt = s.jobs[j.id].activityAt
+            const sHash = s.jobs[j.id].saidHash
+            finish(s.jobs[j.id])
+            const now = Date.now()
+            s.checks.delivered = now
+            if (topic) {
+              const ansHash = hash(answer)
+              topic.lastDeliveredAt = now
+              topic.lastActiveAt = now
+              topic.lastDeliveredTextHash = ansHash
+              topic.lastDeliveredTurnId = actAt ? String(actAt) : hash(j.id, answer)
+              if (actAt !== undefined)
+                topic.lastObservedActivityAt = Math.max(topic.lastObservedActivityAt || 0, actAt)
+              if (sHash) topic.lastObservedSaidHash = sHash
+              topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), ansHash])].slice(
+                -30
+              )
+              topic.watchActive = true
+              delete topic.desktopInterruptedAt
+            }
           }
-        }
-      })
-    }
+        })
+      }
+    })
   }
   async share(id: string, name: string, data: string) {
     const job = this.s.jobs[id]
@@ -2351,54 +2729,48 @@ export class Engine {
       })
       return
     }
-    const parts = Array.from(answer).reduce<string[]>((a, v, n) => {
-      if (n % 3000 === 0) a.push('')
-      a[a.length - 1] += v
-      return a
-    }, [])
-    for (let i = 0; i < parts.length; i++) {
-      if (this.closing || this.syncBusyChat(t.chat)) return
-      const text = parts[i]
-      const key = hash(t.chat, 'async', cleanHash, i).slice(0, 32)
-      let delivery: Delivery
-      if (f.mode === '简洁文本' || i > 0) {
-        delivery = await this.io.reply(input, text, key)
-      } else {
-        const cardJob: Job = { id: uid(), topic: topicKey, input, stage: 'outbox', start: now, sourceCount: 0 }
-        try {
-          delivery = await this.io.reply(input, statusCard(f, t, cardJob, '已完成', text), key)
-        } catch (e) {
-          if (!(e instanceof Issue) || !e.message.startsWith('飞书接口未通过')) throw e
-          if (this.closing || this.syncBusyChat(t.chat)) return
-          delivery = await this.io.reply(input, text, key)
-        }
-      }
-      await this.db.edit((s) => {
-        aliasTopic(s, topicKey, input, delivery)
-        if (i === parts.length - 1) {
-          const topic = s.topics[topicKey]
-          if (topic) {
-            topic.lastDeliveredAt = now
-            topic.lastActiveAt = now
-            topic.lastDeliveredTextHash = cleanHash
-            topic.lastDeliveredTurnId =
-              chatInfo.lastActivityAt !== undefined
-                ? String(chatInfo.lastActivityAt)
-                : hash('async', cleanHash, now)
-            if (chatInfo.lastActivityAt !== undefined)
-              topic.lastObservedActivityAt = Math.max(
-                topic.lastObservedActivityAt || 0,
-                chatInfo.lastActivityAt
+    const cardJob: Job = { id: uid(), topic: topicKey, input, stage: 'outbox', start: now, sourceCount: 0 }
+    await this.deliverPayload({
+      f,
+      t,
+      input,
+      answer,
+      cardStatus: '已完成',
+      cardJob,
+      allowStream: false,
+      allowProgressPatch: false,
+      keyFor: (step) => hash(t.chat!, 'async', cleanHash, step).slice(0, 32),
+      checkGuard: () => !this.closing && !this.syncBusyChat(t.chat!),
+      onStep: async (delivery, partIndex, totalParts) => {
+        await this.db.edit((s) => {
+          if (delivery) aliasTopic(s, topicKey, input, delivery)
+          if (partIndex === totalParts - 1) {
+            const topic = s.topics[topicKey]
+            if (topic) {
+              topic.lastDeliveredAt = now
+              topic.lastActiveAt = now
+              topic.lastDeliveredTextHash = cleanHash
+              topic.lastDeliveredTurnId =
+                chatInfo.lastActivityAt !== undefined
+                  ? String(chatInfo.lastActivityAt)
+                  : hash('async', cleanHash, now)
+              if (chatInfo.lastActivityAt !== undefined)
+                topic.lastObservedActivityAt = Math.max(
+                  topic.lastObservedActivityAt || 0,
+                  chatInfo.lastActivityAt
+                )
+              if (chatInfo.lastSaid) topic.lastObservedSaidHash = hash(chatInfo.lastSaid)
+              topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), cleanHash])].slice(
+                -30
               )
-            if (chatInfo.lastSaid) topic.lastObservedSaidHash = hash(chatInfo.lastSaid)
-            topic.deliveredHashes = [...new Set([...(topic.deliveredHashes || []), cleanHash])].slice(-30)
-            topic.watchActive = true
-            delete topic.desktopInterruptedAt
+              topic.watchActive = true
+              delete topic.desktopInterruptedAt
+            }
+            s.checks.delivered = now
           }
-          s.checks.delivered = now
-        }
-      })
-    }
+        })
+      }
+    })
   }
   private async pushAsyncNeedsYou(
     topicKey: string,

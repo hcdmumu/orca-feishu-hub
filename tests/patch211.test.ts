@@ -125,9 +125,9 @@ test('CardKit 多段最终结果全量校验，允许短号，拒绝跨分段内
   f.bot.status = { answer: v + '，' + '一'.repeat(3010) }
   await f.ticks()
   assert.equal(f.events[0].text, v)
-  assert(f.events[1].text.startsWith(v))
+  assert.equal(f.events[1].text, v + '，' + '一'.repeat(3010))
   assert(f.events[2].closed)
-  assert.equal(f.io.sends.length, 1)
+  assert.equal(f.io.sends.length, 0)
   const g = harness()
   await g.engine.receive(incoming())
   await g.ticks()
