@@ -27,28 +27,37 @@ test('默认仅已核实本人，群为空时允许已加入群，每个 Orca Bo
   s.identity.owner = ''
   assert(!allowed(s, x))
 })
-test('消息来源、租户、身份、群、入口、过期和伪 @ 在补读前拦截', async () => {
+test('消息来源、租户、过期、伪 @ 静默拦截；同租户显式触发的权限/入口/别名拦截在补读前给出友好提示', async () => {
   const s = config()
   for (const feat of s.rules.features) {
     feat.groups = ['project']
     feat.dm = false
+    feat.memberAccessMode = 'owner_only'
   }
   const f = fixture(s)
   for (const data of [
-    { dm: true },
     { app: 'bad' },
     { tenant: 'bad' },
-    { room: 'wrong' },
-    { actor: 'unknown' },
     { time: 1 },
     { at: false, text: '引用 @机器人 /销量' },
     { removed: true },
-    { own: true },
-    { text: '/未知 你好' }
+    { own: true }
   ])
     await f.engine.receive(incoming(data))
   await f.ticks(2)
   assert.equal(f.io.reads.length + f.bot.calls.length + f.io.sends.length, 0)
+
+  for (const data of [
+    { dm: true },
+    { room: 'wrong' },
+    { actor: 'unknown' },
+    { text: '/未知 你好' }
+  ])
+    await f.engine.receive(incoming(data))
+  await f.ticks(2)
+  assert.equal(f.io.reads.length + f.bot.calls.length, 0)
+  assert.equal(f.io.sends.length, 4)
+  assert(f.io.sends.every((x) => typeof x.body === 'string' && x.body.startsWith('⚠️ ')))
 })
 test('显式别名 > 群默认 > 入口默认 > 唯一候选，显式目标不可用不回退', () => {
   const s = config()

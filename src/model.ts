@@ -644,6 +644,94 @@ export function permitted(s: State, t: Topic, c: Channel) {
     (!t.dm || t.person === c.actor)
   )
 }
+export function diagnoseAccessDenial(
+  s: State,
+  m: Incoming
+): { code: string; message: string } | undefined {
+  const i = s.identity
+  if (!m.actor || !i.owner || !i.tenant || m.app !== i.app || m.tenant !== i.tenant) return undefined
+  const features = s.rules.features
+  if (!features.length) {
+    if (m.actor !== i.owner) {
+      return {
+        code: 'member_denied',
+        message: '⚠️ 暂无权限：你当前不在允许使用范围内，请联系机器人管理员。'
+      }
+    }
+    return {
+      code: 'no_feature',
+      message: '⚠️ 暂时无法处理：当前飞书机器人尚未绑定任何 Orca Bot，请在 Feishu Hub 添加绑定。'
+    }
+  }
+  const enabled = features.filter((f) => f.enabled)
+  if (!enabled.length) {
+    return {
+      code: 'all_disabled',
+      message: '⚠️ 暂时无法处理：当前绑定的 Orca Bot 已全部暂停，请在 Feishu Hub 重新启用。'
+    }
+  }
+  const alias = m.text.match(/^\/([^\s]+)/u)?.[1]
+  if (alias) {
+    const byAlias = features.find((f) => normalize(f.alias) === normalize(alias))
+    if (byAlias && !byAlias.enabled) {
+      return {
+        code: 'alias_disabled:' + byAlias.key,
+        message: `⚠️ 暂时无法处理：指定的 Bot「${byAlias.name}」（/${byAlias.alias}）已暂停。`
+      }
+    }
+    if (byAlias && !featureAllowed(s, m, byAlias)) {
+      if (m.dm && !byAlias.dm) {
+        return {
+          code: 'dm_disabled:' + byAlias.key,
+          message: `⚠️ 暂时无法处理：Bot「${byAlias.name}」未开启私聊响应，请在 Feishu Hub 中开启「允许私聊」。`
+        }
+      }
+      if (!m.dm && !byAlias.groupAt) {
+        return {
+          code: 'group_at_disabled:' + byAlias.key,
+          message: `⚠️ 暂时无法处理：Bot「${byAlias.name}」未开启群内 @ 响应，请在 Feishu Hub 中开启「群内 @ 机器人」。`
+        }
+      }
+      if (!m.dm && byAlias.groups.length && !byAlias.groups.includes(m.room)) {
+        return {
+          code: 'group_not_allowed:' + byAlias.key,
+          message: `⚠️ 暂时无法处理：当前群未在 Bot「${byAlias.name}」允许的群范围内，请在 Feishu Hub 中添加此群。`
+        }
+      }
+      return {
+        code: 'member_denied:' + byAlias.key,
+        message: m.dm
+          ? `⚠️ 暂无权限：Bot「${byAlias.name}」的私聊仅对已配对主人或白名单成员开放。`
+          : `⚠️ 暂无权限：你当前不在 Bot「${byAlias.name}」的允许人员范围内，请联系管理员添加权限。`
+      }
+    }
+  }
+  const entryOk = enabled.filter((f) => (m.dm ? f.dm : f.groupAt))
+  if (!entryOk.length) {
+    return m.dm
+      ? {
+          code: 'dm_disabled',
+          message: '⚠️ 暂时无法处理：当前未开启私聊响应，请在 Feishu Hub 的「访问与安全」中开启「允许私聊」。'
+        }
+      : {
+          code: 'group_at_disabled',
+          message: '⚠️ 暂时无法处理：当前未开启群内 @ 响应，请在 Feishu Hub 的「访问与安全」中开启「群内 @ 机器人」。'
+        }
+  }
+  const groupOk = m.dm ? entryOk : entryOk.filter((f) => !f.groups.length || f.groups.includes(m.room))
+  if (!groupOk.length) {
+    return {
+      code: 'group_not_allowed',
+      message: '⚠️ 暂时无法处理：当前群未在允许的群范围内，请在 Feishu Hub 的「访问与安全」中添加此群。'
+    }
+  }
+  return {
+    code: m.dm ? 'dm_member_denied' : 'group_member_denied',
+    message: m.dm
+      ? '⚠️ 暂无权限：当前私聊仅对已配对主人或白名单成员开放。'
+      : '⚠️ 暂无权限：你当前不在允许人员范围内，请联系机器人管理员在 Feishu Hub 添加权限。'
+  }
+}
 export function route(s: State, m: Incoming, selected?: string) {
   if (m.app !== s.identity.app || m.tenant !== s.identity.tenant || !allowed(s, m))
     return { stop: '消息来源或发送人未获授权' }
@@ -656,11 +744,36 @@ export function route(s: State, m: Incoming, selected?: string) {
   const alias = m.text.match(/^\/([^\s]+)/u)?.[1]
   const override = !m.dm ? s.rules.overrides.find((o) => o.group === m.room) : undefined
   const exact = alias ? list.find((f) => normalize(f.alias) === normalize(alias)) : undefined
-  if (bound && !permitted(s, bound, m)) return { stop: '该话题已暂停或无权访问' }
+  if (bound && !permitted(s, bound, m)) {
+    const boundFeat = s.rules.features.find((f) => f.key === bound.key)
+    const msg = !boundFeat
+      ? '⚠️ 暂时无法处理：该话题对应的 Bot 绑定已移除，请另开新话题。'
+      : !boundFeat.enabled
+        ? `⚠️ 暂时无法处理：该话题对应的 Bot「${boundFeat.name}」已暂停。`
+        : '⚠️ 暂无权限：该话题当前无权访问，请检查群范围或人员权限设置。'
+    return { stop: msg, hint: true }
+  }
   if (bound && alias && bound.key !== exact?.key)
     return { stop: '此话题已绑定，请另开新话题切换 Bot', hint: true }
   let key = bound?.key || selected || exact?.key || override?.defaultKey || s.rules.fallback
-  if ((alias && !exact) || !list.length) return { stop: 'Bot 不可用或未授权' }
+  if (alias && !exact) {
+    const byAlias = s.rules.features.find((f) => normalize(f.alias) === normalize(alias))
+    if (byAlias) {
+      const denial = diagnoseAccessDenial(s, m)
+      if (denial) return { stop: denial.message, hint: true }
+    }
+    const publicList = list.filter((x) => x.public)
+    const availableHint = publicList.length
+      ? '当前可用：' + publicList.map((x) => `/${x.alias}（${x.name}）`).join('、')
+      : '当前无公开可用别名'
+    return { stop: `⚠️ 未找到可用别名 /${alias}。${availableHint}`, hint: true }
+  }
+  if (!list.length) {
+    return {
+      stop: '⚠️ 暂时无法处理：当前没有可用的 Orca Bot，请在 Feishu Hub 绑定或启用。',
+      hint: true
+    }
+  }
   const f = key ? list.find((f) => f.key === key) : list.length === 1 ? list[0] : undefined
   if (key && !f) return { stop: '⚠️ 暂时无法处理：指定的 Bot 已暂停或不可用', hint: true }
   if (!f) return { choices: list.filter((x) => x.public), topic }

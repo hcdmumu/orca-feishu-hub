@@ -15,6 +15,7 @@ import {
 } from './autowatch'
 import {
   allowed,
+  diagnoseAccessDenial,
   effectiveGroupConfirmMode,
   findTopic,
   hash,
@@ -355,6 +356,7 @@ export class Engine {
   private debounceBuckets = new Map<string, DebounceBucket>()
   private autoWatchPollRooms = new Map<string, AutoWatchPollRoomState>()
   private polledMessageIds = new Map<string, number>()
+  private denyNoticeUntil = new Map<string, number>()
   constructor(
     readonly db: Store,
     readonly bot: BotPort,
@@ -586,7 +588,36 @@ export class Engine {
     }
     const normalEligible = isHuman && !m.mentionsOther && allowed(this.s, m)
     if (!normalEligible) {
-      return this.handleAutoWatchCandidate(m)
+      const aw = await this.handleAutoWatchCandidate(m)
+      if (aw.matched) return aw.jobId
+      if (isHuman && !m.mentionsOther) {
+        let existingTopic = ''
+        try {
+          existingTopic = findTopic(this.s, m)
+        } catch {}
+        const explicit = m.dm || m.at || Boolean(existingTopic && this.s.topics[existingTopic])
+        if (explicit) {
+          const bound = existingTopic ? this.s.topics[existingTopic] : undefined
+          const denial = bound
+            ? (() => {
+                const bf = this.s.rules.features.find((f) => f.key === bound.key)
+                if (!bf)
+                  return {
+                    code: 'topic_removed:' + bound.key,
+                    message: '⚠️ 暂时无法处理：该话题对应的 Bot 绑定已移除，请另开新话题。'
+                  }
+                if (!bf.enabled)
+                  return {
+                    code: 'topic_disabled:' + bound.key,
+                    message: `⚠️ 暂时无法处理：该话题对应的 Bot「${bf.name}」已暂停。`
+                  }
+                return diagnoseAccessDenial(this.s, m)
+              })()
+            : diagnoseAccessDenial(this.s, m)
+          if (denial) await this.replyDenial(m, denial)
+        }
+      }
+      return undefined
     }
     let result
     try {
@@ -652,8 +683,27 @@ export class Engine {
     }
     return result.id
   }
-  private async handleAutoWatchCandidate(m: Incoming) {
-    if (m.dm || !m.room) return
+  private async replyDenial(m: Incoming, denial: { code: string; message: string }) {
+    const now = this.clock()
+    const freshMsg = await this.db.edit((s) => {
+      if (this.closing || !identity(s, m)) return false
+      return this.mark(s, m, m.id)
+    })
+    if (!freshMsg) return
+    const coolKey = hash('deny', m.room, m.actor, denial.code)
+    if ((this.denyNoticeUntil.get(coolKey) || 0) > now) return
+    this.denyNoticeUntil.set(coolKey, now + 30_000)
+    if (this.denyNoticeUntil.size > 500) {
+      for (const [k, until] of this.denyNoticeUntil) {
+        if (until <= now) this.denyNoticeUntil.delete(k)
+      }
+    }
+    await this.io.reply(m, denial.message, hash('deny-reply', m.id).slice(0, 32)).catch(() => {})
+  }
+  private async handleAutoWatchCandidate(
+    m: Incoming
+  ): Promise<{ matched: true; jobId?: string } | { matched: false }> {
+    if (m.dm || !m.room) return { matched: false }
     const diagnosis = diagnoseAutoWatchMatch(
       this.s,
       m,
@@ -661,7 +711,8 @@ export class Engine {
       this.knownIdentities()
     )
     if (diagnosis.matched) {
-      return this.enqueueAutoWatch(m, diagnosis.matched.feature, diagnosis.matched.rule)
+      const jobId = await this.enqueueAutoWatch(m, diagnosis.matched.feature, diagnosis.matched.rule)
+      return { matched: true, jobId }
     }
     if (diagnosis.watched || m.source === 'poll') {
       await this.logAutoWatch({
@@ -673,7 +724,7 @@ export class Engine {
         result: 'skipped:' + diagnosis.reason
       })
     }
-    return undefined
+    return { matched: false }
   }
   private async enqueueAutoWatch(m: Incoming, feature: Feature, rule: AutoWatchRule) {
     const now = this.clock()

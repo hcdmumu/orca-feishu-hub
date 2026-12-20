@@ -213,6 +213,10 @@ globalThis.fetch = async (url, init) => {
     const answer =
       payload.msg_type === 'post' ? content.zh_cn?.content?.[0]?.[0]?.text || '' : content.text
     if (payload.msg_type === 'post') assert.equal(content.zh_cn?.content?.[0]?.[0]?.tag, 'md')
+    if (answer.startsWith('⚠️ ')) {
+      log('deny', { name, answer })
+      return json({ message_id: 'deny' + name + Date.now(), chat_id: 'shared', thread_id: 'thread' + id })
+    }
     if (!answer.startsWith('ack-' + name + '-')) {
       log('leak', { name })
       throw Error('wrong recipient')
@@ -473,8 +477,9 @@ try {
   })
   ask(['A', 'B'], 'revoked')
   await answered(['B'], 'revoked')
+  await until('A denial hint sent', () => count('deny', 'A') >= 1)
   await call('A', 'save', { rules: original.rules, revision: suspended.revision })
-  await checkpoint('撤销 A 群入口，仅 B 接收同群首问')
+  await checkpoint('撤销 A 群入口，仅 B 接收同群首问，A 回复禁用提示')
 
   // A disconnects & reconnects while B keeps replying
   delayed = true
