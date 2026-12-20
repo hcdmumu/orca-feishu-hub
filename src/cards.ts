@@ -1,4 +1,13 @@
-import { requireThat, safe, type Ticket, type Feature, type Topic, type Job, type Click } from './model'
+import {
+  effectiveReplyMode,
+  requireThat,
+  safe,
+  type Ticket,
+  type Feature,
+  type Topic,
+  type Job,
+  type Click
+} from './model'
 
 const plain = (content: string) => ({ tag: 'plain_text', content })
 const md = (content: string) => ({ tag: 'markdown', content })
@@ -311,7 +320,7 @@ export function statusCard(f: Feature, _t: Topic, j: Job, status: string, answer
   const elapsed = Math.max(0, Math.floor((Date.now() - j.start) / 1000))
   const summaryText = answer ? summaryFromMarkdown(answer, 72) : status
   const tone = status === '暂时无法处理' ? 'red' : answer ? 'green' : 'blue'
-  if (f.mode === '分步折叠') {
+  if (effectiveReplyMode(f) === '分步折叠') {
     const facts = [
       '耗时 ' + elapsed + ' 秒 · 补充资料 ' + (j.sourceCount ?? 0) + ' 条' + (j.partial ? ' · ' + j.partial : ''),
       '状态 · ' + status

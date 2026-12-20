@@ -52,7 +52,9 @@ import {
   type AutoWatchPayload,
   type AutoWatchRuntimeState
 } from './autowatch'
-export const modes = ['流式卡片', '简洁文本', '分步折叠'] as const
+export const modes = ['简洁文本', '流式卡片', '分步折叠'] as const
+export type ReplyMode = (typeof modes)[number]
+export const defaultReplyMode: ReplyMode = '简洁文本'
 export const dmSessionModes = ['reuse', 'topic'] as const
 export type DmSessionMode = (typeof dmSessionModes)[number]
 export const memberAccessModes = ['owner_and_group_members', 'owner_only', 'selected'] as const
@@ -120,7 +122,7 @@ const feature = z.object({
   delegate: z.boolean().default(false),
   needsYouToOwnerDm: z.boolean().default(false),
   autoWatch: z.array(autoWatchRule).max(30).default([]),
-  mode: z.enum(modes),
+  mode: z.enum(modes).default(defaultReplyMode),
   policy
 })
 const rules = z.object({
@@ -420,6 +422,11 @@ function migratePoliciesInRules(obj: Record<string, any>): Record<string, any> {
     : obj.overrides
   return changed ? { ...obj, features, overrides } : obj
 }
+export function effectiveReplyMode(f: { mode?: unknown } | undefined): ReplyMode {
+  return f && typeof f.mode === 'string' && (modes as readonly string[]).includes(f.mode)
+    ? (f.mode as ReplyMode)
+    : defaultReplyMode
+}
 export function effectiveDmSessionMode(
   f: { dmSessionMode?: DmSessionMode } | undefined
 ): DmSessionMode {
@@ -445,6 +452,7 @@ export function effectiveGroupConfirmMode(
 }
 function migrateFeatureAccessModes(f: any): any {
   if (!f || typeof f !== 'object') return f
+  const mode = effectiveReplyMode(f)
   const hasValidMemberMode = (memberAccessModes as readonly string[]).includes(f.memberAccessMode)
   const memberAccessMode: MemberAccessMode = hasValidMemberMode
     ? f.memberAccessMode
@@ -462,6 +470,7 @@ function migrateFeatureAccessModes(f: any): any {
   const delegate = groupConfirmMode === 'group_authorized'
   const needsYouToOwnerDm = groupConfirmMode === 'owner_dm'
   if (
+    f.mode === mode &&
     f.memberAccessMode === memberAccessMode &&
     f.groupConfirmMode === groupConfirmMode &&
     f.delegate === delegate &&
@@ -471,6 +480,7 @@ function migrateFeatureAccessModes(f: any): any {
   }
   return {
     ...f,
+    mode,
     memberAccessMode,
     groupConfirmMode,
     delegate,

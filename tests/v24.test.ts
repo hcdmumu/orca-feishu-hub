@@ -336,7 +336,7 @@ test('配对码纯英数无中文；私聊验证后无缝转为正式在线并�
 })
 
 test('3 种回复样式与 2 种新话题模式校验，禁止跨 Bot 绑定固定会话，支持重置话题绑定', async () => {
-  assert.deepEqual([...modes], ['流式卡片', '简洁文本', '分步折叠'])
+  assert.deepEqual([...modes], ['简洁文本', '流式卡片', '分步折叠'])
 
   // Rejects removed seed policy on feature
   const bad = config().rules

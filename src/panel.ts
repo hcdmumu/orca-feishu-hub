@@ -31,14 +31,14 @@ const SAFE_AVATAR_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]
 
 const REPLY_MODES = [
   {
-    id: '流式卡片',
-    label: '流式卡片（推荐）',
-    desc: '在同一张飞书卡片内实时流式刷新进度与回复正文，体验最连贯。'
+    id: '简洁文本',
+    label: '简洁文本（推荐）',
+    desc: '处理完成后在原话题发送支持 Markdown 排版的轻量气泡消息，无卡片外壳，适合快问快答。'
   },
   {
-    id: '简洁文本',
-    label: '简洁文本',
-    desc: '处理完成后在原话题发送支持 Markdown 排版的轻量气泡消息，无卡片外壳，适合快问快答。'
+    id: '流式卡片',
+    label: '流式卡片',
+    desc: '在同一张飞书卡片内实时流式刷新进度与回复正文，体验最连贯。'
   },
   {
     id: '分步折叠',
@@ -46,6 +46,9 @@ const REPLY_MODES = [
     desc: '卡片顶部展示最终回复，并将耗时与参考资料收纳在可折叠面板中。'
   }
 ] as const
+
+const resolveReplyMode = (f: Pick<Feature, 'mode'> | { mode?: unknown }): Feature['mode'] =>
+  REPLY_MODES.some((m) => m.id === f.mode) ? (f.mode as Feature['mode']) : '简洁文本'
 
 const TOPIC_POLICIES = [
   {
@@ -535,7 +538,7 @@ function botSummary(f: Feature) {
       : `已选 ${f.groups.length} 群`
   const dmText = !f.dm ? '禁私聊' : resolveDmSessionMode(f) === 'topic' ? '私聊话题隔离' : '可私聊'
   const activeWatch = (f.autoWatch || []).filter((r) => r.enabled).length
-  const parts = [f.mode, policyText, whoText]
+  const parts = [resolveReplyMode(f), policyText, whoText]
   if (confirmShort) parts.push(confirmShort)
   parts.push(groupText, dmText)
   if (activeWatch) parts.push(`免@监听 ${activeWatch} 条`)
@@ -768,17 +771,20 @@ function troubleshootSection() {
 
 function replyPreview(mode: string, botLabel: string) {
   const name = botLabel || '数据分析师'
-  if (mode === '简洁文本') {
+  if (mode === '流式卡片') {
     return `<div class="preview-wrap" id="reply-preview">
-      <div class="preview-label"><span>飞书消息效果预览</span><span>轻量 Markdown 气泡</span></div>
-      <div class="feishu-msg">
-        <span class="feishu-avatar">${e(Array.from(name)[0] || '助')}</span>
-        <div class="feishu-bubble">
-          <div class="line" style="margin-bottom: 3px;"><strong>${e(name)}</strong><small>14:32</small></div>
-          <div>本周核心指标已核对完成：总成交环比 <strong>+12.4%</strong>，华东区增速最高，明细已整理完毕。</div>
+    <div class="preview-label"><span>飞书卡片效果预览</span><span>单卡实时流式刷新</span></div>
+    <div class="feishu-msg">
+      <span class="feishu-avatar">${e(Array.from(name)[0] || '助')}</span>
+      <div class="feishu-card">
+        <div class="feishu-card-head"><span>${e(name)} · 话题 1</span><span>实时生成中</span></div>
+        <div class="feishu-card-body">
+          <div>已完成本周指标对比，华东区环比增长 <strong>+12.4%</strong>，正在汇总分渠道明细…<span class="feishu-cursor"></span></div>
+          <small>在同一张卡片内平滑刷新，无需多次刷屏</small>
         </div>
       </div>
-    </div>`
+    </div>
+  </div>`
   }
   if (mode === '分步折叠') {
     return `<div class="preview-wrap" id="reply-preview">
@@ -796,23 +802,21 @@ function replyPreview(mode: string, botLabel: string) {
     </div>`
   }
   return `<div class="preview-wrap" id="reply-preview">
-    <div class="preview-label"><span>飞书卡片效果预览</span><span>单卡实时流式刷新</span></div>
-    <div class="feishu-msg">
-      <span class="feishu-avatar">${e(Array.from(name)[0] || '助')}</span>
-      <div class="feishu-card">
-        <div class="feishu-card-head"><span>${e(name)} · 话题 1</span><span>实时生成中</span></div>
-        <div class="feishu-card-body">
-          <div>已完成本周指标对比，华东区环比增长 <strong>+12.4%</strong>，正在汇总分渠道明细…<span class="feishu-cursor"></span></div>
-          <small>在同一张卡片内平滑刷新，无需多次刷屏</small>
+      <div class="preview-label"><span>飞书消息效果预览</span><span>轻量 Markdown 气泡</span></div>
+      <div class="feishu-msg">
+        <span class="feishu-avatar">${e(Array.from(name)[0] || '助')}</span>
+        <div class="feishu-bubble">
+          <div class="line" style="margin-bottom: 3px;"><strong>${e(name)}</strong><small>14:32</small></div>
+          <div>本周核心指标已核对完成：总成交环比 <strong>+12.4%</strong>，华东区增速最高，明细已整理完毕。</div>
         </div>
       </div>
-    </div>
-  </div>`
+    </div>`
 }
 
 function editorView(f: Feature) {
   const bot = bots.find((b) => b.id === f.bot)
-  const modeInfo = REPLY_MODES.find((m) => m.id === f.mode) || REPLY_MODES[0]
+  const replyMode = resolveReplyMode(f)
+  const modeInfo = REPLY_MODES.find((m) => m.id === replyMode) || REPLY_MODES[0]
   const policyKind = f.policy.kind === 'bind' ? 'bind' : 'new'
   const policyInfo = TOPIC_POLICIES.find((p) => p.id === policyKind) || TOPIC_POLICIES[0]
   const boundChat = f.policy.kind === 'bind' ? f.policy.chat : ''
@@ -917,11 +921,11 @@ function editorView(f: Feature) {
           <div class="segment" role="group" aria-label="回复样式">
             ${REPLY_MODES.map(
               (m) =>
-                `<button type="button" data-act="setMode" data-value="${e(m.id)}" aria-pressed="${f.mode === m.id}">${e(m.label)}</button>`
+                `<button type="button" data-act="setMode" data-value="${e(m.id)}" aria-pressed="${replyMode === m.id}">${e(m.label)}</button>`
             ).join('')}
           </div>
           <p class="sub" id="mode-desc">${e(modeInfo.desc)}</p>
-          ${replyPreview(f.mode, f.name)}
+          ${replyPreview(replyMode, f.name)}
         </div>
       </div>
     </section>
@@ -2171,7 +2175,7 @@ async function act(a: string, v: string, ruleRef = '') {
         delegate: false,
         needsYouToOwnerDm: false,
         autoWatch: [],
-        mode: '流式卡片',
+        mode: '简洁文本',
         policy: { kind: 'new' },
         members: [],
         groups: []

@@ -1,4 +1,4 @@
-# Feishu Hub 2.6.0-rc.9
+# Feishu Hub 2.6.0-rc.10
 
 **多飞书应用同时在线，Orca Bot 独立访问与安全管控（允许人员范围三选一、群内待确认卡片三选一、私聊会话连续复用 / 话题隔离可选），话题水位线增量上下文与删聊自动重建、超 24 KB 长文摘要预览卡 + `reply.md` 附件、逐段动态围栏防注入与未授权群成员话题旁听缓冲、合并转发双 ID 附件读取兜底、泛化群消息监听（免@监听 + 防风暴）以及原生 Markdown 渲染。** 底层插件标识保持 `local.feishu-topics` 不变，升级安装自动继承已有凭据、头像、配置与会话映射。
 
@@ -18,9 +18,9 @@
      5. **允许人员范围**：三选一下拉框——`本人及允许群内所有成员`（默认：私聊仅限已配对主人，允许群内所有成员均可 `@` 提问）、`仅本人`（私人总管类 Bot）、`仅限指定人员`（选中后才展开群成员复选框，点击「读取成员」实时展示加载态、成员复选框列表、仅含主人时的空态提示或可读错误提示）。升级加载历史配置时自动无损承接：原白名单非空承接为 `仅限指定人员`，未显式配置且白名单为空默认 `本人及允许群内所有成员`，已显式保存为 `仅本人` 则保持不变。
      6. **群内待确认卡片**：三选一下拉框（彻底消除开关冲突与晦涩术语）——`发在原群 · 仅主人与发起人可确认`（默认）、`发在原群 · 同群已授权成员均可确认`、`仅私发给主人 · 不发到公开群`（附原群来源与跳转链接）。
 4. **三种回复样式全面原生 Markdown 渲染与真实正文摘要**：
-   - **流式卡片（推荐）**：飞书 Card 2.0 (`schema: "2.0"`) 搭配 `markdown` 组件，实时刷新正文且完结时将主窗口摘要更新为正文开头摘要。
+   - **简洁文本（推荐）**：默认回复样式；使用飞书 `post` 富文本 `md` 组件输出无卡片外壳的轻量 Markdown 气泡，跳过进度卡，主窗口直接预览正文开头。
+   - **流式卡片**：飞书 Card 2.0 (`schema: "2.0"`) 搭配 `markdown` 组件，实时刷新正文且完结时将主窗口摘要更新为正文开头摘要。
    - **分步折叠**：飞书 Card 2.0 顶部以 `markdown` 渲染最终回复，底部使用原生 `collapsible_panel`（默认折叠）收纳处理记录，主窗口摘要同样显示正文开头。
-   - **简洁文本**：使用飞书 `post` 富文本 `md` 组件输出无卡片外壳的轻量 Markdown 气泡，主窗口直接预览正文开头。
 5. **群聊话题回复、私聊直发/话题双模式 & 清晰新会话命名**：
    - 群聊默认以 `reply_in_thread: true` 拉起独立话题容器（仅当会话不支持话题时自动改用直接引用回复并记入日志）；私聊默认在「连续复用同一会话（`dmSessionMode=reuse`）」模式下直接向私聊主消息流发送普通消息（`POST /open-apis/im/v1/messages?receive_id_type=chat_id`）不开话题框，切换为「按每条私聊独立建会话（`dmSessionMode=topic`）」模式时再走 `reply_in_thread: true` 话题隔离。
    - 新建 Orca 会话标题统一采用 `{发起人} · {MM-DD HH:mm} · {任务内容摘要}`（如 `叶林飞 · 12-13 18:00 · 知道现在几点了不？`，引用消息仅 `@机器人` 时自动提取被引用消息开头；无内容时省略第三段），并自动调用 `orca chat rename --session <chatId> --name <title>` 去除宿主默认的 `plugin:feishu-topics:` 前缀。
@@ -51,12 +51,12 @@
 
 ## 本地安装
 
-1. 需要 macOS 和 Orca 1.4.306 或更高版本。解压安装包，核对 `shasum -a 256 -c feishu-topics-2.6.0-rc.9.zip.sha256` 与 `orca plugin inspect ./feishu-topics-2.6.0-rc.9 --json`。
-2. 本机安装入口为 `orca plugin install ./feishu-topics-2.6.0-rc.9 --json`。请勿转发密钥、配对码、授权链接或二维码。
+1. 需要 macOS 和 Orca 1.4.306 或更高版本。解压安装包，核对 `shasum -a 256 -c feishu-topics-2.6.0-rc.10.zip.sha256` 与 `orca plugin inspect ./feishu-topics-2.6.0-rc.10 --json`。
+2. 本机安装入口为 `orca plugin install ./feishu-topics-2.6.0-rc.10 --json`。请勿转发密钥、配对码、授权链接或二维码。
 
 ## 在工作区复验
 
 1. 使用 Node 22 执行 `npm run typecheck`、`npm test`、`npm run package`。
-2. 执行 `npm run test:transport -- release/feishu-topics-2.6.0-rc.9` 验证多应用 SDK 长连接并发收发、无缝配对与故障隔离。
+2. 执行 `npm run test:transport -- release/feishu-topics-2.6.0-rc.10` 验证多应用 SDK 长连接并发收发、无缝配对与故障隔离。
 3. 执行 `npm run ui:check` 对真实编译面板进行多尺寸亮暗色交互与视觉验收。
 4. 执行 `orca plugin validate`、`orca plugin inspect`、`orca plugin test` 与 `orca plugin check` 核验可安装目录。

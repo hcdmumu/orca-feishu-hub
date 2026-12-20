@@ -1,6 +1,6 @@
 {
   "name": "feishu-orca-topics",
-  "version": "2.6.0-rc.9",
+  "version": "2.6.0-rc.10",
   "private": true,
   "type": "module",
   "scripts": {

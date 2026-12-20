@@ -66,7 +66,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.9/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.10/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -99,7 +99,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.9', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.10', { recursive: true })
   const url = await ready
   page = (await command('tab', 'create', '--url', url + '/')).browserPageId
   assert(page)
@@ -149,13 +149,36 @@ try {
   await wait('数据分析师')
   console.log('PASS 多机器人切换与快捷在线开关')
 
-  // 2. Orca Bot Editor: all 3 reply styles + live preview + 2 new-topic modes (with Home 主会话 & disambiguated old Home) + independent 访问与安全 card
+  // 1b. Newly bound Orca Bot defaults to 简洁文本（推荐） as the first option
+  await click('[data-act="add"][data-value="todo"]')
+  await wait('回复样式')
+  assert.equal(
+    await evaluate(
+      'Array.from(document.querySelectorAll("[data-act=setMode]")).map(b => b.textContent.trim()).join("|") === "简洁文本（推荐）|流式卡片|分步折叠" && Array.from(document.querySelectorAll("[data-act=setMode]")).map(b => b.getAttribute("data-value")).join("|") === "简洁文本|流式卡片|分步折叠"'
+    ),
+    true,
+    'Reply mode buttons must be ordered 简洁文本（推荐）|流式卡片|分步折叠'
+  )
+  assert.equal(
+    await evaluate(
+      'document.querySelector("[data-act=setMode][data-value=简洁文本]")?.getAttribute("aria-pressed") === "true" && document.querySelector("#mode-desc")?.textContent?.includes("轻量气泡消息") && document.querySelector("#reply-preview")?.textContent?.includes("轻量 Markdown 气泡")'
+    ),
+    true,
+    'Newly added Orca Bot must default to 简洁文本 with live Markdown bubble preview'
+  )
+  await act('back')
+  await wait('任务清单')
+  await click('[data-act="unbind"][aria-label="移除 任务清单"]')
+  await wait('已取消添加「任务清单」')
+  console.log('PASS 新建 Bot 默认回复样式为简洁文本（推荐）')
+
+  // 2. Orca Bot Editor: existing persisted 流式卡片 preserved + all 3 reply styles + live preview + 2 new-topic modes (with Home 主会话 & disambiguated old Home) + independent 访问与安全 card
   await click('[data-act="edit"][data-value="portrait"]')
   await wait('回复样式')
   await wait('访问与安全')
   assert.equal(
     await evaluate(
-      'document.querySelector("#mode-desc").textContent.includes("流式刷新") && !document.querySelector("#mode-desc").textContent.includes("新话题")'
+      'document.querySelector("[data-act=setMode][data-value=流式卡片]")?.getAttribute("aria-pressed") === "true" && document.querySelector("#mode-desc").textContent.includes("流式刷新") && !document.querySelector("#mode-desc").textContent.includes("新话题")'
     ),
     true
   )

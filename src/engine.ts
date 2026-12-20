@@ -19,6 +19,7 @@ import {
   dmReuseSlot,
   effectiveDmSessionMode,
   effectiveGroupConfirmMode,
+  effectiveReplyMode,
   findTopic,
   hash,
   Issue,
@@ -2086,7 +2087,9 @@ export class Engine {
           } else {
             const d = await this.sendOutbound(
               cur.input,
-              f.mode === '简洁文本' ? errMsg : statusCard(f, curTopic, cur, '暂时无法处理', errMsg),
+              effectiveReplyMode(f) === '简洁文本'
+                ? errMsg
+                : statusCard(f, curTopic, cur, '暂时无法处理', errMsg),
               sendingKey(cur, 'err'),
               { topic: curTopic, feature: f }
             )
@@ -2272,7 +2275,7 @@ export class Engine {
         await onStep(undefined, 0, 1)
         return
       }
-      if (f.mode === '简洁文本') {
+      if (effectiveReplyMode(f) === '简洁文本') {
         delivery = await this.sendOutbound(input, answer, keyFor('0'), { topic: t, feature: f })
         await onStep(delivery, 0, 1)
         return
@@ -2309,7 +2312,7 @@ export class Engine {
           (cardJob.stream.closed || (await this.streamText(cardJob, text, true)))
         ) {
           // Confirmed stream carries chunk 0.
-        } else if (f.mode === '简洁文本' || i > 0 || cardRejected) {
+        } else if (effectiveReplyMode(f) === '简洁文本' || i > 0 || cardRejected) {
           delivery = await this.sendOutbound(input, text, key, { topic: t, feature: f })
         } else if (allowProgressPatch && cardJob.progress) {
           await this.io.patch(cardJob.progress, statusCard(f, t, cardJob, cardStatus, text))
@@ -2322,7 +2325,7 @@ export class Engine {
       } catch (e) {
         if (
           i ||
-          f.mode === '简洁文本' ||
+          effectiveReplyMode(f) === '简洁文本' ||
           !(e instanceof Issue) ||
           !e.message.startsWith('飞书接口未通过')
         )
@@ -2476,12 +2479,12 @@ export class Engine {
   }
   private async progress(j: Job, t: Topic, status: string) {
     const f = this.assert(j)
-    if (f.mode === '简洁文本' || isLowNoiseAllowed(this.s, t)) return
+    if (effectiveReplyMode(f) === '简洁文本' || isLowNoiseAllowed(this.s, t)) return
     const card = statusCard(f, t, j, status)
     try {
       const kit = this.io.cardkit
       if (
-        f.mode === '流式卡片' &&
+        effectiveReplyMode(f) === '流式卡片' &&
         kit &&
         !j.stream?.failed &&
         this.s.grants?.includes('cardkit:card:write')
