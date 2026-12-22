@@ -323,6 +323,7 @@ export function isFeishuPrompt(text: string, tags: string[] = []): boolean {
   const t = String(text || '').trim()
   if (!t) return false
   if (
+    t.startsWith('[飞书锚点]') ||
     t.startsWith('你正在处理一个飞书') ||
     t.startsWith('[飞书桥接规则]') ||
     t.startsWith('[当前用户消息]') ||

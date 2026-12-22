@@ -1,4 +1,4 @@
-# Feishu Hub 2.6.0-rc.18
+# Feishu Hub 2.6.0-rc.19
 
 **多飞书应用同时在线，Orca Bot 独立访问与安全管控（允许人员范围三选一、群内待确认卡片三选一、私聊会话连续复用 / 话题隔离可选、群回复方式支持独立话题或直接引用回复及按群覆盖），本地 Orca Chat 会话通过 Unix Domain Socket 主动外发并预绑定群内回流，话题水位线增量上下文与删聊自动重建、超 24 KB 长文摘要预览卡 + `reply.md` 附件、逐段动态围栏防注入与未授权群成员话题旁听缓冲、合并转发双 ID 附件读取兜底、泛化群消息监听（免@监听 + 防风暴）以及原生 Markdown 渲染。** 底层插件标识保持 `local.feishu-topics` 不变，升级安装自动继承已有凭据、头像、配置与会话映射。
 
@@ -59,7 +59,7 @@
        --mention '<open_id>:<姓名>'
      ```
    - 外发前通过 `orca agent show` 校验目标为真实 `kind === 'chat'` 会话（明确拒绝纯 `terminal` 终端会话）并校验群白名单权限；群友后续点击 Reply 并显式 `@机器人` 时，消息会携带 `<UNTRUSTED_CHAT_HISTORY>` 沙箱与只读安全边界提示（标明来源群名、发信人姓名，严禁未经主人确认直接修改代码、提交或推送）精准回流至原本地会话，回复继续按主群引用回复回传且绝不泄露本地桌面私密对话。
-   - **限域只读轮内补读与附件按需下载（`bin/feishu-hub-context.mjs`）**：复用本地 `ipc.sock` 新增 `read_history` / `download_resource` 两个限域只读 action，每轮签发短效 `scope_token`（`fhs_...`，严格绑定单轮 `jobId`/`room`/`thread` 与调用上限，任务结束或权限变更立即失效，严禁跨群/跨消息越权）。群聊/话题历史完整保留 `@其他机器人/@其他人` 提问、跨托管机器人共享卡片正文缓存与 `raw_card_content` 补拉、机器人真实名称解析（未知外部机器人按 `外部机器人A/B[bot]` 稳定区分）、纯附件历史占位行与分级下载，并支持 Bot 在当前轮内直接调用 `node bin/feishu-hub-context.mjs history|download --token <scope_token>` 按需翻页与下载历史附件；出站过滤同步脱敏 `fhs_...` 令牌与本机工具路径，同时在无标签完成态提供 1 次自动纠偏与明确终止报错兜底。
+   - **无状态本地桥接补读与附件按需下载（`bin/feishu-hub-context.mjs`）**：提示词顶部统一注入 1 行极简 `[飞书锚点]`（仅含非空的 `chat_id` / `message_id` / `thread_id` / `parent_id`，不含 `app` / `cli_xxx`），历史记录行附带 `(om_xxx)` 与简洁附件标注（不再使用短效 `fhs_` 令牌或 `handle=res_N`）。复用本地 `ipc.sock` + `ipc.token` 提供只读 `read_history`（支持 `--chat`、`--thread`、`--before <om_xxx|ts>`、`--limit 1..50`、多 App 智能路由与缓存命中）和 `download_resource`（仅需 `--message <om_xxx>`，单附件免 `--key`，多附件支持 `--index`/`--key`，落盘 `~/.orca/feishu-tmp/<12hex>/<安全文件名>` 并纳入 15 分钟 TTL 清理）。提示词自动适配全局短命令 `feishu-hub-context`（未安装时自动改用 `node "<abs_path>"`），Turn 2+ 续聊不再重复注入规则或刷新动态令牌；同时保留 `m.own` 有效历史、共享卡片正文缓存与 `raw_card_content` 补拉、真实机器人名解析与 1 次无标签纠偏兜底。
 
 ## 数据与权限
 
@@ -69,12 +69,12 @@
 
 ## 本地安装
 
-1. 需要 macOS 和 Orca 1.4.306 或更高版本。解压安装包，核对 `shasum -a 256 -c feishu-topics-2.6.0-rc.18.zip.sha256` 与 `orca plugin inspect ./feishu-topics-2.6.0-rc.18 --json`。
-2. 本机安装入口为 `orca plugin install ./feishu-topics-2.6.0-rc.18 --json`。请勿转发密钥、配对码、授权链接或二维码。
+1. 需要 macOS 和 Orca 1.4.306 或更高版本。解压安装包，核对 `shasum -a 256 -c feishu-topics-2.6.0-rc.19.zip.sha256` 与 `orca plugin inspect ./feishu-topics-2.6.0-rc.19 --json`。
+2. 本机安装入口为 `orca plugin install ./feishu-topics-2.6.0-rc.19 --json`。请勿转发密钥、配对码、授权链接或二维码。
 
 ## 在工作区复验
 
 1. 使用 Node 22 执行 `npm run typecheck`、`npm test`、`npm run package`。
-2. 执行 `npm run test:transport -- release/feishu-topics-2.6.0-rc.18` 验证多应用 SDK 长连接并发收发、无缝配对与故障隔离。
+2. 执行 `npm run test:transport -- release/feishu-topics-2.6.0-rc.19` 验证多应用 SDK 长连接并发收发、无缝配对与故障隔离。
 3. 执行 `npm run ui:check` 对真实编译面板进行多尺寸亮暗色交互与视觉验收。
 4. 执行 `orca plugin validate`、`orca plugin inspect`、`orca plugin test` 与 `orca plugin check` 核验可安装目录。

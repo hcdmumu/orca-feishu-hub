@@ -355,9 +355,11 @@ export interface Transport {
     thread: boolean,
     after: number,
     limit: number,
-    guard?: () => void
+    guard?: () => void,
+    opts?: { includeRootAnchor?: boolean }
   ): Promise<HistoryResult>
   read(m: Incoming, id: string): Promise<Msg[]>
+  fetchMessage?(id: string): Promise<{ chatId?: string; threadId?: string; msgs: Msg[] }>
   file(id: string, r: Resource, fallbackId?: string): Promise<Buffer>
 }
 function extractInteractive(
@@ -1876,20 +1878,63 @@ export class Feishu implements Transport {
     await this.backfillDegradedCards(entries, m, Date.now() + 8000)
     return entries.map((e: { raw: any; msg: Msg }) => e.msg)
   }
+  async fetchMessage(id: string): Promise<{ chatId?: string; threadId?: string; msgs: Msg[] }> {
+    const { data } = await this.request('im/v1/messages/' + enc(id))
+    const raw = Array.isArray(data?.items) ? data.items : []
+    if (!raw.length || raw[0]?.message_id !== id) {
+      throw new FeishuApiError(230011, 'message not found')
+    }
+    if (raw[0].deleted) {
+      throw new Issue('该消息已撤回或删除')
+    }
+    const chatId = typeof raw[0].chat_id === 'string' && raw[0].chat_id.trim() ? raw[0].chat_id.trim() : undefined
+    const threadId =
+      typeof raw[0].thread_id === 'string' && raw[0].thread_id.trim() ? raw[0].thread_id.trim() : undefined
+    const isForwardContainer =
+      raw[0].msg_type === 'merge_forward' || raw[0].message_type === 'merge_forward'
+    const entries = raw.slice(0, 40).map((x: any, idx: number) => {
+      this.collectMentionNames(x)
+      const parsed = this.restoreCachedCard(x, parseMessage(x, this.self, this.app))
+      const msg =
+        isForwardContainer && idx > 0 && parsed.id !== id ? { ...parsed, containerId: id } : parsed
+      return { raw: x, msg }
+    })
+    const synthetic: Incoming = {
+      app: this.app,
+      tenant: raw[0].sender?.tenant_key || '',
+      event: 'fetch:' + id,
+      room: chatId || '',
+      dm: false,
+      actor: '',
+      id,
+      text: '',
+      time: Number(raw[0].create_time) || Date.now(),
+      files: [],
+      at: false
+    }
+    await this.backfillDegradedCards(entries, synthetic, Date.now() + 8000)
+    return {
+      ...(chatId ? { chatId } : {}),
+      ...(threadId ? { threadId } : {}),
+      msgs: entries.map((e: { raw: any; msg: Msg }) => e.msg)
+    }
+  }
   async history(
     m: Incoming,
     thread: boolean,
     after: number,
     limit: number,
-    guard = () => {}
+    guard = () => {},
+    opts?: { includeRootAnchor?: boolean }
   ): Promise<HistoryResult> {
     requireThat(m.app === this.app, '历史不属于此应用')
     requireThat(!thread || m.thread, '缺少话题标识')
-    const effLimit = Math.min(Math.max(1, limit), 30)
+    const effLimit = Math.min(Math.max(1, limit), 50)
+    const includeRootAnchor = opts?.includeRootAnchor !== false
     const deadline = Date.now() + 15000
     const acceptRow = (x: any, minTimeExclusive: number): Msg | undefined => {
       if (
-        (x.sender?.tenant_key && x.sender.tenant_key !== m.tenant) ||
+        (x.sender?.tenant_key && m.tenant && x.sender.tenant_key !== m.tenant) ||
         x.chat_id !== m.room ||
         (thread && x.thread_id !== m.thread) ||
         (!thread && x.thread_id && x.root_id)
@@ -1912,7 +1957,7 @@ export class Feishu implements Transport {
 
     // First-entry / rebuilt thread fetch (no watermark): fetch latest desc page and, if older messages exist,
     // lock the thread root via an ascending top-2 fetch so long threads return [root] + [omitted] + [latest 19].
-    if (!after && thread) {
+    if (!after && thread && includeRootAnchor) {
       guard()
       const descQ = new URLSearchParams({
         container_id_type: 'thread',
@@ -2003,6 +2048,7 @@ export class Feishu implements Transport {
     })
     if (after) q.set('start_time', String(Math.floor(after / 1000)))
     const rows: { raw: any; msg: Msg }[] = []
+    let morePages = false
     for (let p = 0; p < 10; p++) {
       guard()
       if (Date.now() > deadline) break
@@ -2011,9 +2057,11 @@ export class Feishu implements Transport {
         const msg = acceptRow(x, after)
         if (msg) rows.push({ raw: x, msg })
       }
-      if (rows.length >= effLimit || !data?.has_more || !data?.page_token) break
+      morePages = Boolean(data?.has_more && data?.page_token)
+      if (rows.length >= effLimit || !morePages) break
       q.set('page_token', data.page_token)
     }
+    const hasMoreOmitted = rows.length > effLimit || morePages
     const chosen = rows.slice(0, effLimit)
     await this.backfillDegradedCards(chosen, m, deadline, guard)
 
@@ -2060,7 +2108,9 @@ export class Feishu implements Transport {
       }
     }
 
-    return chosen.map((e) => e.msg)
+    const result: HistoryResult = chosen.map((e) => e.msg)
+    if (hasMoreOmitted) result.hasMoreOmitted = true
+    return result
   }
   private async downloadResource(
     msgId: string,

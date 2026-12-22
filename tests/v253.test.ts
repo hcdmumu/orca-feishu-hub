@@ -232,8 +232,8 @@ test('1. 引用消息 + 空 @Yebot：显式置顶 [被引用消息]、禁止乱�
   const prompt = bot.calls[0].text
   assert(prompt.includes('[被引用消息]'), 'Must explicitly display [被引用消息] block')
   assert(
-    prompt.includes(`[${formatTimelineTime(quotedTime)}] 叶林飞: 知道现在几点了不？`),
-    'Quoted block must use local time + speaker name + quoted text: ' + prompt
+    prompt.includes(`[${formatTimelineTime(quotedTime)}] 叶林飞 (om_quoted_time): 知道现在几点了不？`),
+    'Quoted block must use local time + speaker name + msgId + quoted text: ' + prompt
   )
   // Quoted message must appear ONLY once (not duplicated inside <UNTRUSTED_CHAT_HISTORY>)
   assert.equal(prompt.split('知道现在几点了不？').length, 2, 'Quoted message must not be duplicated')
@@ -247,7 +247,7 @@ test('1. 引用消息 + 空 @Yebot：显式置顶 [被引用消息]、禁止乱�
   assert(!prompt.includes('资料状态'), 'Must omit 资料状态 when there are no warnings')
   assert(!prompt.includes('[{"时间":'), 'Must NOT output anonymous UTC JSON array')
   assert(prompt.includes('<UNTRUSTED_CHAT_HISTORY>'), 'Recent history must be wrapped in <UNTRUSTED_CHAT_HISTORY>')
-  assert(prompt.includes(`[${formatTimelineTime(olderTime)}] 同事小林: 你好`))
+  assert(prompt.includes(`[${formatTimelineTime(olderTime)}] 同事小林 (om_older_1): 你好`))
 
   // Empty @bot with NO quote and NO attachment -> polite greeting guidance
   io.history = async () => []
@@ -291,8 +291,8 @@ test('1. 引用消息 + 空 @Yebot：显式置顶 [被引用消息]、禁止乱�
   await engine.receive(incoming({ id: 'om_quote_bot', parent: 'om_bot_msg', text: '', time: nowTime + 3000 }))
   await engine.tick()
   assert(
-    bot.calls[3].text.includes(`[${formatTimelineTime(quotedTime)}] 数据播报机器人[bot]: 昨日订单总量 1280 笔`),
-    'Quoted bot message must display speaker[bot]: ' + bot.calls[3].text
+    bot.calls[3].text.includes(`[${formatTimelineTime(quotedTime)}] 数据播报机器人[bot] (om_bot_msg): 昨日订单总量 1280 笔`),
+    'Quoted bot message must display speaker[bot] (msgId): ' + bot.calls[3].text
   )
 })
 
@@ -352,9 +352,9 @@ test('2. go-bots 风格时间线与增量游标：本地时间 + 实名 + [bot] 
   assert(p1.includes('<UNTRUSTED_CHAT_HISTORY>'))
   assert(p1.includes('[当前话题上下文]'))
   assert(p1.includes('[最近群聊记录]'))
-  assert(p1.includes(`[${formatTimelineTime(t0)}] 叶林飞: 讨论本周排期`))
-  assert(p1.includes(`  ↳ [${formatTimelineTime(t1)}] 日程助手[bot]: 已同步排期表`))
-  assert(p1.includes(`[${formatTimelineTime(t0 - 5000)}] 同事小林: 主群背景消息`))
+  assert(p1.includes(`[${formatTimelineTime(t0)}] 叶林飞 (m_root): 讨论本周排期`))
+  assert(p1.includes(`  ↳ [${formatTimelineTime(t1)}] 日程助手[bot] (m_bot_note): 已同步排期表`))
+  assert(p1.includes(`[${formatTimelineTime(t0 - 5000)}] 同事小林 (m_room_1): 主群背景消息`))
 
   // Verify cursor persistence on Topic
   const topic = Object.values(db.state.topics)[0]

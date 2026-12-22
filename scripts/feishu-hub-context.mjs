@@ -7,15 +7,19 @@ import { join } from 'node:path'
 function usage() {
   return [
     '用法：',
-    '  feishu-hub-context.mjs history --token <scope_token> [--scope room|thread] [--before <cursor>] [--limit 15] [--ipc-dir <dir>] [--json]',
-    '  feishu-hub-context.mjs download --token <scope_token> --handle <handle> [--ipc-dir <dir>] [--json]',
+    '  feishu-hub-context history --chat <oc_xxx> [--thread <omt_xxx>] [--before <om_xxx|ts>] [--limit 15] [--app <name>] [--ipc-dir <dir>] [--json]',
+    '  feishu-hub-context download --message <om_xxx> [--key <file_key>] [--index <n>] [--type image|file] [--app <name>] [--ipc-dir <dir>] [--json]',
     '',
     '选项：',
-    '  --token <scope_token>   当前轮签发的短效限域补读令牌（fhs_...）',
-    '  --scope <room|thread>   history 子命令范围（默认 room）',
-    '  --before <cursor>       history 翻页游标（毫秒时间戳，取上一页返回的 nextBefore）',
-    '  --limit <1..30>         history 返回条数上限（默认 15，最大 30）',
-    '  --handle <handle>       download 子命令的限域附件句柄（如 res_1）',
+    '  --chat <oc_xxx>         history 子命令：群聊或私聊 chat_id',
+    '  --thread <omt_xxx>      history 子命令：可选，按飞书话题拉取（不传则拉群主线）',
+    '  --before <om_xxx|ts>    history 翻页游标：支持消息 ID（om_xxx）或时间戳（秒/毫秒），取上一页 nextBefore',
+    '  --limit <1..50>         history 返回条数上限（默认 15，最大 50）',
+    '  --message <om_xxx>      download 子命令：包含附件的消息 ID（无需传 --chat）',
+    '  --key <file_key>        download 可选：指定附件资源键（单附件消息可省略）',
+    '  --index <n>             download 可选：多附件消息按 1-based 序号下载',
+    '  --type <image|file>     download 可选：显式指定附件类型',
+    '  --app <name|app_id>     可选：指定在线机器人名称、别名或 app_id（不传则自动路由）',
     '  --ipc-dir <dir>         可选：覆盖 IPC 目录（默认读 FEISHU_HUB_IPC_DIR 或 ~/Library/Application Support/orca/feishu-hub）',
     '  --json                  可选：以 JSON 格式输出结果（默认输出紧凑文本以节省 token）',
     '  -h, --help              显示帮助'
@@ -27,11 +31,15 @@ function parseArgs(argv) {
     command: '',
     help: false,
     json: false,
-    scopeToken: '',
-    scope: 'room',
+    chat: '',
+    thread: '',
     before: '',
     limit: '',
-    handle: '',
+    message: '',
+    key: '',
+    index: '',
+    type: '',
+    app: '',
     ipcDir: ''
   }
   let i = 0
@@ -47,11 +55,15 @@ function parseArgs(argv) {
     }
     if (arg === '-h' || arg === '--help') opts.help = true
     else if (arg === '--json') opts.json = true
-    else if (arg === '--token') opts.scopeToken = next()
-    else if (arg === '--scope') opts.scope = next()
+    else if (arg === '--chat') opts.chat = next()
+    else if (arg === '--thread') opts.thread = next()
     else if (arg === '--before') opts.before = next()
     else if (arg === '--limit') opts.limit = next()
-    else if (arg === '--handle') opts.handle = next()
+    else if (arg === '--message') opts.message = next()
+    else if (arg === '--key') opts.key = next()
+    else if (arg === '--index') opts.index = next()
+    else if (arg === '--type') opts.type = next()
+    else if (arg === '--app') opts.app = next()
     else if (arg === '--ipc-dir') opts.ipcDir = next()
     else throw Error('未知参数：' + arg)
   }
@@ -112,16 +124,16 @@ function sendIpc(sockPath, payload) {
 function formatCompact(command, res) {
   if (command === 'history') {
     const meta = [
-      'scope=' + (res.scope || 'room'),
+      'chat=' + (res.chat || ''),
+      ...(res.thread ? ['thread=' + res.thread] : []),
       'count=' + Number(res.count || 0),
-      ...(res.nextBefore !== undefined ? ['nextBefore=' + res.nextBefore] : []),
+      ...(res.nextBefore ? ['nextBefore=' + res.nextBefore] : []),
       ...(res.hasMore ? ['hasMore=true'] : [])
     ].join(' ')
-    const lines = [`[补读结果 ${meta}]`, String(res.text || '')]
-    return lines.join('\n')
+    return [`[补读结果 ${meta}]`, String(res.text || '')].join('\n')
   }
   const lines = [
-    `[已下载附件 handle=${res.handle} name=${res.name} type=${res.ext} bytes=${res.bytes}]`,
+    `[已下载附件 message=${res.message} name=${res.name} type=${res.ext} bytes=${res.bytes}]`,
     `path: ${res.path}`
   ]
   if (res.previewPath) lines.push(`preview: ${res.previewPath}`)
@@ -147,24 +159,26 @@ async function main() {
 
   let payload
   if (opts.command === 'history') {
-    if (!opts.scopeToken) throw Error('缺少必要参数：--token <scope_token>')
+    if (!opts.chat) throw Error('缺少必要参数：--chat <oc_xxx>')
     payload = {
       token: ipcToken,
       action: 'read_history',
-      scopeToken: opts.scopeToken,
-      scope: opts.scope || 'room',
+      chat: opts.chat,
+      ...(opts.thread ? { thread: opts.thread } : {}),
       ...(opts.before ? { before: opts.before } : {}),
-      ...(opts.limit ? { limit: Number(opts.limit) } : {})
+      ...(opts.limit ? { limit: Number(opts.limit) } : {}),
+      ...(opts.app ? { app: opts.app } : {})
     }
   } else if (opts.command === 'download') {
-    if (!opts.scopeToken || !opts.handle) {
-      throw Error('缺少必要参数：需要 --token <scope_token> 与 --handle <handle>')
-    }
+    if (!opts.message) throw Error('缺少必要参数：--message <om_xxx>')
     payload = {
       token: ipcToken,
       action: 'download_resource',
-      scopeToken: opts.scopeToken,
-      handle: opts.handle
+      message: opts.message,
+      ...(opts.key ? { key: opts.key } : {}),
+      ...(opts.index ? { index: Number(opts.index) } : {}),
+      ...(opts.type ? { type: opts.type } : {}),
+      ...(opts.app ? { app: opts.app } : {})
     }
   } else {
     throw Error('未知子命令：' + opts.command + '（支持 history 或 download）')

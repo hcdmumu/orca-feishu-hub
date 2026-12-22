@@ -9,9 +9,9 @@ import type {
   DownloadResourceResult,
   ReadHistoryRequest,
   ReadHistoryResult
-} from './scoped-context'
+} from './context-ipc'
 
-export const PLUGIN_VERSION = '2.6.0-rc.18'
+export const PLUGIN_VERSION = '2.6.0-rc.19'
 export const MAX_IPC_REQUEST_BYTES = 256 * 1024
 export const IPC_TIMEOUT_MS = 30_000
 
@@ -276,26 +276,34 @@ export class IpcServer {
           response = await this.handler.sendAndBind(req)
         } else if (parsed.action === 'read_history') {
           requireThat(typeof this.handler.readHistory === 'function', '当前实例未启用历史补读接口')
-          requireThat(
-            parsed.chatId === undefined &&
-              parsed.chat_id === undefined &&
-              parsed.room === undefined &&
-              parsed.app === undefined &&
-              parsed.appId === undefined &&
-              parsed.app_id === undefined,
-            '补读接口仅限当前令牌作用域，不允许指定任意群聊或应用'
-          )
+          const chat =
+            typeof parsed.chat === 'string' && parsed.chat.trim()
+              ? parsed.chat.trim()
+              : typeof parsed.chatId === 'string' && parsed.chatId.trim()
+                ? parsed.chatId.trim()
+                : typeof parsed.chat_id === 'string' && parsed.chat_id.trim()
+                  ? parsed.chat_id.trim()
+                  : ''
+          const thread =
+            typeof parsed.thread === 'string' && parsed.thread.trim()
+              ? parsed.thread.trim()
+              : typeof parsed.threadId === 'string' && parsed.threadId.trim()
+                ? parsed.threadId.trim()
+                : typeof parsed.thread_id === 'string' && parsed.thread_id.trim()
+                  ? parsed.thread_id.trim()
+                  : undefined
+          const app =
+            typeof parsed.app === 'string' && parsed.app.trim() ? parsed.app.trim() : undefined
           const req: ReadHistoryRequest = {
-            scopeToken: typeof parsed.scopeToken === 'string' ? parsed.scopeToken.trim() : '',
-            ...(typeof parsed.scope === 'string' && parsed.scope.trim()
-              ? { scope: parsed.scope.trim() as 'room' | 'thread' }
-              : {}),
+            chat,
+            ...(thread ? { thread } : {}),
             ...(parsed.before !== undefined && parsed.before !== null
               ? { before: parsed.before }
               : {}),
             ...(parsed.limit !== undefined && parsed.limit !== null
               ? { limit: Number(parsed.limit) }
-              : {})
+              : {}),
+            ...(app ? { app } : {})
           }
           response = await this.handler.readHistory(req)
         } else if (parsed.action === 'download_resource') {
@@ -303,20 +311,40 @@ export class IpcServer {
             typeof this.handler.downloadResource === 'function',
             '当前实例未启用附件按需下载接口'
           )
-          requireThat(
-            parsed.messageId === undefined &&
-              parsed.message_id === undefined &&
-              parsed.fileKey === undefined &&
-              parsed.file_key === undefined &&
-              parsed.imageKey === undefined &&
-              parsed.image_key === undefined &&
-              parsed.chatId === undefined &&
-              parsed.chat_id === undefined,
-            '附件下载仅接受本轮签发的 handle，不允许指定任意消息或资源键'
-          )
+          const message =
+            typeof parsed.message === 'string' && parsed.message.trim()
+              ? parsed.message.trim()
+              : typeof parsed.messageId === 'string' && parsed.messageId.trim()
+                ? parsed.messageId.trim()
+                : typeof parsed.message_id === 'string' && parsed.message_id.trim()
+                  ? parsed.message_id.trim()
+                  : ''
+          const key =
+            typeof parsed.key === 'string' && parsed.key.trim()
+              ? parsed.key.trim()
+              : typeof parsed.fileKey === 'string' && parsed.fileKey.trim()
+                ? parsed.fileKey.trim()
+                : typeof parsed.file_key === 'string' && parsed.file_key.trim()
+                  ? parsed.file_key.trim()
+                  : typeof parsed.imageKey === 'string' && parsed.imageKey.trim()
+                    ? parsed.imageKey.trim()
+                    : typeof parsed.image_key === 'string' && parsed.image_key.trim()
+                      ? parsed.image_key.trim()
+                      : undefined
+          const type =
+            typeof parsed.type === 'string' && parsed.type.trim()
+              ? (parsed.type.trim() as 'image' | 'file')
+              : undefined
+          const app =
+            typeof parsed.app === 'string' && parsed.app.trim() ? parsed.app.trim() : undefined
           const req: DownloadResourceRequest = {
-            scopeToken: typeof parsed.scopeToken === 'string' ? parsed.scopeToken.trim() : '',
-            handle: typeof parsed.handle === 'string' ? parsed.handle.trim() : ''
+            message,
+            ...(key ? { key } : {}),
+            ...(parsed.index !== undefined && parsed.index !== null
+              ? { index: Number(parsed.index) }
+              : {}),
+            ...(type ? { type } : {}),
+            ...(app ? { app } : {})
           }
           response = await this.handler.downloadResource(req)
         } else {

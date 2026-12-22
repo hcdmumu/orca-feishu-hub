@@ -1,5 +1,4 @@
 import { historyPage } from './scoped-history'
-import type { ScopedContextStore } from './scoped-context'
 import {
   collectPollableAutoWatchChatIds,
   diagnoseAutoWatchMatch,
@@ -547,11 +546,11 @@ export class Engine {
     private clock: () => number = () => Date.now(),
     private knownIdentitiesProvider?: () => readonly Named[],
     private managedBotIdentitiesProvider?: () => readonly Named[],
-    private scopedContext?: {
-      store: ScopedContextStore
-      helperPath: () => string | undefined
+    private contextHelper?: {
+      command: () => string | undefined
       ipcDir?: () => string | undefined
       isReady?: () => boolean
+      onObserveMessage?: (msg: Msg, chatId?: string) => void
     }
   ) {}
   private managedIds(): ReadonlySet<string> {
@@ -604,11 +603,6 @@ export class Engine {
   }
   stop() {
     this.closing = true
-    if (this.scopedContext) {
-      for (const jobId of Object.keys(this.s.jobs)) {
-        this.scopedContext.store.revokeByJob(jobId)
-      }
-    }
     this.debounceBuckets.clear()
     this.autoWatchPollRooms.clear()
     this.polledMessageIds.clear()
@@ -1715,7 +1709,6 @@ export class Engine {
   }
   async maintain() {
     const now = this.clock()
-    this.scopedContext?.store.prune(now)
     for (const c of Object.values(this.s.cards)) {
       if (c.receipt && !c.sent && this.s.jobs[c.job]?.stage !== 'review' && now - c.at! < 30 * minute)
         await this.ack(c.token).catch(() => {})
@@ -1931,42 +1924,12 @@ export class Engine {
           const logNote = (note: string) => {
             void this.db.edit((s) => log(s, note)).catch(() => {})
           }
-          const helperPath =
-            this.scopedContext &&
-            (!this.scopedContext.isReady || this.scopedContext.isReady())
-              ? this.scopedContext.helperPath()
+          const helperCmd =
+            this.contextHelper &&
+            (!this.contextHelper.isReady || this.contextHelper.isReady())
+              ? this.contextHelper.command()
               : undefined
-          const scopedGrant =
-            this.scopedContext && helperPath
-              ? this.scopedContext.store.issue({
-                  jobId: id,
-                  input: j.input,
-                  io: this.io,
-                  resolveSpeaker: (msg) => this.resolveMsgSpeaker(j.input, msg),
-                  isAuthorized: () => {
-                    const cur = this.s.jobs[id]
-                    const topic = cur ? this.s.topics[cur.topic] : undefined
-                    return (
-                      !this.closing &&
-                      !!cur &&
-                      cur.stage !== 'done' &&
-                      cur.stage !== 'review' &&
-                      !!topic &&
-                      permitted(this.s, topic, cur.input)
-                    )
-                  },
-                  dirSlug: j.dir,
-                  onDirCreated: (slug) => {
-                    void this.db
-                      .edit((s) => {
-                        if (s.jobs[id] && !s.jobs[id].dir) s.jobs[id].dir = slug
-                      })
-                      .catch(() => {})
-                  },
-                  onLog: logNote
-                })
-              : undefined
-          const ipcDirOverride = this.scopedContext?.ipcDir?.()
+          const ipcDirOverride = this.contextHelper?.ipcDir?.()
           const data = await context(
             this.io,
             t,
@@ -1983,25 +1946,20 @@ export class Engine {
               ignoreWatermark,
               ambientMessages,
               ...(sourceRoomName ? { sourceRoomName } : {}),
-              ...(scopedGrant && helperPath
+              ...(helperCmd
                 ? {
                     ipcContext: {
-                      helperPath,
-                      scopeToken: scopedGrant.token,
-                      ...(ipcDirOverride ? { ipcDir: ipcDirOverride } : {}),
-                      hasThread: Boolean(j.input.thread)
-                    },
-                    registerResource: (msg, r) =>
-                      this.scopedContext!.store.registerResource(scopedGrant.token, msg, r),
-                    anonBots: scopedGrant.anonBots
+                      command: helperCmd,
+                      ...(ipcDirOverride ? { ipcDir: ipcDirOverride } : {})
+                    }
                   }
+                : {}),
+              ...(this.contextHelper?.onObserveMessage
+                ? { onObserveMessage: this.contextHelper.onObserveMessage }
                 : {}),
               onLog: logNote
             }
           )
-          if (data.dir && scopedGrant) {
-            this.scopedContext?.store.setDirSlug(id, data.dir)
-          }
           this.assert(j)
           await this.db.edit((s) => {
             const a = s.jobs[id]
@@ -2377,7 +2335,6 @@ export class Engine {
             ).catch(() => '回复已自动脱敏发送')
           : ''
         const now = this.clock()
-        this.scopedContext?.store.revokeByJob(id)
         await this.db.edit((s) => {
           const a = s.jobs[id],
             topic = s.topics[j.topic]
@@ -2418,9 +2375,6 @@ export class Engine {
           !(e instanceof Issue) &&
           (j.attempt || 0) < 5)
       await this.issue(id, e, !retry)
-      if (!retry) {
-        this.scopedContext?.store.revokeByJob(id)
-      }
       if (stage === 'queued') {
         const dirSlug = curJob?.dir
         await clean(id, dirSlug ? { dirSlug } : undefined).catch(() => {})
@@ -4065,7 +4019,6 @@ export class Engine {
     }
   }
   async resolve(id: string, action: 'discard' | 'redeliver') {
-    if (action === 'discard') this.scopedContext?.store.revokeByJob(id)
     await this.db.edit((s) => {
       const j = s.jobs[id]
       requireThat(j?.stage === 'review', '仅处理待核对记录')

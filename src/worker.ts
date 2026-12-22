@@ -25,13 +25,15 @@ import {
   type SendAndBindRequest,
   type SendAndBindResult
 } from './ipc'
+import { resolveContextCommand } from './context'
 import {
-  ScopedContextStore,
+  ContextIpcService,
+  type ContextRobotAdapter,
   type DownloadResourceRequest,
   type DownloadResourceResult,
   type ReadHistoryRequest,
   type ReadHistoryResult
-} from './scoped-context'
+} from './context-ipc'
 import {
   diagnostic,
   log,
@@ -157,7 +159,7 @@ export function makePairingCode(): string {
 export class Controller implements IpcHandler {
   readonly accounts: Accounts
   readonly cardCache: SharedCardTextCache
-  readonly scopedContext = new ScopedContextStore()
+  readonly contextIpc: ContextIpcService
   private catalog = new Serial()
   private indicators = new Serial()
   private stopped = false
@@ -166,6 +168,7 @@ export class Controller implements IpcHandler {
   private bots: NativeBots
   private ipc?: IpcServer
   private ipcCustomDir?: string
+  private cleanupTimer?: ReturnType<typeof setInterval>
   private platform: Platform
   constructor(
     private host: OrcaWorkerApi,
@@ -177,6 +180,10 @@ export class Controller implements IpcHandler {
     this.cardCache = new SharedCardTextCache(800, {
       load: () => this.host.storage.get(CARD_CACHE_STORAGE_KEY),
       save: (entries) => this.host.storage.set(CARD_CACHE_STORAGE_KEY, entries)
+    })
+    this.contextIpc = new ContextIpcService({
+      robots: () => [...this.entries.values()].map((r) => r.contextAdapter()),
+      managedBotIdentities: () => this.managedBotIdentities()
     })
     this.platform = platform || {
       connect,
@@ -190,6 +197,14 @@ export class Controller implements IpcHandler {
       this.ipc = new IpcServer(this, dirOverride)
     }
     const ok = await this.ipc.start()
+    if (ok && !this.cleanupTimer) {
+      this.cleanupTimer = setInterval(() => {
+        void this.contextIpc.pruneExpiredDownloads().catch(() => {})
+      }, 60_000)
+      if (typeof (this.cleanupTimer as any).unref === 'function') {
+        ;(this.cleanupTimer as any).unref()
+      }
+    }
     this.host.panels.post('update', {})
     return ok
   }
@@ -207,11 +222,11 @@ export class Controller implements IpcHandler {
   }
   async readHistory(req: ReadHistoryRequest): Promise<ReadHistoryResult> {
     requireThat(!this.stopped, '插件正在关闭')
-    return this.scopedContext.readHistory(req)
+    return this.contextIpc.readHistory(req)
   }
   async downloadResource(req: DownloadResourceRequest): Promise<DownloadResourceResult> {
     requireThat(!this.stopped, '插件正在关闭')
-    return this.scopedContext.downloadResource(req)
+    return this.contextIpc.downloadResource(req)
   }
   ipcApps(): IpcAppSummary[] {
     return [...this.entries.values()]
@@ -468,9 +483,13 @@ export class Controller implements IpcHandler {
   }
   async shutdown() {
     this.stopped = true
-    this.scopedContext.revokeAll()
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer)
+      this.cleanupTimer = undefined
+    }
     await this.ipc?.stop().catch(() => {})
     await Promise.allSettled([...this.entries.values()].map((e) => e.shutdown()))
+    await this.contextIpc.pruneExpiredDownloads().catch(() => {})
     await this.cardCache.flush().catch(() => {})
     await this.indicators.run(async () => {})
   }
@@ -531,6 +550,31 @@ class Robot {
   }
   hasTransport() {
     return !!this.io && typeof this.io.sendMessage === 'function'
+  }
+  contextAdapter(): ContextRobotAdapter {
+    const knownRooms = new Set<string>()
+    for (const g of this.groups) if (g?.id) knownRooms.add(g.id)
+    for (const t of Object.values(this.s.topics)) if (t?.room) knownRooms.add(t.room)
+    const aliases: string[] = []
+    for (const f of this.s.rules.features) {
+      if (f.alias) aliases.push(f.alias)
+      if (f.name) aliases.push(f.name)
+      if (f.bot) aliases.push(f.bot)
+    }
+    return {
+      key: this.key,
+      appId: this.s.identity.app,
+      name: this.s.identity.name,
+      tenant: this.s.identity.tenant,
+      online: !this.stopped && this.status === '在线' && Boolean(this.io),
+      io: this.io,
+      aliases,
+      knownRooms,
+      knownIdentities: () => [...(this.s.directory?.people || []), ...this.people],
+      onLog: (note: string) => {
+        void this.db.edit((s) => log(s, note)).catch(() => {})
+      }
+    }
   }
   allowsOutboundRoom(chatId: string): boolean {
     const feats = this.s.rules.features
@@ -593,6 +637,7 @@ class Robot {
       reqKey,
       mentions.length ? { mentions } : undefined
     )
+    this.owner.contextIpc.rememberChatApp(chatId, this.s.identity.app)
     const now = Date.now()
     const channel = { room: chatId, dm: false, actor: this.s.identity.owner }
     const topicKey = ref(channel, delivery.id)
@@ -946,10 +991,10 @@ class Robot {
       () => this.people,
       () => this.owner.managedBotIdentities(),
       {
-        store: this.owner.scopedContext,
-        helperPath: () => resolveContextHelperPath(),
+        command: () => resolveContextCommand({ helperPath: resolveContextHelperPath() }),
         ipcDir: () => this.owner.ipcDirOverride(),
-        isReady: () => this.owner.ipcReady()
+        isReady: () => this.owner.ipcReady(),
+        onObserveMessage: (msg, chatId) => this.owner.contextIpc.rememberMessage(msg, app, chatId)
       }
     )
     if (initiallyPaired) await engine.recover()
@@ -965,6 +1010,7 @@ class Robot {
           )
         const m: Incoming | undefined = message(e, this.s.identity.self, { allowAutoWatch })
         if (!m || m.app !== app) return
+        this.owner.contextIpc.rememberInbound(app, m)
         if (!this.paired) {
           const pair = this.ensurePairing()
           if (

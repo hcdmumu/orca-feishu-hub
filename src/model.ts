@@ -1049,27 +1049,22 @@ export function redactSecrets(x: string): { text: string; matched: string[] } {
     }
   )
   replaceWith(
-    /(?<![A-Za-z0-9_-])fhs_[a-f0-9]{16,64}(?![A-Za-z0-9_-])/gi,
-    '补读临时令牌',
-    '[已脱敏]'
-  )
-  replaceWith(
-    /(?:~|(?:\/[^\s/"'`<>()（）\[\]【】，。；：！？、]+)*)\/[^\s/"'`<>()（）\[\]【】，。；：！？、]*feishu-hub-(?:context|send)\.mjs/gi,
+    /(?:~|(?:\/(?:Application Support|[^\s/"'`<>()（）\[\]【】，。；：！？、])+)+)\/[^\s/"'`<>()（）\[\]【】，。；：！？、]*feishu-hub-(?:context|send)\.mjs/gi,
     '本机工具路径',
     '[已脱敏]'
   )
   replaceWith(
-    /(?:~|(?:\/[^\s/"'`<>()（）\[\]【】，。；：！？、]+)*)\/Library\/Application Support\/orca\/feishu-hub(?:\/[^\s"'`<>()（）\[\]【】，。；：！？、]*)?/gi,
+    /(?:~|(?:\/(?:Application Support|[^\s/"'`<>()（）\[\]【】，。；：！？、])+)*)\/Library\/Application Support\/orca\/feishu-hub(?:\/[^\s"'`<>()（）\[\]【】，。；：！？、]*)?/gi,
     '本机桥接路径',
     '[已脱敏]'
   )
   replaceWith(
-    /(?:~|(?:\/[^\s/"'`<>()（）\[\]【】，。；：！？、]+)*)\/feishu-hub\/(?:ipc\.sock|ipc\.token)/gi,
+    /(?:~|(?:\/(?:Application Support|[^\s/"'`<>()（）\[\]【】，。；：！？、])+)+)\/(?:ipc\.sock|ipc\.token)/gi,
     '本机桥接路径',
     '[已脱敏]'
   )
   replaceWith(
-    /(?:~|(?:\/[^\s/"'`<>()（）\[\]【】，。；：！？、]+)*)\/\.orca\/feishu-tmp(?:\/[^\s"'`<>()（）\[\]【】，。；：！？、]*)?/gi,
+    /(?:~|(?:\/(?:Application Support|[^\s/"'`<>()（）\[\]【】，。；：！？、])+)*)\/\.orca\/feishu-tmp(?:\/[^\s"'`<>()（）\[\]【】，。；：！？、]*)?/gi,
     '本机临时附件路径',
     '[已脱敏]'
   )

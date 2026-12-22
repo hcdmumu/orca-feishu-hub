@@ -25,7 +25,7 @@ import {
 import { Engine } from '../src/engine'
 import { Store } from '../src/store'
 import { IpcServer } from '../src/ipc'
-import { ScopedContextStore } from '../src/scoped-context'
+import { ContextIpcService } from '../src/context-ipc'
 import { historyPage } from '../src/scoped-history'
 import { historyGrant, marker, NativeBots, parseHistoryGrant } from '../src/orca'
 import { Controller } from '../src/worker'
@@ -442,11 +442,11 @@ test('P0-3: 机器人真实名称解析链（sender_i18n_names / 托管兄弟机
   await engine.receive(incoming({ id: 'm_ask', time: base + 9000, text: '总结一下谁说了什么' }))
   await engine.tick()
   const prompt = bot.calls[0].text
-  assert(prompt.includes('叶小码-研发[bot]: 我查了研发代码'), prompt)
-  assert(prompt.includes('监控告警机器人[bot]: 线上告警触发'), prompt)
-  assert(prompt.includes('外部机器人A[bot]: Webhook 通知一'), prompt)
-  assert(prompt.includes('外部机器人B[bot]: Webhook 通知二'), prompt)
-  assert(prompt.includes('外部机器人A[bot]: Webhook 再次发言'), prompt)
+  assert(prompt.includes('叶小码-研发[bot] (h1): 我查了研发代码'), prompt)
+  assert(prompt.includes('监控告警机器人[bot] (h2): 线上告警触发'), prompt)
+  assert(prompt.includes('外部机器人A[bot] (h3): Webhook 通知一'), prompt)
+  assert(prompt.includes('外部机器人B[bot] (h4): Webhook 通知二'), prompt)
+  assert(prompt.includes('外部机器人A[bot] (h5): Webhook 再次发言'), prompt)
   assert(!prompt.includes('cli_wh_111') && !prompt.includes('cli_wh_222'), 'Must never leak raw bot IDs')
 })
 
@@ -526,18 +526,17 @@ test('P0-4: 纯附件历史占位行 + 分级下载不盲下群历史附件 + �
   const job: Job = { id: uid(), topic: 'tk', input: m, stage: 'queued', start: now }
   const topic = { room: m.room, dm: false, cursor: 0, seen: [] } as unknown as Topic
 
-  let handleSeq = 0
   const res = await context(f.io, topic, job, 10, () => {}, {
-    registerResource: (_msg, r) => (r.mediaType === 'audio' ? undefined : 'res_' + ++handleSeq),
     onLog: (note) => logs.push(note)
   })
   await clean(job.id, res.dir ? { dirSlug: res.dir } : undefined)
 
   // Only current message files attempted; history files were NOT blindly downloaded!
   assert.deepEqual(downloadedKeys, ['fk_403', 'fk_exe'])
-  assert(res.prompt.includes('叶小码-研发[bot]: [发送了文件：reply.md（handle=res_1）]'), res.prompt)
-  assert(res.prompt.includes('产品: [发送了图片（handle=res_2）]'), res.prompt)
-  assert(res.prompt.includes('产品: [发送了语音]'), res.prompt)
+  assert(res.prompt.includes('叶小码-研发[bot] (h_pure_file): [发送了文件：reply.md]'), res.prompt)
+  assert(res.prompt.includes('产品 (h_pure_img): [发送了图片]'), res.prompt)
+  assert(res.prompt.includes('产品 (h_audio): [发送了语音]'), res.prompt)
+  assert(!res.prompt.includes('handle=res_'), 'v2.6.0-rc.19 must not emit legacy handle=res_N')
   assert(res.partial.includes('资料1 未能读取（secret.yaml：缺少附件读取权限 im:resource）'), res.partial)
   assert(res.partial.includes('资料2 未能读取（tool.exe：暂不支持该格式(.exe)）'), res.partial)
   assert.equal(logs.length, 2)
@@ -634,25 +633,50 @@ test('P0-5: 无标签完成态 1 次自动纠偏 + 二次仍无标签明确终�
       resolveSpeaker: async (msg) => (msg.senderId === 'cli_ops' ? '叶小码-运维' : '')
     }
   )
-  assert(page.text.includes('叶小码-运维[bot]: [发送了文件：trace.log]'), page.text)
+  assert(page.text.includes('叶小码-运维[bot] (old_1): [发送了文件：trace.log]'), page.text)
 })
 
-test('IPC 限域轮内补读全闭环：read_history + download_resource + bin/feishu-hub-context.mjs + 越权拦截 + Turn 2 令牌刷新 + 出站脱敏', async () => {
+test('IPC 无状态轮内补读闭环（v2.6.0-rc.19 升级回归）：read_history + download_resource + bin/feishu-hub-context.mjs + Turn 2 锚点 + 出站脱敏', async () => {
   const ipcDir = mkdtempSync(join(tmpdir(), 'fh-ctx-ipc-'))
   const tmpRoot = mkdtempSync(join(tmpdir(), 'fh-ctx-tmp-'))
   const origTmpEnv = process.env.FEISHU_HUB_TMP_DIR
   process.env.FEISHU_HUB_TMP_DIR = tmpRoot
 
   let now = Date.now()
-  const scopedStore = new ScopedContextStore(() => now)
+  const s = config()
+  s.rules.features[0].mode = '简洁文本'
+  s.rules.history = 1
+  const db = new Store(s, async () => {})
+  const bot = new Bot()
+  const io = new IO()
+  const contextIpc = new ContextIpcService({
+    robots: () => [
+      {
+        key: 'r1',
+        appId: s.identity.app,
+        name: s.identity.name,
+        tenant: s.identity.tenant,
+        online: true,
+        io,
+        aliases: ['画像'],
+        knownRooms: new Set(['project']),
+        knownIdentities: () => []
+      }
+    ],
+    managedBotIdentities: () => [
+      { id: 'cli_sibling', appId: 'cli_sibling', name: '叶小码-研发', kind: 'bot' }
+    ],
+    clock: () => now,
+    tmpRoot: () => tmpRoot
+  })
   const ipc = new IpcServer(
     {
       ipcApps: () => [],
       sendAndBind: async () => {
         throw Error('unused')
       },
-      readHistory: (req) => scopedStore.readHistory(req),
-      downloadResource: (req) => scopedStore.downloadResource(req)
+      readHistory: (req) => contextIpc.readHistory(req),
+      downloadResource: (req) => contextIpc.downloadResource(req)
     },
     ipcDir
   )
@@ -662,12 +686,6 @@ test('IPC 限域轮内补读全闭环：read_history + download_resource + bin/f
   const ipcToken = readFileSync(join(ipcDir, 'ipc.token'), 'utf8').trim()
 
   try {
-    const s = config()
-    s.rules.features[0].mode = '简洁文本'
-    s.rules.history = 1
-    const db = new Store(s, async () => {})
-    const bot = new Bot()
-    const io = new IO()
     const engine = new Engine(
       db,
       bot,
@@ -678,10 +696,10 @@ test('IPC 限域轮内补读全闭环：read_history + download_resource + bin/f
       undefined,
       () => [{ id: 'cli_sibling', appId: 'cli_sibling', name: '叶小码-研发', kind: 'bot' }],
       {
-        store: scopedStore,
-        helperPath: () => helperPath,
+        command: () => `node ${JSON.stringify(helperPath)}`,
         ipcDir: () => ipcDir,
-        isReady: () => true
+        isReady: () => true,
+        onObserveMessage: (msg, chatId) => contextIpc.rememberMessage(msg, s.identity.app, chatId)
       }
     )
 
@@ -719,38 +737,37 @@ test('IPC 限域轮内补读全闭环：read_history + download_resource + bin/f
         .sort((a, b) => b.time - a.time)
         .slice(0, limit)
     }
+    io.fetchMessage = async (id) => {
+      const hit = allMsgs.find((x) => x.id === id)
+      return { chatId: 'project', msgs: hit ? [hit] : [] }
+    }
     io.file = async (_id, r) => {
       if (r.key === 'fk_recent_yml') return Buffer.from('timeout: 30s\n', 'utf8')
       if (r.key === 'fk_arch_md') return Buffer.from('# Arch Doc\nOK\n', 'utf8')
       throw Error('unexpected key')
     }
 
-    // Turn 1: prompt has [轮内按需补读], helper path, scope_token, and res_1 handle for config.yaml
+    // Turn 1: prompt starts with [飞书锚点], includes helper command, no fhs_ token, no handle=res_N
     await engine.receive(incoming({ id: 'm_turn_1', time: tBase + 5000, text: '可以处理吗？' }))
     await engine.tick()
     const p1 = bot.calls[0].text
-    assert(p1.includes('[轮内按需补读]'), p1)
+    assert(p1.startsWith('[飞书锚点] chat_id=project | message_id=m_turn_1'), p1)
     assert(p1.includes(helperPath), p1)
+    assert(!p1.includes('fhs_'), 'Must not emit fhs_ token')
     assert(!p1.includes('[FT-READ-'), 'Should replace legacy FT-READ prompt when IPC context is ready')
-    assert(p1.includes('config.yaml（handle=res_1）'), p1)
+    assert(p1.includes('叶小码-研发[bot] (m_recent_1): 刚才讨论的细节 [附：文件 config.yaml]'), p1)
 
-    const tokenMatch = p1.match(/--token (fhs_[0-9a-f]{32})/)
-    assert(tokenMatch, 'Prompt must carry fhs_ scope token')
-    const scopeToken1 = tokenMatch[1]
-
-    // 1. CLI helper: download res_1 (compact output)
+    // 1. CLI helper: download single attachment by --message only (no --chat, no --key)
     const dl1 = await runNodeScript([
       helperPath,
       'download',
-      '--token',
-      scopeToken1,
-      '--handle',
-      'res_1',
+      '--message',
+      'm_recent_1',
       '--ipc-dir',
       ipcDir
     ])
     assert.equal(dl1.code, 0, dl1.stderr)
-    assert(dl1.stdout.includes('[已下载附件 handle=res_1 name=config.yaml type=.yaml'), dl1.stdout)
+    assert(dl1.stdout.includes('[已下载附件 message=m_recent_1 name=config.yaml type=.yaml'), dl1.stdout)
     const pathMatch = dl1.stdout.match(/^path:\s+(.+)$/m)
     assert(pathMatch, dl1.stdout)
     const dlPath1 = pathMatch[1].trim()
@@ -758,34 +775,30 @@ test('IPC 限域轮内补读全闭环：read_history + download_resource + bin/f
     assert.equal(await readFile(dlPath1, 'utf8'), 'timeout: 30s\n')
     assert.equal((await stat(dlPath1)).mode & 511, 0o600)
 
-    // 2. CLI helper: history --scope room --before <tBase+3000> --limit 10 (--json and compact)
+    // 2. CLI helper: history --chat project --before m_recent_1 --limit 10
     const histCompact = await runNodeScript([
       helperPath,
       'history',
-      '--token',
-      scopeToken1,
-      '--scope',
-      'room',
+      '--chat',
+      'project',
       '--before',
-      String(tBase + 3000),
+      'm_recent_1',
       '--limit',
       '10',
       '--ipc-dir',
       ipcDir
     ])
     assert.equal(histCompact.code, 0, histCompact.stderr)
-    assert(histCompact.stdout.includes('[补读结果 scope=room count=2'), histCompact.stdout)
+    assert(histCompact.stdout.includes('[补读结果 chat=project count=2 nextBefore=m_old_1]'), histCompact.stdout)
     assert(histCompact.stdout.includes('最早的架构背景说明'), histCompact.stdout)
-    assert(histCompact.stdout.includes('叶小码-研发[bot]: [发送了文件：arch.md（handle=res_2）]'), histCompact.stdout)
+    assert(histCompact.stdout.includes('叶小码-研发[bot] (m_old_2): [发送了文件：arch.md]'), histCompact.stdout)
 
-    // Download handle minted during read_history (res_2 -> arch.md) in JSON mode
+    // Download attachment from history message in JSON mode
     const dl2 = await runNodeScript([
       helperPath,
       'download',
-      '--token',
-      scopeToken1,
-      '--handle',
-      'res_2',
+      '--message',
+      'm_old_2',
       '--ipc-dir',
       ipcDir,
       '--json'
@@ -796,45 +809,16 @@ test('IPC 限域轮内补读全闭环：read_history + download_resource + bin/f
     assert.equal(dl2Json.name, 'arch.md')
     assert.equal(await readFile(dl2Json.path, 'utf8'), '# Arch Doc\nOK\n')
 
-    // 3. Security checks: cross-room / arbitrary chatId / messageId / forged handle / thread scope rejected
-    const badChat = await sendIpcRaw(ipc.socketPath, {
-      token: ipcToken,
+    // 3. Invalid IPC token rejected
+    const badAuth = await sendIpcRaw(ipc.socketPath, {
+      token: 'wrong-token',
       action: 'read_history',
-      scopeToken: scopeToken1,
-      chatId: 'oc_other_secret_group'
+      chat: 'project'
     })
-    assert.equal(badChat.ok, false)
-    assert(badChat.error.includes('不允许指定任意群聊'))
+    assert.equal(badAuth.ok, false)
+    assert(badAuth.error.includes('鉴权失败'))
 
-    const badFileKey = await sendIpcRaw(ipc.socketPath, {
-      token: ipcToken,
-      action: 'download_resource',
-      scopeToken: scopeToken1,
-      handle: 'res_1',
-      fileKey: 'fk_arbitrary'
-    })
-    assert.equal(badFileKey.ok, false)
-    assert(badFileKey.error.includes('不允许指定任意消息或资源键'))
-
-    const forgedHandle = await sendIpcRaw(ipc.socketPath, {
-      token: ipcToken,
-      action: 'download_resource',
-      scopeToken: scopeToken1,
-      handle: 'res_999'
-    })
-    assert.equal(forgedHandle.ok, false)
-    assert(forgedHandle.error.includes('无效或未授权的附件句柄'))
-
-    const badThread = await sendIpcRaw(ipc.socketPath, {
-      token: ipcToken,
-      action: 'read_history',
-      scopeToken: scopeToken1,
-      scope: 'thread'
-    })
-    assert.equal(badThread.ok, false)
-    assert(badThread.error.includes('不在话题内'))
-
-    // 4. Finish Turn 1 -> scope_token immediately revoked!
+    // 4. Finish Turn 1 -> stateless IPC STILL works after Turn 1 finishes (no expiration!)
     bot.status = { answer: '可以处理，已完成检查。' }
     await engine.tick()
     assert.equal(Object.values(db.state.jobs)[0].stage, 'done')
@@ -842,19 +826,18 @@ test('IPC 限域轮内补读全闭环：read_history + download_resource + bin/f
     const afterDone = await sendIpcRaw(ipc.socketPath, {
       token: ipcToken,
       action: 'read_history',
-      scopeToken: scopeToken1
+      chat: 'project',
+      before: 'm_recent_1'
     })
-    assert.equal(afterDone.ok, false)
-    assert(afterDone.error.includes('不存在或已失效'))
+    assert.equal(afterDone.ok, true)
+    assert.equal(afterDone.count, 2)
 
-    // Wait 15m TTL -> maintain() cleans up dir created by download_resource!
-    const job1 = Object.values(db.state.jobs)[0]
-    assert(job1.dir, 'download_resource must register j.dir for 15-min TTL cleanup')
+    // Wait 15m TTL -> pruneExpiredDownloads() cleans up downloaded temp dirs
     now += ATTACHMENT_TTL_MS + 1000
-    await engine.maintain()
-    await assert.rejects(stat(folder(job1.id, tmpRoot)))
+    await contextIpc.pruneExpiredDownloads(now)
+    await assert.rejects(stat(dlPath1))
 
-    // 5. Turn 2 follow-up in same thread -> lightweight 1-line token refresh (does NOT repeat full rules)
+    // 5. Turn 2 follow-up in same thread -> top 1-line anchor only, NO repeated rules, NO dynamic tokens
     const threadId = io.sends[0].thread!
     await engine.receive(
       incoming({
@@ -867,31 +850,17 @@ test('IPC 限域轮内补读全闭环：read_history + download_resource + bin/f
     )
     await engine.tick()
     const p2 = bot.calls[1].text
+    assert(p2.startsWith(`[飞书锚点] chat_id=project | message_id=m_turn_2 | thread_id=${threadId}`), p2)
     assert(!p2.includes('[飞书桥接规则]'), 'Turn 2 must not repeat bridge rules')
-    assert(!p2.includes('- 读更早历史：'), 'Turn 2 must not repeat full IPC command block')
-    assert(p2.includes('[本轮补读令牌]'), p2)
-    const tokenMatch2 = p2.match(/--token (fhs_[0-9a-f]{32})/)
-    assert(tokenMatch2 && tokenMatch2[1] !== scopeToken1, 'Turn 2 must get a fresh scope token')
+    assert(!p2.includes('fhs_'), 'Turn 2 must not carry any dynamic token')
 
-    // Expired token rejection
-    now += 31 * 60 * 1000
-    const expiredRes = await sendIpcRaw(ipc.socketPath, {
-      token: ipcToken,
-      action: 'read_history',
-      scopeToken: tokenMatch2[1]
-    })
-    assert.equal(expiredRes.ok, false)
-    assert(expiredRes.error.includes('已过期'))
-
-    // 6. Outbound redaction protects fhs_ scope_token and helper / IPC paths
-    const leakText = `令牌 ${scopeToken1}，脚本 ${helperPath}，IPC ~/Library/Application Support/orca/feishu-hub/ipc.token`
+    // 6. Outbound redaction protects helper absolute paths & IPC paths without blocking normal prose words
+    const leakText = `脚本 ${helperPath}，IPC ~/Library/Application Support/orca/feishu-hub/ipc.token`
     assert.equal(safe(leakText), false)
     const redacted = sanitizeOutbound(leakText)
     assert.equal(redacted.ok, true)
-    assert(!redacted.text.includes(scopeToken1), redacted.text)
     assert(!redacted.text.includes('feishu-hub-context.mjs'), redacted.text)
     assert(!redacted.text.includes('ipc.token'), redacted.text)
-    assert(redacted.redacted.includes('补读临时令牌'))
     assert(redacted.redacted.includes('本机工具路径'))
     assert(redacted.redacted.includes('本机桥接路径'))
     assert(redactSecrets('/tmp/x/bin/feishu-hub-send.mjs').matched.includes('本机工具路径'))
@@ -1110,7 +1079,24 @@ test('P0-6: 群主线预取、首次入话题与 IPC read_history --scope room �
   s.rules.history = 2
   const db = new Store(s, async () => {})
   const bot = new Bot()
-  const scopedStore = new ScopedContextStore()
+  const contextIpc = new ContextIpcService({
+    robots: () => [
+      {
+        key: 'shuji',
+        appId: ownAppId,
+        name: ownName,
+        tenant: 'tenant',
+        online: true,
+        io: feishu,
+        aliases: ['数基'],
+        knownRooms: new Set(['oc_super_agent']),
+        knownIdentities: () => []
+      }
+    ],
+    managedBotIdentities: () => [
+      { id: ownOpenId, openId: ownOpenId, appId: ownAppId, name: ownName, kind: 'bot' }
+    ]
+  })
   const helperPath = resolve('scripts/feishu-hub-context.mjs')
   const engine = new Engine(
     db,
@@ -1122,9 +1108,9 @@ test('P0-6: 群主线预取、首次入话题与 IPC read_history --scope room �
     undefined,
     () => [{ id: ownOpenId, openId: ownOpenId, appId: ownAppId, name: ownName, kind: 'bot' }],
     {
-      store: scopedStore,
-      helperPath: () => helperPath,
-      isReady: () => true
+      command: () => `node ${JSON.stringify(helperPath)}`,
+      isReady: () => true,
+      onObserveMessage: (msg, chatId) => contextIpc.rememberMessage(msg, ownAppId, chatId)
     }
   )
 
@@ -1139,25 +1125,31 @@ test('P0-6: 群主线预取、首次入话题与 IPC read_history --scope room �
   )
   await engine.tick()
   const prompt = bot.calls[0].text
-  assert(prompt.includes('叶小码-数基[bot]: 【方案四】已完成索引优化验证，P99 从 820ms 降至 45ms。'), prompt)
-  assert(prompt.includes('叶小码-数基[bot]: 【方案三】外发通知：灰度已切流 20%。'), prompt)
+  assert(
+    prompt.includes('叶小码-数基[bot] (om_own_card_recent): 【方案四】已完成索引优化验证，P99 从 820ms 降至 45ms。'),
+    prompt
+  )
+  assert(
+    prompt.includes('叶小码-数基[bot] (om_own_send_msg): 【方案三】外发通知：灰度已切流 20%。'),
+    prompt
+  )
   assert(!prompt.includes('正在处理…'), 'Transient progress card must be filtered out')
   assert(!prompt.includes('已收到'), 'Transient ack text must be filtered out')
   assert(!prompt.includes('请升级至最新版本客户端'), 'Degraded placeholder must be restored from shared cache')
 
-  // 2. Scoped IPC read_history --scope room also retains earlier m.own card message with real bot name & cache restoration
-  const tokenMatch = prompt.match(/--token (fhs_[0-9a-f]{32})/)
-  assert(tokenMatch)
-  const earlier = await scopedStore.readHistory({
-    scopeToken: tokenMatch[1],
-    scope: 'room',
-    before: base + 3000,
+  // 2. Stateless IPC read_history also retains earlier m.own card message with real bot name & cache restoration
+  const earlier = await contextIpc.readHistory({
+    chat: 'oc_super_agent',
+    before: 'om_own_send_msg',
     limit: 10
   })
   assert.equal(earlier.ok, true)
   assert.equal(earlier.count, 1)
+  assert.equal(earlier.nextBefore, 'om_own_card_old')
   assert(
-    earlier.text.includes('叶小码-数基[bot]: 【方案二】建议直接走增量水位线 + 限域 IPC 补读，无需暴露密钥。'),
+    earlier.text.includes(
+      '叶小码-数基[bot] (om_own_card_old): 【方案二】建议直接走增量水位线 + 限域 IPC 补读，无需暴露密钥。'
+    ),
     earlier.text
   )
 

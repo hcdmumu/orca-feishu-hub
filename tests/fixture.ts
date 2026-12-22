@@ -165,6 +165,7 @@ export class IO implements Transport {
   roomName?: (room: string) => Promise<string | undefined>
   resolveBotName?: Transport['resolveBotName']
   pollRoomBotMessages?: Transport['pollRoomBotMessages']
+  fetchMessage?: Transport['fetchMessage']
   upload?: Transport['upload']
   async react(m: Incoming, emoji: string) {
     this.reactions.push(emoji)
