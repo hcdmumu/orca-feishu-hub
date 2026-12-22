@@ -129,7 +129,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.14/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.15/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -162,7 +162,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.14', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.15', { recursive: true })
   const url = await ready
   if (driver === 'orca') {
     page = (await command('tab', 'create', '--url', url + '/')).browserPageId

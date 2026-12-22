@@ -987,10 +987,12 @@ export function route(
 }
 // Correlation syntax is reserved, not the ordinary FT- business prefix.
 // Match both bare protocol tokens and malformed or repeated control envelopes.
+const PAIRING_CODE_RE = /(?<![A-Za-z0-9_-])ORCA-[A-Z0-9]{6}(?![A-Za-z0-9_-])/u
 export function privateControl(value: string) {
   const normalized = value.normalize('NFKC').replace(/[\u200B-\u200F\u2060\uFEFF]/gu, '')
+  if (PAIRING_CODE_RE.test(normalized)) return true
   const compact = normalized.replace(/\s+/g, '')
-  return /(?:\[\s*FT\s*[-_:]|FT-(?:READ|PAIR|AUTH|ACK|TOKEN)[-_:]|FT-[a-f0-9]{16,}|FT-[a-z0-9_]{24,}|ACK-[a-z0-9]{12,}|ORCA-[A-Z0-9]{6}\b|配对(?:码)?[-:：=]|(?:测试)?授权码[:=])/iu.test(
+  return /(?:\[\s*FT\s*[-_:]|FT-(?:READ|PAIR|AUTH|ACK|TOKEN)[-_:]|FT-[a-f0-9]{16,}|FT-[a-z0-9_]{24,}|ACK-[a-z0-9]{12,}|配对(?:码)?[-:：=]|(?:测试)?授权码[:=])/iu.test(
     compact
   )
 }
@@ -1054,7 +1056,7 @@ export function sanitizeOutbound(x: string): {
 export function historicalText(x: string) {
   return (
     (!x.trim() || safe(x)) &&
-    !/(?:\bQA-[\w-]{3,}|\bORCA-[A-Z0-9]{6}\b|校验码\s*[:：=]|配对[-：:]|\b(?:app[_ -]?secret|client[_ -]?secret)\s*[:=])/iu.test(
+    !/(?:\bQA-[\w-]{3,}|校验码\s*[:：=]|配对[-：:]|\b(?:app[_ -]?secret|client[_ -]?secret)\s*[:=])/iu.test(
       x
     )
   )

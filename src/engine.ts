@@ -536,7 +536,9 @@ export class Engine {
     readonly db: Store,
     readonly bot: BotPort,
     readonly io: Transport,
-    private rulesProvider: () => { text: string; hash: string } = () => buildBridgeRules(),
+    private rulesProvider: (targetKind?: 'bot' | 'session') => { text: string; hash: string } = (
+      targetKind
+    ) => buildBridgeRules(undefined, targetKind),
     private managedIdsProvider?: () => ReadonlySet<string>,
     private clock: () => number = () => Date.now(),
     private knownIdentitiesProvider?: () => readonly Named[]
@@ -1841,7 +1843,7 @@ export class Engine {
         let chatRebuilt = false
         const buildContextForJob = async (ignoreWatermark: boolean) => {
           const sender = await this.resolveSenderName(j.input)
-          const rulesInfo = this.rulesProvider()
+          const rulesInfo = this.rulesProvider(t.targetKind)
           const targetChatId = t.chat || ''
           const syncedHash = targetChatId
             ? this.s.chatRules?.[targetChatId] ||
@@ -2032,7 +2034,7 @@ export class Engine {
             '新会话归属冲突，停止投递'
           )
           topic.chat = rec.chat
-          const appliedRulesHash = a.rulesHash || this.rulesProvider().hash
+          const appliedRulesHash = a.rulesHash || this.rulesProvider(topic.targetKind).hash
           topic.syncedRulesHash = appliedRulesHash
           topic.syncedChatId = rec.chat
           s.chatRules = { ...(s.chatRules || {}), [rec.chat]: appliedRulesHash }

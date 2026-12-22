@@ -253,6 +253,13 @@ export function formatSessionTitle(
   return safe(candidate) ? candidate : `飞书成员 · ${stamp}`
 }
 
+export function stripLeadingMarker(rawText: string, token: string): string | undefined {
+  const trimmedStart = String(rawText || '').trimStart()
+  const prefix = '[' + token + ']'
+  if (!trimmedStart.startsWith(prefix)) return undefined
+  return trimmedStart.slice(prefix.length)
+}
+
 export function parseAssistantText(rawText: string): { tag?: string; text: string } {
   const trimmed = String(rawText || '').trim()
   const match = trimmed.match(/^\[\s*(FT-[0-9a-f]{16,64})\s*\]\s*/i)
@@ -845,6 +852,7 @@ export class NativeBots implements BotPort {
     const v = await this.call(['agent', 'read', address(chat), '--limit', '100'])
     requireThat(v.kind === 'chat' && v.orcaSessionId === chat, '会话身份不一致')
     const latest = v.entries.at(-1)
+    const finished = isFinishedChatState(v.state)
     let draft: string | undefined
     if (
       latest?.kind === 'message' &&
@@ -852,18 +860,20 @@ export class NativeBots implements BotPort {
       !latest.shortened &&
       typeof latest.text === 'string'
     ) {
-      if (v.state === 'done' && wait?.status !== 'timed_out' && !j.input.dm && (j.pages || 0) < 2) {
+      if (finished && wait?.status !== 'timed_out' && !j.input.dm && (j.pages || 0) < 2) {
         for (const scope of ['room', 'thread'] as const)
           if (latest.text.trim() === historyGrant(j.id, j.pages || 0, scope)) return { history: scope }
       }
-      if (v.state === 'working' && latest.text.startsWith('[' + token + ']')) {
-        // Never stream unfinished lines (including a partial secret or an open control marker).
-        const full = latest.text.slice(token.length + 2)
-        const part = full.split('\n').slice(0, -1).join('\n').trim()
-        if (part && part.length <= 3000) {
-          const checkedFull = sanitizeOutbound(full)
-          const checkedPart = sanitizeOutbound(part)
-          if (checkedFull.ok && checkedPart.ok) draft = checkedPart.text
+      if (v.state === 'working') {
+        const full = stripLeadingMarker(latest.text, token)
+        if (full !== undefined) {
+          // Never stream unfinished lines (including a partial secret or an open control marker).
+          const part = full.split('\n').slice(0, -1).join('\n').trim()
+          if (part && part.length <= 3000) {
+            const checkedFull = sanitizeOutbound(full)
+            const checkedPart = sanitizeOutbound(part)
+            if (checkedFull.ok && checkedPart.ok) draft = checkedPart.text
+          }
         }
       }
     }
@@ -871,22 +881,24 @@ export class NativeBots implements BotPort {
     let answer: string | undefined
     let redacted: string[] | undefined
     if (
-      v.state === 'done' &&
+      finished &&
       wait?.status !== 'timed_out' &&
       latest?.kind === 'message' &&
       latest.role === 'assistant' &&
       !latest.shortened &&
-      typeof latest.text === 'string' &&
-      latest.text.startsWith('[' + token + ']')
+      typeof latest.text === 'string'
     ) {
-      const candidate = latest.text.slice(token.length + 2).trim()
-      const checked = sanitizeOutbound(candidate)
-      requireThat(
-        checked.ok,
-        '回复含受限内部标记（' + (checked.blocked || '未通过校验') + '），仅在 Orca 核对'
-      )
-      answer = checked.text
-      if (checked.redacted.length) redacted = checked.redacted
+      const stripped = stripLeadingMarker(latest.text, token)
+      if (stripped !== undefined) {
+        const candidate = stripped.trim()
+        const checked = sanitizeOutbound(candidate)
+        requireThat(
+          checked.ok,
+          '回复含受限内部标记（' + (checked.blocked || '未通过校验') + '），仅在 Orca 核对'
+        )
+        answer = checked.text
+        if (checked.redacted.length) redacted = checked.redacted
+      }
     }
 
     // Always inspect Needs you items for Bot chats even when the assistant turn just completed.
