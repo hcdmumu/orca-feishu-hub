@@ -45,6 +45,41 @@ export function isDegradedCardText(text: string): boolean {
   )
 }
 
+const TRANSIENT_PROGRESS_PHRASE_RE =
+  /^(?:正在(?:处理|思考|整理回复|核对状态|核对|分析|查询|加载|生成)|等待(?:响应|答复(?:，请查看下方确认卡)?|本机确认)|已收到(?:答复(?:，继续处理)?)?|处理中|思考中|接收)[.…!！。]*$/u
+
+export function isTransientProgressMessage(msg: Msg): boolean {
+  if (!msg) return false
+  const isBot = Boolean(msg.own || (msg.senderType && msg.senderType !== 'user'))
+  if (!isBot || msg.files.length > 0) return false
+  const lines = String(msg.text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  if (!lines.length || lines.length > 6) return false
+  let hasProgressPhrase = false
+  for (const line of lines) {
+    if (TRANSIENT_PROGRESS_PHRASE_RE.test(line)) {
+      hasProgressPhrase = true
+      continue
+    }
+    const dotIdx = line.lastIndexOf(' · ')
+    if (dotIdx > 0 && TRANSIENT_PROGRESS_PHRASE_RE.test(line.slice(dotIdx + 3).trim())) {
+      hasProgressPhrase = true
+      continue
+    }
+    if (
+      /^\*{0,2}查看处理记录\*{0,2}$/.test(line) ||
+      /^耗时\s*\d+\s*秒\s*·\s*补充资料/.test(line) ||
+      /^状态\s*·\s*(?:正在|等待|已收到|处理中|思考中)/.test(line)
+    ) {
+      continue
+    }
+    return false
+  }
+  return hasProgressPhrase
+}
+
 export class SharedCardTextCache {
   private map = new Map<string, string>()
   private dirty = false
@@ -573,10 +608,6 @@ export function parseMessage(raw: any, self: string, app: string): Msg {
       raw.sender?.sender_i18n_names?.zh_cn,
       raw.sender?.sender_i18n_names?.en_us
     ) || undefined
-  const senderType =
-    typeof raw.sender?.sender_type === 'string' && raw.sender.sender_type.trim()
-      ? raw.sender.sender_type.trim()
-      : 'user'
   const rawOwnIds = [
     raw.sender?.id,
     raw.sender?.open_id,
@@ -589,6 +620,12 @@ export function parseMessage(raw: any, self: string, app: string): Msg {
     .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     .map((v) => v.trim())
   const isOwn = Boolean((self && rawOwnIds.includes(self)) || (app && rawOwnIds.includes(app)))
+  const senderType =
+    typeof raw.sender?.sender_type === 'string' && raw.sender.sender_type.trim()
+      ? raw.sender.sender_type.trim()
+      : isOwn
+        ? 'app'
+        : 'user'
   return {
     id: raw.message_id,
     root: raw.root_id || undefined,
@@ -847,6 +884,7 @@ export function register(
 }
 export class Feishu implements Transport {
   private self = ''
+  private selfName = ''
   private cooldown = 0
   private logger?: (note: string) => void
   private memberCache = new Map<string, { at: number; names: Map<string, string> }>()
@@ -972,8 +1010,9 @@ export class Feishu implements Transport {
       })
     )
   }
-  scopeTo(self: string) {
+  scopeTo(self: string, name?: string) {
     this.self = self
+    if (typeof name === 'string' && name.trim()) this.selfName = name.trim()
   }
   onLog(fn: (note: string) => void) {
     this.logger = fn
@@ -1027,6 +1066,9 @@ export class Feishu implements Transport {
   }
   async resolveBotName(room: string, senderId: string): Promise<string | undefined> {
     if (!senderId) return undefined
+    if (this.selfName && (senderId === this.self || senderId === this.app)) {
+      return this.selfName
+    }
     const now = Date.now()
     const ttl = 10 * 60 * 1000
     const failTtl = 2 * 60 * 1000
@@ -1855,7 +1897,15 @@ export class Feishu implements Transport {
         return undefined
       this.collectMentionNames(x)
       const msg = this.restoreCachedCard(x, parseMessage(x, this.self, this.app))
-      if (msg.own || msg.removed || msg.id === m.id || msg.time >= m.time) return undefined
+      const skipOwn = thread && after > 0
+      if (
+        (skipOwn && msg.own) ||
+        msg.removed ||
+        msg.id === m.id ||
+        msg.time >= m.time ||
+        isTransientProgressMessage(msg)
+      )
+        return undefined
       if (minTimeExclusive > 0 ? msg.time <= minTimeExclusive : msg.time < 0) return undefined
       return msg
     }
@@ -1998,7 +2048,7 @@ export class Feishu implements Transport {
               continue
             this.collectMentionNames(sx)
             const sm = this.restoreCachedCard(sx, parseMessage(sx, this.self, this.app))
-            if (sm.removed || sm.time >= m.time) continue
+            if (sm.removed || sm.time >= m.time || isTransientProgressMessage(sm)) continue
             subEntries.push({ raw: sx, msg: sm })
           }
           if (subEntries.length) {

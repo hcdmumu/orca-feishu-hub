@@ -926,7 +926,7 @@ class Robot {
     this.problem = ''
     if (this.io instanceof Feishu) {
       this.io.setSharedCardCache(this.owner.cardCache)
-      this.io.scopeTo(this.s.identity.self)
+      this.io.scopeTo(this.s.identity.self, this.s.identity.name)
       this.io.cacheGroups(this.groups)
       this.io.onLog((note) => {
         void this.db.edit((s) => log(s, note)).catch(() => {})

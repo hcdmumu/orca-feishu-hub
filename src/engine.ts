@@ -2507,10 +2507,13 @@ export class Engine {
     ) {
       return msg.senderName.trim().slice(0, 24)
     }
+    if (
+      msg.own ||
+      (msg.senderId && (msg.senderId === this.s.identity.self || msg.senderId === this.s.identity.app))
+    ) {
+      return this.s.identity.name || '机器人'
+    }
     if (msg.senderType && msg.senderType !== 'user') {
-      if (msg.own || msg.senderId === this.s.identity.self || msg.senderId === this.s.identity.app) {
-        return this.s.identity.name || '机器人'
-      }
       if (msg.senderId) {
         const managed = this.managedBotIdentities().find((p) =>
           [p.id, p.openId, p.appId].includes(msg.senderId)

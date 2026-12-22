@@ -10,7 +10,7 @@ import {
   sanitizeSpeakerName,
   wrapUntrusted
 } from './context'
-import { maxBytes, type Transport } from './feishu'
+import { isTransientProgressMessage, maxBytes, type Transport } from './feishu'
 import { preview } from './images'
 import { Issue, requireThat, type Incoming, type Msg, type Resource } from './model'
 
@@ -292,6 +292,7 @@ export class ScopedContextStore {
         !x?.id ||
         seenIds.has(x.id) ||
         x.removed ||
+        isTransientProgressMessage(x) ||
         !Number.isFinite(x.time) ||
         x.time >= effBefore ||
         (scope === 'thread' && x.thread !== grant.thread)
@@ -306,7 +307,7 @@ export class ScopedContextStore {
 
     const speakerCache = new Map<string, string>()
     const resolveSpeaker = async (msg: Msg): Promise<string> => {
-      const isBot = Boolean(msg.senderType && msg.senderType !== 'user')
+      const isBot = Boolean(msg.own || (msg.senderType && msg.senderType !== 'user'))
       const getFallback = () => (isBot ? anonBotLabel(msg.senderId, grant.anonBots) : '群成员')
       if (
         msg.senderName &&

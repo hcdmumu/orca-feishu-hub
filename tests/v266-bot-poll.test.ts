@@ -604,7 +604,7 @@ test('4. parseMessage 仅将自身 self/app 标为 own:true，Feishu.history() �
   )
   assert.equal(ownByOpenId.own, true)
 
-  // 4b. Feishu.history() preserves external bot context while filtering own bot replies
+  // 4b. Feishu.history() preserves external bot context and own valid main-room replies while filtering own transient progress cards
   const feishu = new Feishu('cli_self_app', 'secret', (async (url: string) => {
     if (url.includes('tenant_access_token')) {
       return Response.json({ code: 0, tenant_access_token: 'tok', expire: 7200 })
@@ -613,6 +613,14 @@ test('4. parseMessage 仅将自身 self/app 标为 own:true，Feishu.history() �
       code: 0,
       data: {
         items: [
+          {
+            message_id: 'om_own_progress',
+            msg_type: 'text',
+            chat_id: 'oc_hist',
+            create_time: '4600',
+            sender: { id: 'cli_self_app', sender_type: 'app', tenant_key: 'tenant' },
+            body: { content: JSON.stringify({ text: '正在思考…' }) }
+          },
           {
             message_id: 'om_own_hist',
             msg_type: 'text',
@@ -638,9 +646,12 @@ test('4. parseMessage 仅将自身 self/app 标为 own:true，Feishu.history() �
 
   const cur = incoming({ app: 'cli_self_app', room: 'oc_hist', time: 6000 })
   const hist = await feishu.history(cur, false, 1000, 10)
-  assert.equal(hist.length, 1)
-  assert.equal(hist[0].id, 'om_ext_hist')
-  assert.equal(hist[0].text, 'Manolo 历史告警：上游 503')
+  assert.equal(hist.length, 2)
+  assert.equal(hist[0].id, 'om_own_hist')
+  assert.equal(hist[0].own, true)
+  assert.equal(hist[1].id, 'om_ext_hist')
+  assert.equal(hist[1].own, false)
+  assert.equal(hist[1].text, 'Manolo 历史告警：上游 503')
 
   // 4c. resolveSenderName fallback when bot is unknown -> '外部机器人'
   const now = Date.now()

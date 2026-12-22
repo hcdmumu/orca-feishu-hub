@@ -1,5 +1,5 @@
 import { historyGrant, marker } from './orca'
-import type { Transport } from './feishu'
+import { isTransientProgressMessage, type Transport } from './feishu'
 import { anonBotLabel, formatHistoryLine, sanitizeSpeakerName, wrapUntrusted } from './context'
 import { requireThat, type Job, type Msg, type Topic } from './model'
 
@@ -54,8 +54,8 @@ export async function historyPage(
       if (
         x.time >= before ||
         !Number.isFinite(x.time) ||
-        x.own ||
         x.removed ||
+        isTransientProgressMessage(x) ||
         seen.has(x.id) ||
         (scope === 'thread' && x.thread !== m.thread)
       )
@@ -67,7 +67,7 @@ export async function historyPage(
   const anonBots = new Map<string, string>()
   const speakerCache = new Map<string, string>()
   const resolveSpeaker = async (x: Msg): Promise<string> => {
-    const isBot = Boolean(x.senderType && x.senderType !== 'user')
+    const isBot = Boolean(x.own || (x.senderType && x.senderType !== 'user'))
     const getFallback = () => (isBot ? anonBotLabel(x.senderId, anonBots) : '群成员')
     if (x.senderName && x.senderName.trim() && x.senderName !== '未命名' && x.senderName !== '机器人') {
       const cleaned = sanitizeSpeakerName(x.senderName, '')

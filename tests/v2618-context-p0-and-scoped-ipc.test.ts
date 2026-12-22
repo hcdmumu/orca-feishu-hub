@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import {
   DEGRADED_CARD_ANNOTATION,
   Feishu,
+  isTransientProgressMessage,
   parseMessage,
   ResourceDownloadError,
   SharedCardTextCache,
@@ -958,4 +959,233 @@ test('Controller 多托管机器人注入 managedBotIdentities 与共享 cardCac
     await c.shutdown()
     rmSync(ipcDir, { recursive: true, force: true })
   }
+})
+
+test('P0-6: 群主线预取、首次入话题与 IPC read_history --scope room 保留 m.own 自己历史有效发言（还原卡片正文、显示真实机器人名），过滤纯瞬态进度卡', async () => {
+  const sharedCache = new SharedCardTextCache(500)
+  const base = Date.now() - 60_000
+  const ownAppId = 'cli_shuji_bot'
+  const ownOpenId = 'ou_shuji_bot'
+  const ownName = '叶小码-数基'
+
+  // Seed shared card cache as if this bot previously sent a Schema 2.0 card reply and a feishu-hub-send message.
+  sharedCache.set('om_own_card_old', '【方案二】建议直接走增量水位线 + 限域 IPC 补读，无需暴露密钥。')
+  sharedCache.set('om_own_card_recent', '【方案四】已完成索引优化验证，P99 从 820ms 降至 45ms。')
+
+  const feishu = makeFeishuHttp(
+    ownAppId,
+    (url) => {
+      const containerType = url.searchParams.get('container_id_type')
+      const endTimeSec = Number(url.searchParams.get('end_time') || '99999999999')
+      if (containerType === 'chat') {
+        const allItems = [
+          {
+            message_id: 'om_own_progress_card',
+            chat_id: 'oc_super_agent',
+            msg_type: 'interactive',
+            create_time: String(base + 4800),
+            sender: { id: ownAppId, sender_type: 'app', tenant_key: 'tenant' },
+            body: {
+              content: JSON.stringify({
+                header: { title: { tag: 'plain_text', content: '叶小码-数基 · 正在处理…' } },
+                body: { elements: [{ tag: 'markdown', content: '正在处理…' }] }
+              })
+            }
+          },
+          {
+            message_id: 'om_own_progress_text',
+            chat_id: 'oc_super_agent',
+            msg_type: 'text',
+            create_time: String(base + 4700),
+            sender: { id: ownAppId, sender_type: 'app', tenant_key: 'tenant' },
+            body: { content: JSON.stringify({ text: '已收到' }) }
+          },
+          {
+            message_id: 'om_own_card_recent',
+            chat_id: 'oc_super_agent',
+            msg_type: 'interactive',
+            create_time: String(base + 4000),
+            sender: { id: ownAppId, sender_type: 'app', tenant_key: 'tenant' },
+            body: { content: JSON.stringify({ title: '请升级至最新版本客户端，以查看内容' }) }
+          },
+          {
+            message_id: 'om_own_send_msg',
+            chat_id: 'oc_super_agent',
+            msg_type: 'post',
+            create_time: String(base + 3000),
+            sender: { id: ownOpenId, sender_type: 'app', tenant_key: 'tenant' },
+            body: {
+              content: JSON.stringify({
+                zh_cn: { content: [[{ tag: 'md', text: '【方案三】外发通知：灰度已切流 20%。' }]] }
+              })
+            }
+          },
+          {
+            message_id: 'om_own_card_old',
+            chat_id: 'oc_super_agent',
+            msg_type: 'interactive',
+            create_time: String(base + 1000),
+            sender: { id: ownAppId, sender_type: 'app', tenant_key: 'tenant' },
+            body: { content: JSON.stringify({ title: '请升级至最新版本客户端，以查看内容' }) }
+          }
+        ]
+        return {
+          items: allItems.filter((x) => Number(x.create_time) / 1000 <= endTimeSec),
+          has_more: false
+        }
+      }
+      if (containerType === 'thread') {
+        return {
+          items: [
+            {
+              message_id: 'om_th_own_reply',
+              chat_id: 'oc_super_agent',
+              thread_id: 'omt_rebuilt',
+              root_id: 'om_th_root',
+              msg_type: 'text',
+              create_time: String(base + 2500),
+              sender: { id: ownAppId, sender_type: 'app', tenant_key: 'tenant' },
+              body: { content: JSON.stringify({ text: '我在该话题之前已经给出了 SQL 方案' }) }
+            },
+            {
+              message_id: 'om_th_user_q',
+              chat_id: 'oc_super_agent',
+              thread_id: 'omt_rebuilt',
+              msg_type: 'text',
+              create_time: String(base + 2000),
+              sender: { id: 'ou_u1', sender_type: 'user', tenant_key: 'tenant', name: '叶林飞' },
+              body: { content: JSON.stringify({ text: '请帮我优化这条 SQL' }) }
+            }
+          ],
+          has_more: false
+        }
+      }
+      return { items: [] }
+    },
+    sharedCache
+  )
+  feishu.scopeTo(ownOpenId, ownName)
+
+  // Verify transient progress detector directly
+  assert.equal(
+    isTransientProgressMessage({
+      id: 'p1',
+      time: base,
+      text: '叶小码-数基 · 正在处理…\n正在处理…',
+      files: [],
+      own: true,
+      senderType: 'app'
+    }),
+    true
+  )
+  assert.equal(
+    isTransientProgressMessage({
+      id: 'p2',
+      time: base,
+      text: '正在思考…',
+      files: [],
+      own: true,
+      senderType: 'app'
+    }),
+    true
+  )
+  assert.equal(
+    isTransientProgressMessage({
+      id: 'p3',
+      time: base,
+      text: '【方案四】已完成索引优化验证',
+      files: [],
+      own: true,
+      senderType: 'app'
+    }),
+    false
+  )
+
+  // 1. Fresh Orca session in main room prefetches own previous valid messages with real bot name + restored card text
+  const s = config()
+  s.identity.app = ownAppId
+  s.identity.self = ownOpenId
+  s.identity.name = ownName
+  s.rules.features[0].mode = '简洁文本'
+  s.rules.history = 2
+  const db = new Store(s, async () => {})
+  const bot = new Bot()
+  const scopedStore = new ScopedContextStore()
+  const helperPath = resolve('scripts/feishu-hub-context.mjs')
+  const engine = new Engine(
+    db,
+    bot,
+    feishu,
+    undefined,
+    () => new Set([ownAppId, ownOpenId]),
+    undefined,
+    undefined,
+    () => [{ id: ownOpenId, openId: ownOpenId, appId: ownAppId, name: ownName, kind: 'bot' }],
+    {
+      store: scopedStore,
+      helperPath: () => helperPath,
+      isReady: () => true
+    }
+  )
+
+  await engine.receive(
+    incoming({
+      app: ownAppId,
+      room: 'oc_super_agent',
+      id: 'om_new_session_q',
+      time: base + 5000,
+      text: '总结一下你刚才给的方案'
+    })
+  )
+  await engine.tick()
+  const prompt = bot.calls[0].text
+  assert(prompt.includes('叶小码-数基[bot]: 【方案四】已完成索引优化验证，P99 从 820ms 降至 45ms。'), prompt)
+  assert(prompt.includes('叶小码-数基[bot]: 【方案三】外发通知：灰度已切流 20%。'), prompt)
+  assert(!prompt.includes('正在处理…'), 'Transient progress card must be filtered out')
+  assert(!prompt.includes('已收到'), 'Transient ack text must be filtered out')
+  assert(!prompt.includes('请升级至最新版本客户端'), 'Degraded placeholder must be restored from shared cache')
+
+  // 2. Scoped IPC read_history --scope room also retains earlier m.own card message with real bot name & cache restoration
+  const tokenMatch = prompt.match(/--token (fhs_[0-9a-f]{32})/)
+  assert(tokenMatch)
+  const earlier = await scopedStore.readHistory({
+    scopeToken: tokenMatch[1],
+    scope: 'room',
+    before: base + 3000,
+    limit: 10
+  })
+  assert.equal(earlier.ok, true)
+  assert.equal(earlier.count, 1)
+  assert(
+    earlier.text.includes('叶小码-数基[bot]: 【方案二】建议直接走增量水位线 + 限域 IPC 补读，无需暴露密钥。'),
+    earlier.text
+  )
+
+  // 3. New session first entering a thread (after = 0) sees own previous thread reply;
+  //    incremental thread follow-up (after > 0) skips own reply to avoid duplicating Chat memory.
+  const firstThreadRows = await feishu.history(
+    incoming({ app: ownAppId, room: 'oc_super_agent', thread: 'omt_rebuilt', id: 'om_t_first', time: base + 5000 }),
+    true,
+    0,
+    10
+  )
+  assert(
+    firstThreadRows.some((r) => r.id === 'om_th_own_reply' && r.own === true),
+    'Initial/rebuilt thread fetch (after=0) must include own prior valid reply'
+  )
+
+  const incrementalThreadRows = await feishu.history(
+    incoming({ app: ownAppId, room: 'oc_super_agent', thread: 'omt_rebuilt', id: 'om_t_next', time: base + 5000 }),
+    true,
+    base + 1500,
+    10
+  )
+  assert(
+    !incrementalThreadRows.some((r) => r.id === 'om_th_own_reply'),
+    'Incremental thread follow-up (after>0) must skip own reply'
+  )
+  assert(
+    incrementalThreadRows.some((r) => r.id === 'om_th_user_q'),
+    'Incremental thread follow-up must still include user messages'
+  )
 })

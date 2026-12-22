@@ -4,7 +4,12 @@ import { chmod, mkdir, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, extname } from 'node:path'
 import { marker } from './orca'
-import { maxBytes, ResourceDownloadError, type Transport } from './feishu'
+import {
+  isTransientProgressMessage,
+  maxBytes,
+  ResourceDownloadError,
+  type Transport
+} from './feishu'
 import {
   hash,
   Issue,
@@ -345,7 +350,7 @@ export async function formatHistoryLine(
   const body = clipText(msg.text)
   if (!body && !msg.files.length) return ''
   const speaker = await opts.resolveSpeaker(msg)
-  const botTag = msg.senderType && msg.senderType !== 'user' ? '[bot]' : ''
+  const botTag = msg.own || (msg.senderType && msg.senderType !== 'user') ? '[bot]' : ''
   const stamp = formatTimelineTime(msg.time)
   let rendered = body
   if (!rendered && msg.files.length > 0) {
@@ -441,8 +446,9 @@ export async function context(
     Boolean(
       x.id &&
         x.id !== m.id &&
-        !x.own &&
+        (!x.own || !hasCursor || target === roomRows || target === forwardRows) &&
         !x.removed &&
+        !isTransientProgressMessage(x) &&
         x.time <= m.time &&
         !seen.has(x.id) &&
         !target.has(x.id)
@@ -707,7 +713,7 @@ export async function context(
   const speakerCache = new Map<string, string>()
   const anonBots = opts?.anonBots || new Map<string, string>()
   const resolveSpeaker = async (msg: Msg): Promise<string> => {
-    const isBot = Boolean(msg.senderType && msg.senderType !== 'user')
+    const isBot = Boolean(msg.own || (msg.senderType && msg.senderType !== 'user'))
     const getFallback = () => (isBot ? anonBotLabel(msg.senderId, anonBots) : '群成员')
     if (msg.senderName && msg.senderName.trim() && msg.senderName !== '未命名' && msg.senderName !== '机器人') {
       const cleaned = sanitizeSpeakerName(msg.senderName, '')
