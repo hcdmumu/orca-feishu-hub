@@ -15,13 +15,18 @@ import {
 } from './autowatch'
 import {
   allowed,
+  bumpSlotGeneration,
+  currentSlotGeneration,
   diagnoseAccessDenial,
   dmReuseSlot,
   effectiveDmSessionMode,
   effectiveGroupConfirmMode,
   effectiveGroupReplyMode,
   effectiveReplyMode,
+  findQueueFallback,
   findTopic,
+  groupSharedSlot,
+  groupSharedTopicKey,
   hash,
   Issue,
   TransientIssue,
@@ -38,6 +43,7 @@ import {
   virtualSessionFeature,
   type AutoWatchRule,
   type GroupReplyMode,
+  type Policy,
   type State,
   type Job,
   type Topic,
@@ -67,13 +73,15 @@ import {
   type BotPort,
   type ChatEntry
 } from './orca'
-import { FeishuApiError, type Attachment, type Delivery, type Transport } from './feishu'
+import { FeishuApiError, type Attachment, type ClickOutcome, type Delivery, type Transport } from './feishu'
 import {
   buildOverflowPreviewMarkdown,
   cardByteLength,
   decode,
   MAX_CARD_BYTES,
   overflowPreviewCard,
+  queueNoticeCard,
+  queueStatusCard,
   statusCard,
   summaryFromMarkdown,
   ticketCard,
@@ -174,15 +182,108 @@ function chunkText(answer: string, size = 3000): string[] {
 function resetTopicForChatRebuild(s: State, topicKey: string) {
   const topic = s.topics[topicKey]
   if (!topic) return
+  const oldChat = topic.chat
   delete topic.chat
   delete topic.lastHandledCreateTime
   delete topic.lastSeenAtMs
   delete topic.lastSeenMessageId
   delete topic.syncedRulesHash
   delete topic.syncedChatId
+  if (oldChat && s.chatRules) delete s.chatRules[oldChat]
   topic.cursor = 0
   topic.seen = []
   log(s, '原 Orca 会话已不存在，已自动重建独立会话并补拉话题历史')
+}
+
+function resetTopicContextForNew(s: State, topicKey: string) {
+  const topic = s.topics[topicKey]
+  if (!topic) return
+  const oldChat = topic.chat
+  delete topic.chat
+  delete topic.lastHandledCreateTime
+  delete topic.lastSeenAtMs
+  delete topic.lastSeenMessageId
+  delete topic.syncedRulesHash
+  delete topic.syncedChatId
+  delete topic.desktopInterruptedAt
+  if (oldChat && s.chatRules) delete s.chatRules[oldChat]
+  topic.cursor = 0
+  topic.seen = []
+  topic.jobTags = []
+  topic.deliveredHashes = []
+  topic.watchActive = false
+  if (topic.ownerDmMirror) topic.ownerDmMirror.active = false
+  topic.version = (topic.version || 0) + 1
+}
+
+function sharedQueueKey(s: State, t: Topic | undefined, topicKey: string): string | undefined {
+  if (!t) return undefined
+  if (t.strategy === 'bind' && t.chat) return 'chat:' + t.chat
+  if (t.dmReuse) return 'topic:' + topicKey
+  if (t.groupShared) return 'topic:' + topicKey
+  return undefined
+}
+
+function countSharedAhead(s: State, qKey: string, excludeJobId?: string): number {
+  let count = 0
+  for (const other of Object.values(s.jobs)) {
+    if (
+      other.id === excludeJobId ||
+      other.stage === 'done' ||
+      other.stage === 'review' ||
+      other.stage === 'choose'
+    )
+      continue
+    if (sharedQueueKey(s, s.topics[other.topic], other.topic) === qKey) count++
+  }
+  return count
+}
+
+function isTopicBusy(s: State, topicKey: string, excludeJobId?: string): boolean {
+  const targetChat = s.topics[topicKey]?.chat
+  for (const other of Object.values(s.jobs)) {
+    if (other.id === excludeJobId || other.stage === 'done' || other.stage === 'review') continue
+    if (other.topic === topicKey) return true
+    if (targetChat && s.topics[other.topic]?.chat === targetChat) return true
+  }
+  return false
+}
+
+function parseSlashCommand(
+  s: State,
+  m: Incoming
+): { cmd: 'new' | 'thread'; rest: string; explicitKey?: string } | undefined {
+  const trimmed = m.text.trim()
+  if (!trimmed.startsWith('/')) return undefined
+  const hasNewAlias = s.rules.features.some((f) => normalize(f.alias) === 'new')
+  const hasThreadAlias = s.rules.features.some((f) => normalize(f.alias) === 'thread')
+
+  if (!hasNewAlias) {
+    const newMatch = trimmed.match(/^\/new(?:\s+([\s\S]*))?$/i)
+    if (newMatch) return { cmd: 'new', rest: (newMatch[1] || '').trim() }
+  }
+  if (!hasThreadAlias) {
+    const thMatch = trimmed.match(/^\/thread(?:\s+([\s\S]*))?$/i)
+    if (thMatch) return { cmd: 'thread', rest: (thMatch[1] || '').trim() }
+  }
+
+  const aliasPrefix = trimmed.match(/^\/([^\s]+)\s+([\s\S]+)$/u)
+  if (aliasPrefix) {
+    const alias = aliasPrefix[1]
+    const feat = s.rules.features.find((f) => allowed(s, m, f) && normalize(f.alias) === normalize(alias))
+    if (feat) {
+      const tail = aliasPrefix[2].trim()
+      if (!hasNewAlias) {
+        const nm = tail.match(/^\/new(?:\s+([\s\S]*))?$/i)
+        if (nm) return { cmd: 'new', rest: (nm[1] || '').trim(), explicitKey: feat.key }
+      }
+      if (!hasThreadAlias) {
+        const tm = tail.match(/^\/thread(?:\s+([\s\S]*))?$/i)
+        if (tm) return { cmd: 'thread', rest: (tm[1] || '').trim(), explicitKey: feat.key }
+      }
+    }
+  }
+  return undefined
 }
 
 type AutoWatchPollRoomState = {
@@ -242,11 +343,22 @@ function claim(
   m: Incoming,
   chosen?: string,
   id = uid() as string,
-  opts?: { forceNewDmTopic?: boolean }
+  opts?: {
+    forceNewDmTopic?: boolean
+    forceNewGroupSlot?: boolean
+    forceIndependentThread?: boolean
+  }
 ) {
   const r = route(s, m, chosen, opts)
   if (r.stop) return { stop: r.stop, hint: r.hint }
-  const j: Job = { id, input: m, topic: '', start: Date.now(), stage: 'queued' }
+  const j: Job = {
+    id,
+    input: m,
+    topic: '',
+    start: Date.now(),
+    stage: 'queued',
+    ...(opts?.forceIndependentThread ? { forceIndependentThread: true } : {})
+  }
   if (r.choices) {
     if (!r.choices.length) return { stop: '请指定可用别名', hint: true }
     j.stage = 'choose'
@@ -264,26 +376,70 @@ function claim(
   const f = r.feature!,
     p = r.policy!,
     root = m.root || m.id
-  const dmReuse = m.dm && effectiveDmSessionMode(f) === 'reuse' && (p.kind === 'new' || p.kind === 'seed')
-  const key = r.topic || (opts?.forceNewDmTopic ? ref(m, m.id) : ref(m, root))
+  const existingTopic = r.topic ? s.topics[r.topic] : undefined
+  const forcedThread = opts?.forceIndependentThread === true || existingTopic?.forcedThread === true
+  const dmReuse =
+    !forcedThread &&
+    m.dm &&
+    (!m.thread || Boolean(findQueueFallback(s, m))) &&
+    effectiveDmSessionMode(f) === 'reuse' &&
+    (p.kind === 'new' || p.kind === 'seed')
+  const groupShared =
+    !forcedThread &&
+    !m.dm &&
+    (!m.thread || Boolean(findQueueFallback(s, m))) &&
+    effectiveGroupReplyMode(f, m.room) === 'quote' &&
+    (p.kind === 'new' || p.kind === 'seed')
+  const dmSlot = dmReuse ? dmReuseSlot(f.key, m.room, m.actor) : undefined
+  const grpSlot = groupShared ? groupSharedSlot(s.identity.app, f.key, f.bot, m.room) : undefined
+  const slotGen = grpSlot
+    ? currentSlotGeneration(s, grpSlot)
+    : dmSlot
+      ? currentSlotGeneration(s, dmSlot)
+      : undefined
+  const key =
+    r.topic ||
+    (forcedThread
+      ? ref(m, 'thread:' + m.id)
+      : groupShared
+        ? groupSharedTopicKey(s.identity.app, f.key, f.bot, m.room, slotGen!)
+        : opts?.forceNewDmTopic
+          ? ref(m, m.id)
+          : ref(m, root))
   if (!s.topics[key]) {
-    const groupReplyInThread = !m.dm ? Boolean(m.thread) || resolveGroupReplyInThread(f, m.room) : undefined
+    const groupReplyInThread = forcedThread
+      ? true
+      : !m.dm
+        ? Boolean(m.thread) || resolveGroupReplyInThread(f, m.room)
+        : undefined
+    const replyInThread = forcedThread
+      ? true
+      : m.dm
+        ? effectiveDmSessionMode(f) === 'topic'
+        : groupReplyInThread
     const t: Topic = {
       root,
       key: f.key,
       bot: f.bot,
       room: m.room,
-      thread: dmReuse || groupReplyInThread === false ? undefined : m.thread,
+      thread: forcedThread
+        ? m.thread
+        : dmReuse || groupShared || groupReplyInThread === false
+          ? undefined
+          : m.thread,
       dm: m.dm,
       ...(dmReuse ? { dmReuse: true } : {}),
-      ...(groupReplyInThread !== undefined ? { replyInThread: groupReplyInThread } : {}),
+      ...(groupShared ? { groupShared: true } : {}),
+      ...(grpSlot || dmSlot ? { slotKey: grpSlot || dmSlot, slotGeneration: slotGen } : {}),
+      ...(forcedThread ? { forcedThread: true } : {}),
+      ...(replyInThread !== undefined ? { replyInThread } : {}),
       person: m.actor,
       strategy: p.kind,
       version: p.kind === 'seed' ? p.version : s.revision,
       policyVersion: s.revision,
       cursor: 0,
       seen: [],
-      label: '话题 ' + (Object.keys(s.topics).length + 1)
+      label: (forcedThread ? '独立话题 ' : '话题 ') + (Object.keys(s.topics).length + 1)
     }
     if (p.kind === 'branch' || p.kind === 'bind') {
       const featureBind = p.kind === 'bind' && f.policy.kind === 'bind' && f.policy.chat === p.chat
@@ -319,28 +475,51 @@ function claim(
   }
   j.topic = key
   const t = s.topics[key]
-  const quoteGroup = !m.dm && !m.thread && t.replyInThread === false
-  if (dmReuse) {
+  const quoteGroup = !forcedThread && !m.dm && !m.thread && t.replyInThread === false
+  if (dmReuse && dmSlot) {
     t.dmReuse = true
-    s.dmSessions = { ...(s.dmSessions || {}), [dmReuseSlot(f.key, m.room, m.actor)]: key }
+    t.slotKey = dmSlot
+    s.dmSessions = { ...(s.dmSessions || {}), [dmSlot]: key }
+  } else if (groupShared && grpSlot) {
+    t.groupShared = true
+    t.slotKey = grpSlot
+    t.thread = undefined
+    t.replyInThread = false
+    s.groupSessions = { ...(s.groupSessions || {}), [grpSlot]: key }
   } else if (quoteGroup) {
     t.thread = undefined
-  } else {
+  } else if (!forcedThread) {
     requireThat(!m.thread || !t.thread || t.thread === m.thread, '实际话题与已绑定话题不一致')
     t.thread ||= m.thread
     if (!m.dm && m.thread) t.replyInThread = true
   }
-  t.lastInputId = m.id
-  t.lastActiveAt = Date.now()
-  t.jobTags = [...new Set([...(t.jobTags || []), marker(id)])].slice(-20)
-  delete t.desktopInterruptedAt
-  if (!m.dm && t.ownerDmMirror?.active) {
-    t.ownerDmMirror.active = false
+  const hasActiveJob = isTopicBusy(s, key, id)
+  if (!hasActiveJob) {
+    t.lastInputId = m.id
+    t.person = m.actor
+    t.lastActiveAt = Date.now()
+    delete t.desktopInterruptedAt
+    if (!m.dm && t.ownerDmMirror?.active) {
+      t.ownerDmMirror.active = false
+    }
   }
+  t.jobTags = [...new Set([...(t.jobTags || []), marker(id)])].slice(-20)
   j.ownerDmOnly = false
-  for (const a of [t.root, m.id, ...(dmReuse || quoteGroup ? [] : [m.thread])].filter(Boolean))
+  for (const a of [t.root, m.id, ...(dmReuse || groupShared || quoteGroup ? [] : [m.thread])].filter(Boolean))
     s.refs[ref(m, a!)] = key
+  const qKey = sharedQueueKey(s, t, key)
+  const ahead = qKey ? countSharedAhead(s, qKey, id) : 0
   s.jobs[id] = j
+  if (qKey && ahead >= 2) {
+    const qToken = ticket(s, j, 'queue')
+    const qt = s.cards[qToken]
+    qt.expires = Date.now() + 24 * 60 * minute
+    qt.nonce = uid()
+    qt.ahead = ahead
+    qt.botName = s.identity.name || f.name
+    j.queueCard = { token: qToken, ahead, state: 'waiting' }
+    return { id, queueTicket: qToken }
+  }
   return { id }
 }
 function claimAutoWatch(
@@ -352,8 +531,9 @@ function claimAutoWatch(
   now: number,
   id = uid() as string
 ) {
-  const override = s.rules.overrides.find((o) => o.group === m.room)
-  const p = override?.policies.find((x) => x.key === f.key)?.policy || f.policy
+  // AutoWatch alerts ALWAYS use independent thread & independent Orca session,
+  // never mixing into group shared slots or feature-level fixed sessions.
+  const p: Policy = { kind: 'new' }
   const root = m.root || m.id
   const key = ref(m, root)
   if (!s.topics[key]) {
@@ -367,7 +547,7 @@ function claimAutoWatch(
       replyInThread: true,
       person: m.actor,
       strategy: p.kind,
-      version: p.kind === 'seed' ? p.version : s.revision,
+      version: s.revision,
       policyVersion: s.revision,
       cursor: 0,
       seen: [],
@@ -376,34 +556,6 @@ function claimAutoWatch(
       autoWatchRuleName: rule.name,
       allowLowNoiseReaction: rule.allowLowNoiseReaction,
       needsYouToOwnerDm: rule.needsYouToOwnerDm
-    }
-    if (p.kind === 'branch' || p.kind === 'bind') {
-      const featureBind = p.kind === 'bind' && f.policy.kind === 'bind' && f.policy.chat === p.chat
-      const occupied = Object.values(s.topics)
-      const target =
-        p.kind === 'branch'
-          ? p.branches.find((x) => !occupied.some((t) => t.chat === x || t.source === x))
-          : p.chat
-      requireThat(target, '暂无可用分支，请在 Orca 桌面创建并补充分支')
-      requireThat(
-        !occupied.some(
-          (t) =>
-            t.source === target ||
-            (t.chat === target &&
-              ((!featureBind && (t.dm || t.room !== m.room)) ||
-                t.bot !== f.bot ||
-                t.key !== f.key ||
-                t.strategy !== 'bind' ||
-                p.kind !== 'bind'))
-        ),
-        '会话已在其他信任范围内使用'
-      )
-      if (p.kind === 'branch') {
-        requireThat(target !== p.source && !occupied.some((t) => t.chat === p.source), '禁止写入分支源')
-        t.source = p.source
-        t.anchor = p.anchor
-      }
-      t.chat = target
     }
     s.topics[key] = t
   }
@@ -456,7 +608,9 @@ function aliasTopic(
 ) {
   const t = s.topics[topicKey]
   if (!t) return
-  const noThread = Boolean(t.dmReuse || (!t.dm && t.replyInThread === false))
+  const noThread = Boolean(
+    !t.forcedThread && (t.dmReuse || t.groupShared || (!t.dm && t.replyInThread === false))
+  )
   if (d.thread && !t.thread && !noThread) t.thread = d.thread
   const idKey = ref(channel, d.id)
   if (!s.refs[idKey] || s.refs[idKey] === topicKey) s.refs[idKey] = topicKey
@@ -641,6 +795,7 @@ export class Engine {
     return undefined
   }
   private effectiveReplyInThread(m: Incoming, t?: Topic, f?: Feature): boolean {
+    if (t?.forcedThread) return true
     if (m.dm) return true
     if (m.thread) return true
     if (t?.autoWatchRuleId) return true
@@ -663,11 +818,15 @@ export class Engine {
     choices?: readonly string[]
   ): boolean {
     if (!m.dm) return false
+    if (t?.forcedThread || m.thread) return false
+    if (t) {
+      if (t.replyInThread === true) return false
+      if (t.dmReuse) return true
+    }
     if (f) return effectiveDmSessionMode(f) === 'reuse'
     if (t) {
       const tf = this.s.rules.features.find((x) => x.key === t.key && x.bot === t.bot)
       if (tf) return effectiveDmSessionMode(tf) === 'reuse'
-      if (t.dmReuse) return true
     }
     if (choices?.length) {
       const choiceFeatures = choices
@@ -833,7 +992,7 @@ export class Engine {
         'Needs you 私聊定向推送不可用'
       )
       const groupName = await this.resolveRoomName(m).catch(() => undefined)
-      const sourceMessageId = t.lastInputId || t.root || m.id
+      const sourceMessageId = m.id || t.lastInputId || t.root
       const sourceUrl = feishuMessageLink(t.room, sourceMessageId)
       const dmTicket: Ticket = {
         ...c,
@@ -896,6 +1055,102 @@ export class Engine {
       if (!directDm && replyInThread && d.thread) s.jobs[j.id].input.thread ||= d.thread
       alias(s, s.jobs[j.id], d)
     })
+  }
+  private async sendQueueCard(token: string) {
+    const c = this.s.cards[token]
+    const j = c ? this.s.jobs[c.job] : undefined
+    const t = j ? this.s.topics[j.topic] : undefined
+    if (
+      this.closing ||
+      !c ||
+      c.type !== 'queue' ||
+      c.state !== 'open' ||
+      !j ||
+      !t ||
+      j.stage !== 'queued' ||
+      j.queueCard?.state !== 'waiting'
+    ) {
+      return
+    }
+    const card = queueNoticeCard(c, j.input.dm)
+    let d: Delivery
+    try {
+      d = await this.io.reply(j.input, card, sendingKey(j, 'queue_card'), { replyInThread: true })
+    } catch {
+      await this.db
+        .edit((s) => {
+          if (s.cards[token]) s.cards[token].state = 'closed'
+          if (s.jobs[j.id]?.queueCard) s.jobs[j.id].queueCard!.state = 'closed'
+          log(s, '排队提示卡发送失败，任务仍继续排队处理')
+        })
+        .catch(() => {})
+      return
+    }
+    const postState: 'waiting' | 'running' | 'replied' | 'transferred' = await this.db.edit((s) => {
+      let nextState: 'waiting' | 'running' | 'replied' | 'transferred' = 'waiting'
+      const cardRec = s.cards[token]
+      const jobRec = s.jobs[j.id]
+      if (cardRec) cardRec.card = d.id
+      if (jobRec?.queueCard) {
+        jobRec.queueCard.cardId = d.id
+        if (d.thread) jobRec.queueCard.threadId = d.thread
+        nextState = jobRec.queueCard.state as any
+      }
+      if (jobRec && jobRec.stage === 'done') nextState = 'replied'
+      else if (jobRec && jobRec.stage !== 'queued' && nextState === 'waiting') nextState = 'running'
+      if (nextState !== 'transferred') {
+        s.queueFallbackThreads ||= {}
+        const fb = {
+          topicKey: j.topic,
+          featureKey: t.key,
+          bot: t.bot,
+          room: j.input.room,
+          dm: j.input.dm
+        }
+        s.queueFallbackThreads[ref(j.input, d.id)] = fb
+        if (d.thread) s.queueFallbackThreads[ref(j.input, d.thread)] = fb
+        const keys = Object.keys(s.queueFallbackThreads)
+        if (keys.length > 300) {
+          for (const k of keys.slice(0, keys.length - 300)) delete s.queueFallbackThreads[k]
+        }
+      }
+      return nextState
+    })
+    if (postState === 'replied') {
+      await this.io
+        .patch(d.id, queueStatusCard(j.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复', 'green'))
+        .catch(() => {})
+    } else if (postState === 'running') {
+      await this.io
+        .patch(
+          d.id,
+          queueStatusCard(
+            j.input.dm ? '已轮到处理中，完成后将回复到主对话…' : '已轮到处理中，完成后将回复到主群…',
+            'blue'
+          )
+        )
+        .catch(() => {})
+    }
+  }
+  private async finalizeQueueCard(jobId: string, text: string) {
+    const j = this.s.jobs[jobId]
+    const qc = j?.queueCard
+    if (!qc || (qc.state !== 'running' && qc.state !== 'waiting')) return
+    const cardId = qc.cardId || this.s.cards[qc.token]?.card
+    await this.db
+      .edit((s) => {
+        const cur = s.jobs[jobId]
+        if (cur?.queueCard && (cur.queueCard.state === 'running' || cur.queueCard.state === 'waiting')) {
+          cur.queueCard.state = 'replied'
+        }
+        if (s.cards[qc.token] && s.cards[qc.token].state === 'open') {
+          s.cards[qc.token].state = 'closed'
+        }
+      })
+      .catch(() => {})
+    if (cardId && !this.closing) {
+      await this.io.patch(cardId, queueStatusCard(text, 'green')).catch(() => {})
+    }
   }
   async receive(m: Incoming) {
     const now = this.clock()
@@ -969,10 +1224,11 @@ export class Engine {
         if (this.closing || !identity(s, m) || !allowed(s, m)) return
         const existing = findTopic(s, m)
         const existingBound = existing ? s.topics[existing] : undefined
+        const queueFb = !existing ? findQueueFallback(s, m) : undefined
         if (
           !m.dm &&
           !m.at &&
-          (!existing ||
+          (!(existing || (queueFb && m.thread)) ||
             (!m.thread &&
               existingBound &&
               !existingBound.autoWatchRuleId &&
@@ -1010,41 +1266,178 @@ export class Engine {
                 : '请另开话题，用 /别名 选择 Orca Bot。'
           }
         }
-        // DM /new command: clear/rotate active DM reuse session (pure /new) or start fresh session immediately (/new <text>).
-        const hasNewAlias = s.rules.features.some((f) => normalize(f.alias) === 'new')
-        const dmNewMatch =
-          m.dm && !hasNewAlias ? m.text.trim().match(/^\/new(?:\s+([\s\S]*))?$/i) : null
-        if (dmNewMatch) {
-          const dmFeatures = s.rules.features.filter((f) => allowed(s, m, f))
-          const rest = (dmNewMatch[1] || '').trim()
-          if (!rest) {
-            let cleared = false
-            const anyReuse = dmFeatures.some((f) => effectiveDmSessionMode(f) === 'reuse')
-            if (s.dmSessions) {
-              for (const f of dmFeatures) {
-                const slot = dmReuseSlot(f.key, m.room, m.actor)
-                if (s.dmSessions[slot]) {
-                  delete s.dmSessions[slot]
-                  cleared = true
-                }
+
+        const slash = parseSlashCommand(s, m)
+        if (slash?.cmd === 'thread') {
+          const allowedList = s.rules.features.filter((f) => allowed(s, m, f))
+          const override = !m.dm ? s.rules.overrides.find((o) => o.group === m.room) : undefined
+          const targetKey =
+            slash.explicitKey ||
+            override?.defaultKey ||
+            s.rules.fallback ||
+            (allowedList.length === 1 ? allowedList[0].key : '')
+          const targetFeat = targetKey ? allowedList.find((f) => f.key === targetKey) : undefined
+          const botDisplayName = s.identity.name || targetFeat?.name || '机器人'
+          if (!slash.rest && !m.files.length) {
+            return {
+              hint: true,
+              stop: m.dm
+                ? '请在 /thread 后输入具体问题，例如：/thread 帮我分析这段日志'
+                : `请在 /thread 后输入具体问题，例如：@${botDisplayName} /thread 帮我分析这段日志`
+            }
+          }
+          const nextMsg: Incoming = { ...m, text: slash.rest }
+          return claim(s, nextMsg, slash.explicitKey, undefined, { forceIndependentThread: true })
+        }
+
+        if (slash?.cmd === 'new') {
+          const allowedList = s.rules.features.filter((f) => allowed(s, m, f))
+          const override = !m.dm ? s.rules.overrides.find((o) => o.group === m.room) : undefined
+          const targetKey =
+            slash.explicitKey ||
+            existingBound?.key ||
+            override?.defaultKey ||
+            s.rules.fallback ||
+            (allowedList.length === 1 ? allowedList[0].key : '')
+          const targetFeat = targetKey ? allowedList.find((f) => f.key === targetKey) : undefined
+          const botDisplayName = s.identity.name || targetFeat?.name || '机器人'
+          const targetPolicy = targetFeat
+            ? override?.policies.find((p) => p.key === targetFeat.key)?.policy || targetFeat.policy
+            : undefined
+
+          // 1. Fixed session enabled -> always block /new with clear guidance (never pretend to succeed)
+          if (targetPolicy?.kind === 'bind') {
+            return {
+              fixedBindNew: {
+                botId: targetFeat!.bot,
+                chatId: targetPolicy.chat,
+                featureName: targetFeat!.name
               }
             }
+          }
+          if (!targetFeat && allowedList.length > 0 && allowedList.every((f) => f.policy.kind === 'bind')) {
+            const firstBind = allowedList[0]
+            return {
+              fixedBindNew: {
+                botId: firstBind.bot,
+                chatId: (firstBind.policy as { kind: 'bind'; chat: string }).chat,
+                featureName: firstBind.name
+              }
+            }
+          }
+
+          // 2. Group chat: strictly owner-only
+          if (!m.dm && m.actor !== s.identity.owner) {
+            return {
+              hint: true,
+              stop: `仅主人可重置本群会话，如需独立对话请发 @${botDisplayName} /thread 问题`
+            }
+          }
+
+          // 3. Inside an independent thread (DM topic, Group thread, /thread, autoWatch): reset that thread's Orca session
+          const isIndependentThread = Boolean(
+            existingBound &&
+              !existingBound.dmReuse &&
+              !existingBound.groupShared &&
+              existingBound.targetKind !== 'session' &&
+              (m.thread || existingBound.replyInThread !== false)
+          )
+          if (isIndependentThread && existingBound) {
+            if (!permitted(s, existingBound, m) || (m.dm && m.actor !== existingBound.person)) {
+              return { hint: true, stop: '⚠️ 暂无权限重置当前话题会话。' }
+            }
+            if (isTopicBusy(s, existing)) {
+              return {
+                hint: true,
+                stop: m.dm
+                  ? '当前会话还有任务处理中，请稍候完成后再发 /new 切换新会话。'
+                  : `当前话题还有任务处理中，请稍后再试；如需立即独立对话请发 @${botDisplayName} /thread 问题`
+              }
+            }
+            resetTopicContextForNew(s, existing)
+            if (!slash.rest && !m.files.length) {
+              return {
+                hint: true,
+                stop: '已开启新会话，下一条将从全新对话开始。'
+              }
+            }
+            const nextMsg: Incoming = { ...m, text: slash.rest }
+            return claim(s, nextMsg, existingBound.key)
+          }
+
+          // 4. Group main-room shared slot (owner)
+          if (!m.dm) {
+            if (!targetFeat) {
+              return {
+                hint: true,
+                stop: '请先指定 Bot 别名或设置默认 Bot 后再发 /new。'
+              }
+            }
+            if (effectiveGroupReplyMode(targetFeat, m.room) !== 'quote') {
+              if (!slash.rest && !m.files.length) {
+                return {
+                  hint: true,
+                  stop: '当前群为独立话题模式，每次新 @ 机器人都会自动开启独立会话。'
+                }
+              }
+              return claim(s, { ...m, text: slash.rest }, targetFeat.key)
+            }
+            const slot = groupSharedSlot(s.identity.app, targetFeat.key, targetFeat.bot, m.room)
+            const activeKey = s.groupSessions?.[slot]
+            if (activeKey && isTopicBusy(s, activeKey)) {
+              return {
+                hint: true,
+                stop: `当前本群会话还有任务处理中，请稍后再试；如需立即独立对话请发 @${botDisplayName} /thread 问题`
+              }
+            }
+            bumpSlotGeneration(s, slot)
+            if (s.groupSessions) delete s.groupSessions[slot]
+            if (!slash.rest && !m.files.length) {
+              return {
+                hint: true,
+                stop: '已开启新会话，下一条将从全新对话开始。'
+              }
+            }
+            return claim(s, { ...m, text: slash.rest }, targetFeat.key, undefined, {
+              forceNewGroupSlot: true
+            })
+          }
+
+          // 5. DM /new
+          const dmFeatures = targetFeat ? [targetFeat] : allowedList
+          for (const df of dmFeatures) {
+            const slot = dmReuseSlot(df.key, m.room, m.actor)
+            const activeKey = s.dmSessions?.[slot]
+            if (activeKey && isTopicBusy(s, activeKey)) {
+              return {
+                hint: true,
+                stop: '当前会话还有任务处理中，请稍候完成后再发 /new 切换新会话。'
+              }
+            }
+          }
+          let cleared = false
+          const anyReuse = dmFeatures.some((f) => effectiveDmSessionMode(f) === 'reuse')
+          for (const df of dmFeatures) {
+            const slot = dmReuseSlot(df.key, m.room, m.actor)
+            bumpSlotGeneration(s, slot)
+            if (s.dmSessions?.[slot]) {
+              delete s.dmSessions[slot]
+              cleared = true
+            }
+          }
+          if (!slash.rest && !m.files.length) {
             return {
               hint: true,
               stop: anyReuse
-                ? '已开启新会话，下一条消息将在全新上下文中开始。'
+                ? '已开启新会话，下一条将从全新对话开始。'
                 : cleared
                   ? '已重置私聊会话。'
-                  : '当前为话题隔离模式，每条新私聊已自动开启独立会话。'
+                  : '当前为独立话题模式，每条新私聊已自动开启独立会话。'
             }
           }
-          if (s.dmSessions) {
-            for (const f of dmFeatures) {
-              delete s.dmSessions[dmReuseSlot(f.key, m.room, m.actor)]
-            }
-          }
-          const nextMsg: Incoming = { ...m, text: rest }
-          return claim(s, nextMsg, undefined, undefined, { forceNewDmTopic: true })
+          return claim(s, { ...m, text: slash.rest }, targetFeat?.key, undefined, {
+            forceNewDmTopic: true
+          })
         }
         if (
           Object.values(s.jobs).some(
@@ -1070,6 +1463,22 @@ export class Engine {
     if ('tryAutoWatch' in result) {
       return this.handleAutoWatchCandidate(m)
     }
+    if ('fixedBindNew' in result) {
+      if (!result.fixedBindNew) return
+      const { botId, chatId } = result.fixedBindNew
+      let chatName = ''
+      try {
+        const list = await this.bot.chats(botId)
+        chatName = list.find((c) => c.id === chatId)?.name || ''
+      } catch {}
+      const msg = chatName
+        ? `当前已绑定固定会话「${chatName}」，无法通过 /new 切换新会话，如需更换请在插件配置中调整。`
+        : '当前已绑定固定会话，无法通过 /new 切换新会话，如需更换请在插件配置中调整。'
+      await this.sendOutbound(m, msg, uid()).catch(() =>
+        this.issue('', new Issue('提示未能投递'), true, { input: m })
+      )
+      return
+    }
     if (result.stop) {
       if (result.hint && allowed(this.s, m))
         await this.sendOutbound(m, result.stop, uid()).catch(() =>
@@ -1086,6 +1495,9 @@ export class Engine {
         if (this.s.grants === null || this.s.grants.includes('im:message.reactions:write_only'))
           await this.io.react(m, 'OK')
       } catch {}
+      if ('queueTicket' in result && result.queueTicket) {
+        await this.sendQueueCard(result.queueTicket).catch(() => {})
+      }
     }
     return result.id
   }
@@ -1516,6 +1928,22 @@ export class Engine {
       m = j?.input,
       t = j ? s.topics[j.topic] : undefined,
       f = t ? s.rules.features.find((v) => v.key === t.key && v.bot === t.bot) : undefined
+    if (c.type === 'queue') {
+      const actorOk = Boolean(x.actor && m && (x.actor === m.actor || x.actor === s.identity.owner))
+      const nonceOk = !c.nonce || !x.nonce || x.nonce === c.nonce
+      return !!(
+        m &&
+        actorOk &&
+        nonceOk &&
+        x.card &&
+        x.card === c.card &&
+        x.room === m.room &&
+        m.dm === x.dm &&
+        identity(s, x) &&
+        c.expires > this.clock() &&
+        (!x.thread || !j.queueCard?.threadId || x.thread === j.queueCard.threadId)
+      )
+    }
     if (c.type === 'ask' && c.targetDm) {
       return !!(
         m &&
@@ -1562,11 +1990,157 @@ export class Engine {
         (!t?.dmReuse && x.thread === t?.thread))
     )
   }
+  async submitDetailed(x: Click): Promise<ClickOutcome> {
+    if (this.closing || !Object.hasOwn(this.s.cards, x.token)) return false
+    const c = this.s.cards[x.token]
+    if (c.type === 'queue') {
+      const j0 = this.s.jobs[c.job]
+      const m0 = j0?.input
+      if (
+        !m0 ||
+        !x.actor ||
+        !x.card ||
+        x.card !== c.card ||
+        x.room !== m0.room ||
+        m0.dm !== x.dm ||
+        !identity(this.s, x)
+      ) {
+        return { ok: false, type: 'warning', toast: '无法操作，卡片状态无效' }
+      }
+      if (c.nonce && x.nonce && x.nonce !== c.nonce) {
+        return { ok: false, type: 'warning', toast: '卡片校验未通过' }
+      }
+      if (x.actor !== m0.actor && x.actor !== this.s.identity.owner) {
+        return { ok: false, type: 'warning', toast: '仅原提问人或主人可操作转出' }
+      }
+      if (c.expires <= this.clock()) {
+        return { ok: false, type: 'warning', toast: '该排队卡片已过期' }
+      }
+      const outcome = await this.db.edit((s) => {
+        const k = s.cards[x.token]
+        const j = k ? s.jobs[k.job] : undefined
+        const oldTopic = j ? s.topics[j.topic] : undefined
+        if (this.closing || !k || !j || !oldTopic) {
+          return { action: 'invalid' as const }
+        }
+        if (!this.mark(s, x)) {
+          return { action: 'duplicate' as const }
+        }
+        const canTransfer =
+          j.stage === 'queued' &&
+          !this.running.has(j.id) &&
+          k.state === 'open' &&
+          j.queueCard?.state === 'waiting'
+        if (!canTransfer) {
+          if (k.state === 'open') k.state = 'closed'
+          const alreadyTransferred = j.queueCard?.state === 'transferred'
+          const alreadyDone = j.stage === 'done'
+          const text = alreadyTransferred
+            ? '✓ 已转入独立话题并行处理'
+            : alreadyDone
+              ? j.input.dm
+                ? '✓ 已在主对话回复'
+                : '✓ 已在主群回复'
+              : '已开始处理，无需重复转出'
+          return {
+            action: 'late' as const,
+            cardId: j.queueCard?.cardId || k.card,
+            text,
+            tone: (alreadyDone || alreadyTransferred ? 'green' : 'blue') as 'green' | 'blue',
+            skipPatch: alreadyTransferred
+          }
+        }
+        const f = s.rules.features.find((v) => v.key === oldTopic.key && v.bot === oldTopic.bot)
+        if (!f || !f.enabled || !permitted(s, oldTopic, j.input)) {
+          k.state = 'closed'
+          return { action: 'denied' as const }
+        }
+        const cardId = j.queueCard?.cardId || k.card
+        const threadId = j.queueCard?.threadId || x.thread
+        const newTopicKey = ref(j.input, 'qthread:' + j.id)
+        const now = this.clock()
+        const newTopic: Topic = {
+          root: j.input.id,
+          key: f.key,
+          bot: f.bot,
+          room: j.input.room,
+          thread: threadId,
+          dm: j.input.dm,
+          replyInThread: true,
+          forcedThread: true,
+          person: j.input.actor,
+          strategy: 'new',
+          version: s.revision,
+          policyVersion: s.revision,
+          cursor: 0,
+          seen: [],
+          label: '独立话题 ' + (Object.keys(s.topics).length + 1),
+          lastInputId: j.input.id,
+          lastActiveAt: now,
+          jobTags: [marker(j.id)]
+        }
+        s.topics[newTopicKey] = newTopic
+        s.refs[ref(j.input, j.input.id)] = newTopicKey
+        if (cardId) s.refs[ref(j.input, cardId)] = newTopicKey
+        if (threadId) s.refs[ref(j.input, threadId)] = newTopicKey
+        if (s.queueFallbackThreads) {
+          if (cardId) delete s.queueFallbackThreads[ref(j.input, cardId)]
+          if (threadId) delete s.queueFallbackThreads[ref(j.input, threadId)]
+        }
+        j.topic = newTopicKey
+        j.policy = { kind: 'new' }
+        j.forceIndependentThread = true
+        if (threadId) j.input.thread = threadId
+        j.queueCard!.state = 'transferred'
+        if (effectiveReplyMode(f) !== '简洁文本' && cardId) {
+          j.progress = cardId
+        }
+        k.state = 'accepted'
+        k.actor = x.actor
+        k.at = now
+        return {
+          action: 'transferred' as const,
+          cardId,
+          replyMode: effectiveReplyMode(f),
+          feature: structuredClone(f),
+          topic: structuredClone(newTopic),
+          job: structuredClone(j)
+        }
+      })
+      if (outcome.action === 'transferred') {
+        if (outcome.cardId) {
+          const patchCard =
+            outcome.replyMode === '简洁文本'
+              ? queueStatusCard('✓ 已转入独立话题并行处理', 'green')
+              : statusCard(outcome.feature, outcome.topic, outcome.job, '正在思考…')
+          await this.io.patch(outcome.cardId, patchCard).catch(() => {})
+        }
+        return { ok: true, type: 'info', toast: '已转入独立话题并行处理' }
+      }
+      if (outcome.action === 'late') {
+        if (outcome.cardId && !outcome.skipPatch) {
+          await this.io.patch(outcome.cardId, queueStatusCard(outcome.text, outcome.tone)).catch(() => {})
+        }
+        return { ok: false, type: 'info', toast: outcome.text }
+      }
+      if (outcome.action === 'duplicate') {
+        return { ok: false, type: 'info', toast: '请勿重复点击' }
+      }
+      return { ok: false, type: 'warning', toast: '权限或任务状态已变化，无法转出' }
+    }
+    const ok = await this.submit(x)
+    return ok
+  }
   async submit(x: Click) {
     if (this.closing || !Object.hasOwn(this.s.cards, x.token)) return false
     const c = this.s.cards[x.token]
+    if (c.type === 'queue') {
+      const res = await this.submitDetailed(x)
+      return typeof res === 'boolean' ? res : res.ok
+    }
     if (c.state !== 'open' || !this.check(c, x)) return false
     let answer = ''
+    let queueTicket: string | undefined
     try {
       if (c.type === 'ask') answer = decode(c, x)
       const ok = await this.db.edit((s) => {
@@ -1586,8 +2160,15 @@ export class Engine {
             '候选已变化'
           )
           requireThat(!findTopic(s, j.input), '原问题已经绑定')
-          const r = claim(s, j.input, key, j.id)
+          const r = claim(
+            s,
+            j.input,
+            key,
+            j.id,
+            j.forceIndependentThread ? { forceIndependentThread: true } : undefined
+          )
           requireThat(r.id, '候选已不可用')
+          if ('queueTicket' in r && r.queueTicket) queueTicket = r.queueTicket
           alias(s, s.jobs[j.id], { id: k.card! })
           const chosenName = s.rules.features.find((f) => f.key === key)!.name
           k.state = 'accepted'
@@ -1614,7 +2195,10 @@ export class Engine {
       })
       if (!ok) return false
       if (c.type === 'ask') await this.forward(x, answer)
-      else await this.ack(x.token)
+      else {
+        await this.ack(x.token)
+        if (queueTicket) await this.sendQueueCard(queueTicket).catch(() => {})
+      }
       return true
     } catch {
       return false
@@ -1685,13 +2269,22 @@ export class Engine {
     const now = this.clock(),
       topics = new Set<string>(),
       chats = new Set<string>(),
+      slots = new Set<string>(),
       batch: Promise<void>[] = []
     for (const j of Object.values(this.s.jobs)) {
       if (j.stage === 'done' || j.stage === 'review') continue
-      const chat = this.s.topics[j.topic]?.chat
-      if ((j.topic && topics.has(j.topic)) || (chat && chats.has(chat))) continue
+      const topicObj = this.s.topics[j.topic]
+      const chat = topicObj?.chat
+      const slot = topicObj?.slotKey
+      if (
+        (j.topic && topics.has(j.topic)) ||
+        (chat && chats.has(chat)) ||
+        (slot && slots.has(slot))
+      )
+        continue
       if (j.topic) topics.add(j.topic)
       if (chat) chats.add(chat)
+      if (slot) slots.add(slot)
       if (
         this.running.has(j.id) ||
         this.committing.has(j.id) ||
@@ -1795,7 +2388,7 @@ export class Engine {
               const prev = topic.ownerDmMirror
               const groupName = c.sourceGroupName || prev?.sourceGroupName
               const sourceUrl =
-                c.sourceUrl || prev?.sourceUrl || feishuMessageLink(topic.room, topic.lastInputId || topic.root)
+                c.sourceUrl || prev?.sourceUrl || feishuMessageLink(topic.room, j.input.id || topic.lastInputId || topic.root)
               topic.ownerDmMirror = {
                 active: true,
                 activatedAt: now,
@@ -1803,6 +2396,7 @@ export class Engine {
                 ...(sourceUrl ? { sourceUrl } : {}),
                 ...(prev?.mirroredHashes ? { mirroredHashes: prev.mirroredHashes } : {})
               }
+              topic.dmOnlyJobTags = [...new Set([...(topic.dmOnlyJobTags || []), marker(id)])].slice(-20)
               topic.lastActiveAt = Math.max(topic.lastActiveAt || 0, now)
               topic.watchActive = true
             }
@@ -1903,6 +2497,54 @@ export class Engine {
       }
       this.assert(j)
       if (j.stage === 'queued' || j.stage === 'recovering') {
+        if (j.stage === 'queued') {
+          const activateQueueCard = j.queueCard?.state === 'waiting'
+          const qCardId = activateQueueCard
+            ? j.queueCard!.cardId || this.s.cards[j.queueCard!.token]?.card
+            : undefined
+          const needsTopicActivate =
+            t.lastInputId !== j.input.id ||
+            t.person !== j.input.actor ||
+            (!j.input.dm && Boolean(t.ownerDmMirror?.active)) ||
+            activateQueueCard
+          if (needsTopicActivate) {
+            const nowAct = this.clock()
+            await this.db.edit((s) => {
+              const curJob = s.jobs[id]
+              const curTopic = curJob ? s.topics[curJob.topic] : undefined
+              if (curTopic && curJob) {
+                curTopic.lastInputId = curJob.input.id
+                curTopic.person = curJob.input.actor
+                curTopic.lastActiveAt = Math.max(curTopic.lastActiveAt || 0, nowAct)
+                delete curTopic.desktopInterruptedAt
+                if (!curJob.input.dm && curTopic.ownerDmMirror?.active) {
+                  curTopic.ownerDmMirror.active = false
+                }
+              }
+              if (curJob?.queueCard?.state === 'waiting') {
+                curJob.queueCard.state = 'running'
+                if (s.cards[curJob.queueCard.token]?.state === 'open') {
+                  s.cards[curJob.queueCard.token].state = 'closed'
+                }
+              }
+            })
+            j = this.s.jobs[id]
+            t = this.s.topics[j.topic]
+          }
+          if (activateQueueCard && qCardId && !this.closing) {
+            await this.io
+              .patch(
+                qCardId,
+                queueStatusCard(
+                  j.input.dm
+                    ? '已轮到处理中，完成后将回复到主对话…'
+                    : '已轮到处理中，完成后将回复到主群…',
+                  'blue'
+                )
+              )
+              .catch(() => {})
+          }
+        }
         let prompt = j.replay?.text
         let subject = j.replay?.subject
         let chatRebuilt = false
@@ -2222,6 +2864,23 @@ export class Engine {
             await this.streamText(j, outDraft.text, false)
             return
           }
+        } else if (
+          result.draft &&
+          j.progress &&
+          j.queueCard?.state === 'transferred' &&
+          effectiveReplyMode(this.assert(j)) === '流式卡片'
+        ) {
+          const outDraft = sanitizeOutbound(result.draft)
+          if (outDraft.ok && j.draftHash !== hash(outDraft.text)) {
+            const f = this.assert(j)
+            await this.io
+              .patch(j.progress, statusCard(f, t, j, '正在生成…', outDraft.text))
+              .catch(() => {})
+            await this.db.edit((s) => {
+              if (s.jobs[id]) s.jobs[id].draftHash = hash(outDraft.text)
+            })
+            return
+          }
         }
         if (result.question) {
           const q = result.question
@@ -2447,6 +3106,12 @@ export class Engine {
               { topic: curTopic, feature: f }
             )
             await this.db.edit((s) => alias(s, cur, d))
+          }
+          if (cur.queueCard && (cur.queueCard.state === 'running' || cur.queueCard.state === 'waiting')) {
+            await this.finalizeQueueCard(
+              cur.id,
+              cur.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复'
+            )
           }
         } catch {}
       }
@@ -3177,6 +3842,7 @@ export class Engine {
           if (job.stage !== 'done') finish(job, now)
         }
       })
+      await this.finalizeQueueCard(j.id, j.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复')
       return
     }
 
@@ -3210,6 +3876,7 @@ export class Engine {
         finish(s.jobs[j.id], now)
         log(s, '低扰表情反馈：' + reactionEmoji)
       })
+      await this.finalizeQueueCard(j.id, j.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复')
       return
     }
 
@@ -3261,6 +3928,7 @@ export class Engine {
         })
       }
     })
+    await this.finalizeQueueCard(j.id, j.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复')
   }
   async share(id: string, name: string, data: string) {
     const job = this.s.jobs[id]
@@ -3425,14 +4093,15 @@ export class Engine {
     topicKey: string,
     answer: string,
     chatInfo: { lastActivityAt?: number; lastSaid?: string },
-    now: number
+    now: number,
+    forceDmOnly = false
   ) {
     const t = this.s.topics[topicKey]
     if (!t || !t.chat || this.closing || this.syncBusyChat(t.chat)) return
     const f = this.resolveTopicFeature(t)
     if (!f || !permitted(this.s, t, { room: t.room, dm: t.dm, actor: t.person })) return
     const cleanHash = hash(answer)
-    const dmTakeover = this.shouldMirrorOwnerDm(t, now)
+    const dmTakeover = forceDmOnly || this.shouldMirrorOwnerDm(t, now)
     const reactionEmoji = isLowNoiseAllowed(this.s, t) ? parseLowNoiseReaction(answer) : undefined
 
     const input = this.syntheticInput(t, now)
@@ -3454,7 +4123,8 @@ export class Engine {
         topicKey,
         answer: dmAnswer,
         now,
-        cardJob
+        cardJob,
+        force: forceDmOnly
       })
       await this.db.edit((s) => {
         const topic = s.topics[topicKey]
@@ -3829,7 +4499,16 @@ export class Engine {
                       ).catch(() => '异步回复已自动脱敏发送')
                       await this.db.edit((s) => log(s, note)).catch(() => {})
                     }
-                    await this.deliverAsyncReply(resolved.target.topicKey, out.text, chatInfo, now).catch(
+                    const forceDmForTag = Boolean(
+                      parsed.tag && targetTopic?.dmOnlyJobTags?.includes(parsed.tag)
+                    )
+                    await this.deliverAsyncReply(
+                      resolved.target.topicKey,
+                      out.text,
+                      chatInfo,
+                      now,
+                      forceDmForTag
+                    ).catch(
                       (e) => {
                         this.chatPending.add(chatId)
                         botPending = true

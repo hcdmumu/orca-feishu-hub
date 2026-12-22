@@ -805,15 +805,34 @@ export function click(e: any, dm: boolean): Click | undefined {
     thread: c.thread_id,
     token: v.token,
     pick: v.pick,
+    ...(typeof v.nonce === 'string' ? { nonce: v.nonce } : {}),
+    ...(typeof v.action === 'string' ? { action: v.action } : {}),
     form: a.form_value || {}
   }
 }
+export type ClickOutcome =
+  | boolean
+  | { ok: boolean; type?: 'info' | 'success' | 'warning' | 'error'; toast?: string }
 const silent = { fatal() {}, error() {}, warn() {}, info() {}, debug() {}, trace() {} }
-export function dispatcher(onMsg: (e: any) => Promise<void>, onClick: (e: any) => Promise<boolean>) {
+export function dispatcher(
+  onMsg: (e: any) => Promise<void>,
+  onClick: (e: any) => Promise<ClickOutcome>
+) {
   return new EventDispatcher({ logger: silent }).register({
     [eventName]: onMsg,
     [callbackName]: async (e: any) => {
-      const yes = await onClick(e).catch(() => false)
+      const outcome = await onClick(e).catch(() => false as ClickOutcome)
+      if (typeof outcome === 'object' && outcome !== null) {
+        return {
+          toast: {
+            type: outcome.type || (outcome.ok ? 'info' : 'warning'),
+            content:
+              outcome.toast ||
+              (outcome.ok ? '已接收，结果以原卡为准' : '无法提交，请检查权限和卡片状态')
+          }
+        }
+      }
+      const yes = Boolean(outcome)
       return {
         toast: {
           type: yes ? 'info' : 'warning',

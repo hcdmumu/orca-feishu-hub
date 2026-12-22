@@ -109,7 +109,7 @@ function runNodeScript(
 }
 
 test('v2.6.0-rc.19 [飞书锚点] 渲染：群顶层/话题/引用/私聊/Turn 2+ 续聊、无 app/cli_xxx/fhs_、历史消息含 (om_xxx) 与多附件标注', async () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.19')
+  assert.match(PLUGIN_VERSION, /^2\.6\.0-rc\.\d+$/)
 
   // Direct anchor helper checks
   assert.equal(

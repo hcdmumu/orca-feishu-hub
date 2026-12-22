@@ -90,7 +90,9 @@ test('2. groupReplyMode=quote 与按群覆盖：非话题引用链多轮续接�
   assert.ok(t1.chat)
   const firstChatId = t1.chat!
   const botReply1Id = f.io.sends[0].id
-  assert.equal(f.state().refs[ref(m1, botReply1Id)], ref(m1, m1.id))
+  const groupTopicKey = f.state().refs[ref(m1, m1.id)]
+  assert.ok(groupTopicKey)
+  assert.equal(f.state().refs[ref(m1, botReply1Id)], groupTopicKey)
 
   // Round 2: user Replies to Bot's reply with @Bot -> continues same session, still reply_in_thread: false
   const m2 = incoming({
@@ -111,8 +113,8 @@ test('2. groupReplyMode=quote 与按群覆盖：非话题引用链多轮续接�
   assert.equal(f.bot.calls.length, 2)
   assert.equal(f.bot.calls[1].chat, firstChatId, '引用链第二轮必须续接同一个 Orca Chat')
   const botReply2Id = f.io.sends[1].id
-  assert.equal(f.state().refs[ref(m2, botReply2Id)], ref(m1, m1.id))
-  assert.equal(f.state().topics[ref(m1, m1.id)].thread, undefined)
+  assert.equal(f.state().refs[ref(m2, botReply2Id)], groupTopicKey)
+  assert.equal(f.state().topics[groupTopicKey].thread, undefined)
 
   // Round 3: user Replies to round-2 Bot reply (only parent set, no root) with @Bot -> still continues!
   const m3 = incoming({
@@ -242,27 +244,37 @@ test('3. 非话题显式 @Bot 门禁：Reply Bot 消息但未 @Bot 严格不触�
   assert.equal(f.io.sends.length, 2)
   assert.equal(f.io.sends[1].replyInThread, false)
 
-  // Rule 1: User forgets to click Reply and directly @Bot 1 second later -> MUST open brand-new session (NO time-window hot continuation!)
-  const forgotReply = incoming({
-    id: 'om_forgot_reply',
+  // v2.6.0-rc.20: In group direct-quote mode, directly @Bot without clicking Reply seamlessly continues
+  // the per-group shared Orca session (while a different group remains strictly isolated).
+  const directFollowup = incoming({
+    id: 'om_direct_at_followup',
     room: 'project',
     actor: 'me',
     time: m1.time + 1000,
-    text: '我忘了点 Reply 直接 @Bot',
+    text: '不点 Reply 直接 @Bot 续聊',
     at: true
   })
-  f.bot.status = { answer: '这是新会话的回复。' }
-  await f.engine.receive(forgotReply)
+  f.bot.status = { answer: '继续同群共享会话的回复。' }
+  await f.engine.receive(directFollowup)
   await f.ticks(3)
   assert.equal(f.bot.calls.length, 3)
-  assert.equal(f.bot.calls[2].chat, undefined, '忘点 Reply 直接 @Bot 必须开全新独立会话，绝不做时间窗猜测')
-  const topicCount = Object.keys(f.state().topics).length
-  assert.equal(topicCount, 2)
-  assert.notEqual(
-    f.state().topics[ref(forgotReply, forgotReply.id)].chat,
-    chat1,
-    '新独立会话的 Chat ID 必须与前一个不同'
-  )
+  assert.equal(f.bot.calls[2].chat, chat1, '群直接引用模式下群底直接 @Bot 应续接本群专属会话')
+  assert.equal(Object.keys(f.state().topics).length, 1)
+
+  const otherGroupMsg = incoming({
+    id: 'om_other_group_msg',
+    room: 'project-b',
+    actor: 'me',
+    time: m1.time + 2000,
+    text: '另一个群的 @Bot',
+    at: true
+  })
+  f.bot.status = { answer: 'B 群独立会话回复。' }
+  await f.engine.receive(otherGroupMsg)
+  await f.ticks(3)
+  assert.equal(f.bot.calls.length, 4)
+  assert.equal(f.bot.calls[3].chat, undefined, '不同群必须严格隔离，新建 B 群专属会话')
+  assert.equal(Object.keys(f.state().topics).length, 2)
 })
 
 test('4. autoWatch 免 @ 自动监听在 groupReplyMode=quote 下仍强制 reply_in_thread=true', async () => {

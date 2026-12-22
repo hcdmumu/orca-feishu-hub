@@ -225,6 +225,8 @@ export type Click = IdentityEvent &
     form: Record<string, unknown>
     pick?: number
     quote?: string
+    nonce?: string
+    action?: string
   }
 export type Decision = { prompt: string; options: string[]; multi: boolean; recommended?: number }
 export type Question = {
@@ -262,6 +264,11 @@ export type Topic = {
   lastSeenAtMs?: number
   lastHandledCreateTime?: string
   dmReuse?: boolean
+  groupShared?: boolean
+  slotKey?: string
+  slotGeneration?: number
+  forcedThread?: boolean
+  dmOnlyJobTags?: string[]
   syncedRulesHash?: string
   syncedChatId?: string
   policyVersion: number
@@ -344,11 +351,20 @@ export type Job = {
   asyncFollowUp?: boolean
   replay?: { key: string; text: string; terminal?: string; subject?: string }
   autoWatch?: AutoWatchPayload
+  forceIndependentThread?: boolean
+  draftHash?: string
+  queueCard?: {
+    token: string
+    cardId?: string
+    threadId?: string
+    ahead: number
+    state: 'waiting' | 'transferred' | 'running' | 'replied' | 'closed'
+  }
 }
 export type Ticket = {
   token: string
   job: string
-  type: 'ask' | 'choose' | 'probe'
+  type: 'ask' | 'choose' | 'probe' | 'queue'
   card?: string
   expires: number
   choices?: string[]
@@ -367,6 +383,15 @@ export type Ticket = {
   sourceRoom?: string
   sourceMessageId?: string
   sourceUrl?: string
+  ahead?: number
+  botName?: string
+}
+export type QueueFallbackRef = {
+  topicKey: string
+  featureKey: string
+  bot: string
+  room: string
+  dm: boolean
 }
 export type State = {
   identity: Identity
@@ -384,6 +409,9 @@ export type State = {
   grants: string[] | null
   chatRules?: Record<string, string>
   dmSessions?: Record<string, string>
+  groupSessions?: Record<string, string>
+  slotGenerations?: Record<string, number>
+  queueFallbackThreads?: Record<string, QueueFallbackRef>
   autoWatchState?: AutoWatchRuntimeState
 }
 export function fresh(identity: Identity): State {
@@ -640,6 +668,19 @@ export function upgradeRules(raw: unknown): unknown {
   return changed ? { ...next, features: normalizedFeatures } : next
 }
 export function migrateLegacyState(state: State): State {
+  if (state.rules && Array.isArray((state.rules as any).features)) {
+    for (const f of (state.rules as any).features) {
+      if (
+        f &&
+        typeof f === 'object' &&
+        f.policy &&
+        typeof f.policy === 'object' &&
+        ['fork', 'seed', 'branch'].includes(f.policy.kind)
+      ) {
+        f.policy = { kind: 'new' }
+      }
+    }
+  }
   state.rules = validate(state.rules)
   if (state.topics && typeof state.topics === 'object') {
     for (const t of Object.values(state.topics)) {
@@ -725,6 +766,30 @@ export const scope = (m: Channel) => [m.dm ? 'dm' : 'group', m.room, m.dm ? m.ac
 export const ref = (m: Channel, value: string) => hash(...scope(m), value)
 export const dmReuseSlot = (featureKey: string, room: string, actor: string) =>
   hash('dm-reuse', featureKey, room, actor)
+export const groupSharedSlot = (app: string, featureKey: string, bot: string, room: string) =>
+  hash('group-shared', app, featureKey, bot, room)
+export const groupSharedTopicKey = (
+  app: string,
+  featureKey: string,
+  bot: string,
+  room: string,
+  generation: number
+) => hash('group-shared-topic', app, featureKey, bot, room, generation)
+export const currentSlotGeneration = (s: State, slot: string) => s.slotGenerations?.[slot] ?? 0
+export const bumpSlotGeneration = (s: State, slot: string) => {
+  const next = currentSlotGeneration(s, slot) + 1
+  s.slotGenerations = { ...(s.slotGenerations || {}), [slot]: next }
+  return next
+}
+export function findQueueFallback(s: State, m: Incoming): QueueFallbackRef | undefined {
+  if (!s.queueFallbackThreads) return undefined
+  for (const id of [m.thread, m.parent]) {
+    if (!id) continue
+    const hit = s.queueFallbackThreads[ref(m, id)]
+    if (hit && hit.room === m.room && hit.dm === m.dm) return hit
+  }
+  return undefined
+}
 export function findTopic(s: State, m: Incoming) {
   const hits = [m.thread, m.root, m.parent, m.id]
     .filter(Boolean)
@@ -860,15 +925,23 @@ export function route(
   s: State,
   m: Incoming,
   selected?: string,
-  opts?: { forceNewDmTopic?: boolean }
+  opts?: {
+    forceNewDmTopic?: boolean
+    forceNewGroupSlot?: boolean
+    forceIndependentThread?: boolean
+  }
 ) {
   if (m.app !== s.identity.app || m.tenant !== s.identity.tenant)
     return { stop: '消息来源或发送人未获授权' }
   const alias = m.text.match(/^\/([^\s]+)/u)?.[1]
   const override = !m.dm ? s.rules.overrides.find((o) => o.group === m.room) : undefined
+  const forceBypassTopic = Boolean(
+    opts?.forceNewDmTopic || opts?.forceNewGroupSlot || opts?.forceIndependentThread
+  )
 
-  let topic = opts?.forceNewDmTopic ? '' : findTopic(s, m)
+  let topic = forceBypassTopic ? '' : findTopic(s, m)
   let bound = topic ? s.topics[topic] : undefined
+  const queueFallback = !bound && !forceBypassTopic ? findQueueFallback(s, m) : undefined
 
   if (
     !m.dm &&
@@ -903,9 +976,12 @@ export function route(
   if (!allowed(s, m)) return { stop: '消息来源或发送人未获授权' }
   const list = s.rules.features.filter((f) => allowed(s, m, f))
   const exact = alias ? list.find((f) => normalize(f.alias) === normalize(alias)) : undefined
-  if (m.dm && bound && !opts?.forceNewDmTopic) {
+  if (m.dm && bound && !forceBypassTopic) {
     const boundFeat = s.rules.features.find((f) => f.key === bound!.key)
-    const isReuse = bound.dmReuse || effectiveDmSessionMode(boundFeat) === 'reuse'
+    const isReuse =
+      !bound.forcedThread &&
+      bound.replyInThread !== true &&
+      (bound.dmReuse || (effectiveDmSessionMode(boundFeat) === 'reuse' && bound.strategy !== 'bind'))
     if (isReuse) {
       // If user explicitly invokes another Bot via /alias in DM reuse mode, switch cleanly to that Bot.
       if (alias && exact && exact.key !== bound.key) {
@@ -921,8 +997,22 @@ export function route(
       }
     }
   }
+  if (!m.dm && bound && bound.groupShared && !bound.forcedThread && !m.thread && !forceBypassTopic) {
+    if (alias && exact && exact.key !== bound.key) {
+      topic = ''
+      bound = undefined
+    } else {
+      const slot = groupSharedSlot(s.identity.app, bound.key, bound.bot, m.room)
+      const activeKey = s.groupSessions?.[slot]
+      if (activeKey !== topic) {
+        topic = ''
+        bound = undefined
+      }
+    }
+  }
 
-  if (!m.dm && !m.at && !bound) return { stop: '群首问需要真实 @' }
+  if (!m.dm && !m.at && !bound && !(queueFallback && m.thread))
+    return { stop: '群首问需要真实 @' }
   if (bound && !permitted(s, bound, m)) {
     const boundKey = bound.key
     const boundFeat = s.rules.features.find((f) => f.key === boundKey)
@@ -935,7 +1025,13 @@ export function route(
   }
   if (bound && alias && bound.key !== exact?.key)
     return { stop: '此话题已绑定，请另开新话题切换 Bot', hint: true }
-  let key = bound?.key || selected || exact?.key || override?.defaultKey || s.rules.fallback
+  let key =
+    bound?.key ||
+    selected ||
+    exact?.key ||
+    queueFallback?.featureKey ||
+    override?.defaultKey ||
+    s.rules.fallback
   if (alias && !exact) {
     const byAlias = s.rules.features.find((f) => normalize(f.alias) === normalize(alias))
     if (byAlias) {
@@ -957,16 +1053,33 @@ export function route(
   const f = key ? list.find((f) => f.key === key) : list.length === 1 ? list[0] : undefined
   if (key && !f) return { stop: '⚠️ 暂时无法处理：指定的 Bot 已暂停或不可用', hint: true }
   if (!f) {
-    if (!bound && m.parent && m.dm && list.every((x) => effectiveDmSessionMode(x) === 'topic')) {
+    if (
+      !bound &&
+      !opts?.forceIndependentThread &&
+      !queueFallback &&
+      m.parent &&
+      m.dm &&
+      list.every((x) => effectiveDmSessionMode(x) === 'topic')
+    ) {
       return { stop: '无法确认原话题，请引用原问题或回复卡，或另发新消息', hint: true }
     }
     return { choices: list.filter((x) => x.public), topic }
   }
   const dmMode = effectiveDmSessionMode(f)
-  if (!bound && m.parent && m.dm && dmMode === 'topic') {
+  if (!bound && !opts?.forceIndependentThread && !queueFallback && m.parent && m.dm && dmMode === 'topic') {
     return { stop: '无法确认原话题，请引用原问题或回复卡，或另发新消息', hint: true }
   }
-  if (m.dm && !bound && !opts?.forceNewDmTopic && dmMode === 'reuse') {
+  const rawPolicy = override?.policies.find((p) => p.key === f.key)?.policy || f.policy
+  const policy: Policy = opts?.forceIndependentThread ? { kind: 'new' } : rawPolicy
+
+  if (
+    m.dm &&
+    !bound &&
+    !opts?.forceNewDmTopic &&
+    !opts?.forceIndependentThread &&
+    dmMode === 'reuse' &&
+    (policy.kind === 'new' || policy.kind === 'seed')
+  ) {
     const activeKey = s.dmSessions?.[dmReuseSlot(f.key, m.room, m.actor)]
     const activeTopic = activeKey ? s.topics[activeKey] : undefined
     if (activeKey && activeTopic && permitted(s, activeTopic, m)) {
@@ -974,7 +1087,23 @@ export function route(
       bound = activeTopic
     }
   }
-  const policy = override?.policies.find((p) => p.key === f.key)?.policy || f.policy
+  if (
+    !m.dm &&
+    !bound &&
+    (!m.thread || Boolean(queueFallback)) &&
+    !opts?.forceNewGroupSlot &&
+    !opts?.forceIndependentThread &&
+    effectiveGroupReplyMode(f, m.room) === 'quote' &&
+    (policy.kind === 'new' || policy.kind === 'seed')
+  ) {
+    const slot = groupSharedSlot(s.identity.app, f.key, f.bot, m.room)
+    const activeKey = s.groupSessions?.[slot]
+    const activeTopic = activeKey ? s.topics[activeKey] : undefined
+    if (activeKey && activeTopic && permitted(s, activeTopic, m)) {
+      topic = activeKey
+      bound = activeTopic
+    }
+  }
   return {
     feature: f,
     topic,
@@ -982,16 +1111,20 @@ export function route(
     why: bound
       ? m.dm && bound.dmReuse
         ? '续用私聊会话'
-        : '续用原话题'
-      : selected
-        ? '发起人选择'
-        : alias
-          ? '显式别名'
-          : override?.defaultKey
-            ? '群默认'
-            : s.rules.fallback
-              ? '机器人默认'
-              : '唯一可用'
+        : bound.groupShared
+          ? '续用群专属会话'
+          : '续用原话题'
+      : opts?.forceIndependentThread
+        ? '独立话题指令'
+        : selected
+          ? '发起人选择'
+          : alias
+            ? '显式别名'
+            : override?.defaultKey
+              ? '群默认'
+              : s.rules.fallback
+                ? '机器人默认'
+                : '唯一可用'
   }
 }
 // Correlation syntax is reserved, not the ordinary FT- business prefix.

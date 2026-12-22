@@ -1068,7 +1068,14 @@ class Robot {
       const job = c && this.s.jobs[c.job]
       if (!job || job.input.app !== app) return false
       const x = click(e, c.targetDm ?? job.input.dm)
-      if (!x || !engine.check(c, x) || c.state !== 'open') return false
+      if (!x) return false
+      if (c.type === 'queue') {
+        const outcome = await this.track(engine.submitDetailed(x)).catch(() => false)
+        const ok = typeof outcome === 'boolean' ? outcome : outcome.ok
+        if (ok) void this.track(engine.tick()).catch(() => {})
+        return outcome
+      }
+      if (!engine.check(c, x) || c.state !== 'open') return false
       void this.track(engine.submit(x)).catch(() => {})
       return true
     }
@@ -1298,6 +1305,18 @@ class Robot {
       if (s.dmSessions) {
         for (const [slot, topicKey] of Object.entries(s.dmSessions)) {
           if (removedTopics.has(topicKey)) delete s.dmSessions[slot]
+        }
+      }
+      if (s.groupSessions) {
+        for (const [slot, topicKey] of Object.entries(s.groupSessions)) {
+          if (removedTopics.has(topicKey)) delete s.groupSessions[slot]
+        }
+      }
+      if (s.queueFallbackThreads) {
+        for (const [fbKey, fb] of Object.entries(s.queueFallbackThreads)) {
+          if (fb.featureKey === key || removedTopics.has(fb.topicKey)) {
+            delete s.queueFallbackThreads[fbKey]
+          }
         }
       }
       if (s.chatRules && removedChats.size) {
@@ -1578,6 +1597,9 @@ class Robot {
             s.refs = {}
             s.chatRules = {}
             s.dmSessions = {}
+            s.groupSessions = {}
+            s.slotGenerations = {}
+            s.queueFallbackThreads = {}
             for (const j of Object.values(s.jobs)) {
               if (j.stage === 'review') j.stage = 'done'
             }

@@ -129,7 +129,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.19/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.20/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -162,7 +162,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.19', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.20', { recursive: true })
   const url = await ready
   if (driver === 'orca') {
     page = (await command('tab', 'create', '--url', url + '/')).browserPageId
@@ -266,15 +266,17 @@ try {
   await wait('已取消添加「任务清单」')
   console.log('PASS 新建 Bot 默认回复样式为简洁文本（推荐）')
 
-  // 2. Orca Bot Editor: existing persisted 流式卡片 preserved + all 3 reply styles + live preview + 2 new-topic modes (with Home 主会话 & disambiguated old Home) + independent 访问与安全 card
+  // 2. Orca Bot Editor: existing persisted 流式卡片 preserved + all 3 reply styles + live preview + 「会话与回复方式」 section (old 「新话题」 section removed) + independent 访问与安全 card
   await click('[data-act="edit"][data-value="portrait"]')
   await wait('回复样式')
+  await wait('会话与回复方式')
   await wait('访问与安全')
   assert.equal(
     await evaluate(
-      'document.querySelector("[data-act=setMode][data-value=流式卡片]")?.getAttribute("aria-pressed") === "true" && document.querySelector("#mode-desc").textContent.includes("流式刷新") && !document.querySelector("#mode-desc").textContent.includes("新话题")'
+      'document.querySelector("[data-act=setMode][data-value=流式卡片]")?.getAttribute("aria-pressed") === "true" && document.querySelector("#mode-desc").textContent.includes("流式刷新") && !Array.from(document.querySelectorAll(".group-title")).some(el => el.textContent.trim() === "新话题") && !document.querySelector("[data-act=setPolicy]") && Array.from(document.querySelectorAll(".group-title")).every(el => !el.textContent.includes("·"))'
     ),
-    true
+    true,
+    'Old 新话题 section & setPolicy must be removed and no group title may contain ·'
   )
   await size(582, 860)
   await theme('dark')
@@ -286,24 +288,32 @@ try {
     true,
     'Member picker must be hidden unless 仅限指定人员 is selected'
   )
-  // Verify 私聊会话模式 dropdown defaults to reuse and exposes the exact 2 options without clipping
+  // Verify 私聊回复方式 dropdown defaults to reuse (直接引用回复) and exposes exact 2 options
   assert.equal(
     await evaluate(
-      'document.querySelector("#dmSessionMode")?.value === "reuse" && Array.from(document.querySelectorAll("#dmSessionMode option")).map(o => o.textContent.trim()).join("|") === "连续复用同一会话（直接回复，发 /new 开新会话）|按每条私聊独立建会话（用飞书话题隔离）"'
+      'document.querySelector("#dmSessionMode")?.value === "reuse" && Array.from(document.querySelectorAll("#dmSessionMode option")).map(o => o.textContent.trim()).join("|") === "独立话题回复|直接引用回复"'
     ),
     true,
-    '私聊会话模式 dropdown must default to reuse and expose exact 2 options'
+    '私聊回复方式 dropdown must default to reuse and expose 独立话题回复|直接引用回复'
   )
   await assertNotClipped('#dmSessionMode')
-  // Verify 群回复方式 dropdown defaults to thread, exposes exact 2 options, and 按群单独覆盖（可选） starts collapsed
+  // Verify 群聊回复方式 dropdown defaults to thread (独立话题回复), exposes exact 2 options, and 按群单独设置 starts collapsed
   assert.equal(
     await evaluate(
-      'document.querySelector("#groupReplyMode")?.value === "thread" && Array.from(document.querySelectorAll("#groupReplyMode option")).map(o => o.textContent.trim()).join("|") === "独立话题回复（默认）|直接引用回复（不开话题框）" && document.querySelector("#group-reply-overrides")?.open === false'
+      'document.querySelector("#groupReplyMode")?.value === "thread" && Array.from(document.querySelectorAll("#groupReplyMode option")).map(o => o.textContent.trim()).join("|") === "独立话题回复|直接引用回复" && document.querySelector("#group-reply-overrides")?.open === false'
     ),
     true,
-    '群回复方式 dropdown must default to thread, expose exact 2 options, and keep per-group override fold collapsed by default'
+    '群聊回复方式 dropdown must default to thread, expose 独立话题回复|直接引用回复, and keep 按群单独设置 collapsed by default'
   )
   await assertNotClipped('#groupReplyMode')
+  // Verify 绑定固定会话 switch defaults to OFF and hides target session selector
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#bindFixedSession")?.checked === false && !document.querySelector("#bindChat")'
+    ),
+    true,
+    '绑定固定会话 switch must default to OFF and hide #bindChat'
+  )
   // Verify 群内待确认卡片 has all 3 options
   assert.equal(
     await evaluate(
@@ -312,22 +322,22 @@ try {
     true,
     '群内待确认卡片 dropdown must expose the exact 3 options'
   )
-  await shot('06-editor-stream-582-dark', '允许人员范围')
+  await shot('06-editor-stream-582-dark', '会话与回复方式')
   await theme('light')
   await shot('07-editor-stream-582-light', '群内待确认卡片')
 
-  // Verify switching 群回复方式 on a clean persisted Bot (WITH pre-existing targetKind=session outbound topic!) auto-saves immediately and survives reload
+  // Verify switching 群聊回复方式 on a clean persisted Bot (WITH pre-existing targetKind=session outbound topic!) auto-saves immediately and survives reload
   await select('#groupReplyMode', 'quote')
-  await wait('已保存：群回复方式已切换为直接引用回复（不开话题框）')
+  await wait('已保存：群聊回复方式已切换为直接引用回复')
   assert.equal(
     await evaluate('document.querySelector("#bar")?.hidden === true && document.querySelector("#groupReplyMode")?.value === "quote"'),
     true,
     'Clean-draft #groupReplyMode switch must auto-save and clear dirty state'
   )
   await command('reload')
-  await wait('群引用回复')
+  await wait('群直接引用')
   await click('[data-act="edit"][data-value="portrait"]')
-  await wait('访问与安全')
+  await wait('会话与回复方式')
   assert.equal(
     await evaluate('document.querySelector("#groupReplyMode")?.value === "quote"'),
     true,
@@ -335,14 +345,14 @@ try {
   )
   // Verify clean-draft #dmSessionMode auto-saves and persists across reload without bot-swap false positive
   await select('#dmSessionMode', 'topic')
-  await wait('已保存：私聊会话模式已切换为按每条私聊独立建会话（用飞书话题隔离）')
+  await wait('已保存：私聊回复方式已切换为独立话题回复')
   assert.equal(
     await evaluate('document.querySelector("#bar")?.hidden === true && document.querySelector("#dmSessionMode")?.value === "topic"'),
     true,
     'Clean-draft #dmSessionMode switch must auto-save cleanly'
   )
   await select('#dmSessionMode', 'reuse')
-  await wait('已保存：私聊会话模式已切换为连续复用同一会话（直接回复，发 /new 开新会话）')
+  await wait('已保存：私聊回复方式已切换为直接引用回复')
 
   // Verify transient auto-save error does NOT leave 保存修改 button disabled, and manual 保存修改 recovers cleanly
   await evaluate(
@@ -364,34 +374,34 @@ try {
     true,
     'Manual 保存修改 after auto-save error must succeed and clear dirty bar'
   )
-  console.log('PASS 群回复方式/私聊会话模式在含本地会话外发 topic 下自动保存持久化 + 异常后保存按钮绝不卡死 disabled')
+  console.log('PASS 群聊/私聊回复方式在含本地会话外发 topic 下自动保存持久化 + 异常后保存按钮绝不卡死 disabled')
 
   // Verify UUID-bound Bot on secondary robot (青禾助手 / 任务清单 with targetKind=session topic) also auto-saves #groupReplyMode cleanly
   await act('back')
   await click('[data-robot-card]:nth-child(2) .robot-tab-main')
   await wait('任务清单')
   await click('[data-act="edit"][data-value="checklist"]')
-  await wait('访问与安全')
+  await wait('会话与回复方式')
   await select('#groupReplyMode', 'quote')
-  await wait('已保存：群回复方式已切换为直接引用回复（不开话题框）')
+  await wait('已保存：群聊回复方式已切换为直接引用回复')
   await command('reload')
   await click('[data-robot-card]:nth-child(2) .robot-tab-main')
-  await wait('群引用回复')
+  await wait('群直接引用')
   await click('[data-act="edit"][data-value="checklist"]')
-  await wait('访问与安全')
+  await wait('会话与回复方式')
   assert.equal(
     await evaluate('document.querySelector("#groupReplyMode")?.value === "quote"'),
     true,
     'UUID-bound Bot auto-saved groupReplyMode=quote must persist across reload'
   )
   await select('#groupReplyMode', 'thread')
-  await wait('已保存：群回复方式已切换为独立话题回复（默认）')
+  await wait('已保存：群聊回复方式已切换为独立话题回复')
   await act('back')
   await click('[data-robot-card]:nth-child(1) .robot-tab-main')
   await wait('数据分析师')
   await click('[data-act="edit"][data-value="portrait"]')
-  await wait('访问与安全')
-  console.log('PASS UUID Bot（含本地会话外发 topic）群回复方式自动保存并跨重载持久化')
+  await wait('会话与回复方式')
+  console.log('PASS UUID Bot（含本地会话外发 topic）群聊回复方式自动保存并跨重载持久化')
 
   // Expand 仅限指定人员 -> verify default first group is pre-selected & clicking 读取成员 directly WITHOUT changing dropdown works!
   await select('#memberAccessMode', 'selected')
@@ -414,16 +424,16 @@ try {
   await assertNotClipped('.setting-sub .check-grid')
   await select('#dmSessionMode', 'topic')
   await assertNotClipped('#dmSessionMode')
-  // Test switching 群回复方式 -> quote and expanding 按群单独覆盖（可选） to set a per-group override
+  // Test switching 群聊回复方式 -> quote and expanding 按群单独设置 to set a per-group override
   await select('#groupReplyMode', 'quote')
   await assertNotClipped('#groupReplyMode')
   await click('#group-reply-overrides summary')
   assert.equal(
     await evaluate(
-      'document.querySelector("#group-reply-overrides")?.open === true && document.querySelectorAll("[data-group-reply-override]").length >= 3 && Array.from(document.querySelectorAll("[data-group-reply-override=\\"ops-alert\\"] option")).map(o => o.textContent.trim()).join("|") === "跟随默认|独立话题|直接引用"'
+      'document.querySelector("#group-reply-overrides")?.open === true && document.querySelectorAll("[data-group-reply-override]").length >= 3 && Array.from(document.querySelectorAll("[data-group-reply-override=\\"ops-alert\\"] option")).map(o => o.textContent.trim()).join("|") === "跟随全局|独立话题回复|直接引用回复"'
     ),
     true,
-    'Per-group reply override fold must expand and offer 跟随默认 / 独立话题 / 直接引用'
+    'Per-group reply override fold must expand and offer 跟随全局 / 独立话题回复 / 直接引用回复'
   )
   await select('[data-group-reply-override="ops-alert"]', 'thread')
   await assertNotClipped('#group-reply-overrides')
@@ -466,31 +476,27 @@ try {
   await click('[data-act="setMode"][data-value="简洁文本"]')
   await shot('09-editor-text-582-dark', '轻量 Markdown 气泡')
 
-  // Switch reply style -> 分步折叠 AND new topic -> 复用固定会话 (clean 2-option selector, NO Fork option) -> select Home（当前主会话）
+  // Switch reply style -> 分步折叠 AND toggle 绑定固定会话 ON -> validate empty target blocks save -> select Home（当前主会话）
   await click('[data-act="setMode"][data-value="分步折叠"]')
-  assert.equal(
-    await evaluate(
-      'document.querySelectorAll("[data-act=setPolicy]").length === 2 && !document.body.innerText.includes("Fork") && !document.querySelector("[data-act=setPolicy][data-value=fork]")'
-    ),
-    true,
-    'New topic selector must be clean 2-option (新建独立会话 / 复用固定会话) with zero Fork copy'
-  )
-  await click('[data-act="setPolicy"][data-value="bind"]')
+  await click('#bindFixedSession')
   await command('wait', '--selector', '#bindChat:has(option[value=chat-home])')
   assert.equal(
     await evaluate(
-      'document.querySelector("#policy-desc").textContent.includes("Prompt Cache") && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（当前主会话）")) && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（历史会话 · 12-12 18:10）"))'
+      'document.querySelector("#dm-reply-desc")?.textContent?.includes("已绑定固定会话") && document.querySelector("#group-reply-desc")?.textContent?.includes("仍支持 /thread") && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（当前主会话）")) && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（历史会话 · 12-12 18:10）"))'
     ),
     true,
-    'Fixed session dropdown must explain Prompt Cache, include Home（当前主会话） and disambiguated historical Home'
+    'Enabling 绑定固定会话 must show linked fixed-session hint on DM/Group rows and load Home sessions'
   )
+  // Clicking save without selecting a target chat must show validation error
+  await act('save')
+  await wait('选择目标会话')
   await select('#bindChat', 'chat-home')
   await shot('10-editor-fold-bind-582-dark', 'Home（当前主会话）')
   await theme('light')
   await shot('11-editor-fold-bind-582-light', 'Home（当前主会话）')
   await size(1080, 900)
   await theme('light')
-  await shot('12-editor-fold-bind-1080-light', '复用固定会话')
+  await shot('12-editor-fold-bind-1080-light', '绑定固定会话')
 
   // Verify 群消息监听（免@监听）section (v2.6.0-rc.13 direct watch target picker without senderMode dropdown):
   // - 5 primary fields visible at top level: 规则名称 / 监听群聊 / 选择监听对象 / 包含关键词 / 正则 / 场景附加提示词
@@ -657,13 +663,13 @@ try {
   await act('save')
   await wait('已保存「云帆助手」')
   await command('reload')
-  await wait('复用固定会话')
-  await wait('私聊话题隔离')
-  await wait('群引用回复')
-  await wait('含按群回复覆盖')
+  await wait('绑定固定会话')
+  await wait('私聊独立话题')
+  await wait('群直接引用')
+  await wait('含按群设置')
   await wait('私发主人确认')
   await wait('免@监听 1 条')
-  console.log('PASS Bot 编辑页 3 种回复样式预览 + 群回复方式与按群覆盖 + 允许人员范围/群内待确认卡片三选一 + 群消息监听复选框勾选保存与重载')
+  console.log('PASS Bot 编辑页 3 种回复样式预览 + 会话与回复方式收口 + 绑定固定会话开关 + 允许人员范围/群内待确认卡片三选一 + 群消息监听保存与重载')
 
   // 3. Add Robot & Permission Checkboxes + Auth Link & QR Code
   await size(582, 860)

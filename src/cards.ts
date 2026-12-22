@@ -73,12 +73,22 @@ const action = (
   text: string,
   token: string,
   pick?: number,
-  type: 'primary' | 'default' = 'primary'
+  type: 'primary' | 'default' = 'primary',
+  extra?: Record<string, unknown>
 ) => ({
   tag: 'button',
   text: plain(text),
   type,
-  behaviors: [{ type: 'callback', value: { token, ...(pick === undefined ? {} : { pick }) } }]
+  behaviors: [
+    {
+      type: 'callback',
+      value: {
+        token,
+        ...(pick === undefined ? {} : { pick }),
+        ...(extra || {})
+      }
+    }
+  ]
 })
 
 export function summaryFromMarkdown(text: string, maxLen = 72): string {
@@ -372,6 +382,30 @@ export function overflowPreviewCard(
   const card = statusCard(f, t, j, status, previewMd)
   card.config.summary.content = summaryFromMarkdown(answer, 72) || `完整报告见附件 ${fileName}`
   return card
+}
+
+export function queueNoticeCard(c: Ticket, dm: boolean): Card {
+  const ahead = Math.max(1, c.ahead ?? 2)
+  const botName = (c.botName || '机器人').trim()
+  const tip = dm ? '下次可直接发 /thread 问题' : `下次可直接发 @${botName} /thread 问题`
+  return frame(
+    '排队等待中',
+    [
+      md(`前方还有 ${ahead} 条排队中，可继续等待或立即转出并行处理。`),
+      action('转独立话题立即处理', c.token, undefined, 'primary', {
+        action: 'transfer_thread',
+        ...(c.nonce ? { nonce: c.nonce } : {})
+      }),
+      md(`<font color='grey'>${tip}</font>`)
+    ],
+    'blue',
+    `前方还有 ${ahead} 条排队中`
+  )
+}
+
+export function queueStatusCard(text: string, tone: 'blue' | 'green' | 'grey' = 'blue'): Card {
+  const title = tone === 'green' ? '状态更新' : '排队状态'
+  return frame(title, [md(text)], tone, text)
 }
 
 export function statusCard(f: Feature, _t: Topic, j: Job, status: string, answer?: string) {
