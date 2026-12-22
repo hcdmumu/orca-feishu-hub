@@ -181,16 +181,18 @@ globalThis.fetch = async (url, init) => {
   }
   if (path.endsWith('/messages')) {
     log('history', { name })
-    const row = (target, text) => ({
-      message_id: 'hist' + target,
+    const row = (target, text, tenant = 'tenant') => ({
+      message_id: 'hist' + target + (tenant === 'tenant' ? '' : '_foreign'),
       chat_id: 'shared',
       create_time: 1,
       msg_type: 'text',
-      sender: { id: 'me', sender_type: 'user', tenant_key: 'tenant' },
+      sender: { id: 'me', sender_type: 'user', tenant_key: tenant },
       mentions: [{ id: 'self' + target, key: '@tag' }],
       body: { content: JSON.stringify({ text }) }
     })
-    return json({ items: [row(name, 'history-' + name), row(name === 'A' ? 'B' : 'A', 'FOREIGN')] })
+    return json({
+      items: [row(name, 'history-' + name), row(name === 'A' ? 'B' : 'A', 'FOREIGN', 'other_tenant')]
+    })
   }
   if (path.includes('/resources/')) {
     const image = path.endsWith('picture')

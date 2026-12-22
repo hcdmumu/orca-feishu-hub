@@ -1,4 +1,5 @@
 import { historyPage } from './scoped-history'
+import type { ScopedContextStore } from './scoped-context'
 import {
   collectPollableAutoWatchChatIds,
   diagnoseAutoWatchMatch,
@@ -544,7 +545,14 @@ export class Engine {
     ) => buildBridgeRules(undefined, targetKind),
     private managedIdsProvider?: () => ReadonlySet<string>,
     private clock: () => number = () => Date.now(),
-    private knownIdentitiesProvider?: () => readonly Named[]
+    private knownIdentitiesProvider?: () => readonly Named[],
+    private managedBotIdentitiesProvider?: () => readonly Named[],
+    private scopedContext?: {
+      store: ScopedContextStore
+      helperPath: () => string | undefined
+      ipcDir?: () => string | undefined
+      isReady?: () => boolean
+    }
   ) {}
   private managedIds(): ReadonlySet<string> {
     const ids = new Set<string>()
@@ -554,6 +562,25 @@ export class Engine {
       for (const id of this.managedIdsProvider()) if (id) ids.add(id)
     }
     return ids
+  }
+  private managedBotIdentities(): Named[] {
+    const out: Named[] = []
+    if (this.managedBotIdentitiesProvider) {
+      for (const item of this.managedBotIdentitiesProvider()) {
+        if (item?.id || item?.openId || item?.appId) out.push(item)
+      }
+    }
+    const i = this.s.identity
+    if ((i.app || i.self) && i.name) {
+      out.push({
+        id: i.self || i.app,
+        name: i.name,
+        kind: 'bot',
+        ...(i.self ? { openId: i.self } : {}),
+        ...(i.app ? { appId: i.app } : {})
+      })
+    }
+    return out
   }
   private knownIdentities(): Named[] {
     const base = this.s.directory?.people || []
@@ -577,6 +604,11 @@ export class Engine {
   }
   stop() {
     this.closing = true
+    if (this.scopedContext) {
+      for (const jobId of Object.keys(this.s.jobs)) {
+        this.scopedContext.store.revokeByJob(jobId)
+      }
+    }
     this.debounceBuckets.clear()
     this.autoWatchPollRooms.clear()
     this.polledMessageIds.clear()
@@ -1683,6 +1715,7 @@ export class Engine {
   }
   async maintain() {
     const now = this.clock()
+    this.scopedContext?.store.prune(now)
     for (const c of Object.values(this.s.cards)) {
       if (c.receipt && !c.sent && this.s.jobs[c.job]?.stage !== 'review' && now - c.at! < 30 * minute)
         await this.ack(c.token).catch(() => {})
@@ -1895,6 +1928,45 @@ export class Engine {
             : undefined
           const sourceRoomName =
             t.targetKind === 'session' ? await this.resolveRoomName(j.input) : undefined
+          const logNote = (note: string) => {
+            void this.db.edit((s) => log(s, note)).catch(() => {})
+          }
+          const helperPath =
+            this.scopedContext &&
+            (!this.scopedContext.isReady || this.scopedContext.isReady())
+              ? this.scopedContext.helperPath()
+              : undefined
+          const scopedGrant =
+            this.scopedContext && helperPath
+              ? this.scopedContext.store.issue({
+                  jobId: id,
+                  input: j.input,
+                  io: this.io,
+                  resolveSpeaker: (msg) => this.resolveMsgSpeaker(j.input, msg),
+                  isAuthorized: () => {
+                    const cur = this.s.jobs[id]
+                    const topic = cur ? this.s.topics[cur.topic] : undefined
+                    return (
+                      !this.closing &&
+                      !!cur &&
+                      cur.stage !== 'done' &&
+                      cur.stage !== 'review' &&
+                      !!topic &&
+                      permitted(this.s, topic, cur.input)
+                    )
+                  },
+                  dirSlug: j.dir,
+                  onDirCreated: (slug) => {
+                    void this.db
+                      .edit((s) => {
+                        if (s.jobs[id] && !s.jobs[id].dir) s.jobs[id].dir = slug
+                      })
+                      .catch(() => {})
+                  },
+                  onLog: logNote
+                })
+              : undefined
+          const ipcDirOverride = this.scopedContext?.ipcDir?.()
           const data = await context(
             this.io,
             t,
@@ -1910,9 +1982,26 @@ export class Engine {
               resolveSpeaker: (msg) => this.resolveMsgSpeaker(j.input, msg),
               ignoreWatermark,
               ambientMessages,
-              ...(sourceRoomName ? { sourceRoomName } : {})
+              ...(sourceRoomName ? { sourceRoomName } : {}),
+              ...(scopedGrant && helperPath
+                ? {
+                    ipcContext: {
+                      helperPath,
+                      scopeToken: scopedGrant.token,
+                      ...(ipcDirOverride ? { ipcDir: ipcDirOverride } : {}),
+                      hasThread: Boolean(j.input.thread)
+                    },
+                    registerResource: (msg, r) =>
+                      this.scopedContext!.store.registerResource(scopedGrant.token, msg, r),
+                    anonBots: scopedGrant.anonBots
+                  }
+                : {}),
+              onLog: logNote
             }
           )
+          if (data.dir && scopedGrant) {
+            this.scopedContext?.store.setDirSlug(id, data.dir)
+          }
           this.assert(j)
           await this.db.edit((s) => {
             const a = s.jobs[id]
@@ -2116,9 +2205,18 @@ export class Engine {
         const result = await this.bot.poll(t, j)
         if (result.history) {
           const scope = result.history
-          const page = await historyPage(this.io, t, j, scope, () => {
-            this.assert(j)
-          })
+          const page = await historyPage(
+            this.io,
+            t,
+            j,
+            scope,
+            () => {
+              this.assert(j)
+            },
+            {
+              resolveSpeaker: (msg) => this.resolveMsgSpeaker(j.input, msg)
+            }
+          )
           this.assert(j)
           await this.db.edit((s) => {
             const a = s.jobs[id]
@@ -2204,6 +2302,47 @@ export class Engine {
           await this.sendCard(token)
           return
         }
+        if (result.missingTag) {
+          if ((j.tagRetryCount || 0) < 1) {
+            const tag = marker(j.id)
+            const correction = `[格式纠偏] 本轮未检测到有效的 [${tag}] 开头标记，无法回传飞书。请不要重复解释过程，直接以 [${tag}] 开头输出本轮最终答复。`
+            try {
+              this.assert(j)
+              const rec = await this.bot.start(
+                t.bot,
+                t.chat,
+                correction,
+                id,
+                () => {
+                  this.assert(j)
+                },
+                undefined,
+                undefined,
+                { targetKind: t.targetKind }
+              )
+              requireThat(rec.chat === t.chat && rec.request, '格式纠偏未能送达同一 Chat')
+              await this.db.edit((s) => {
+                const a = s.jobs[id]
+                a.tagRetryCount = (a.tagRetryCount || 0) + 1
+                a.missingTagHash = result.missingTagHash
+                a.request = rec.request
+                a.stage = 'running'
+                log(s, '助手回复缺少本轮标记，已自动发送 1 次格式纠偏')
+              })
+            } catch (e) {
+              if (!(e instanceof LostReceipt)) throw e
+              await this.db.edit((s) => {
+                const a = s.jobs[id]
+                a.tagRetryCount = (a.tagRetryCount || 0) + 1
+                a.replay = { key: e.key, text: correction }
+                a.stage = 'recovering'
+                a.retry = Date.now() + 3000
+              })
+            }
+            return
+          }
+          throw new Issue('本轮助手未按协议格式回复，请在 Orca 查看完整输出')
+        }
         const out = result.answer ? sanitizeOutbound(result.answer) : undefined
         if (
           !result.answer ||
@@ -2238,6 +2377,7 @@ export class Engine {
             ).catch(() => '回复已自动脱敏发送')
           : ''
         const now = this.clock()
+        this.scopedContext?.store.revokeByJob(id)
         await this.db.edit((s) => {
           const a = s.jobs[id],
             topic = s.topics[j.topic]
@@ -2278,6 +2418,9 @@ export class Engine {
           !(e instanceof Issue) &&
           (j.attempt || 0) < 5)
       await this.issue(id, e, !retry)
+      if (!retry) {
+        this.scopedContext?.store.revokeByJob(id)
+      }
       if (stage === 'queued') {
         const dirSlug = curJob?.dir
         await clean(id, dirSlug ? { dirSlug } : undefined).catch(() => {})
@@ -2356,7 +2499,12 @@ export class Engine {
     }
   }
   private async resolveMsgSpeaker(m: Incoming, msg: Msg): Promise<string> {
-    if (msg.senderName && msg.senderName.trim() && msg.senderName !== '未命名') {
+    if (
+      msg.senderName &&
+      msg.senderName.trim() &&
+      msg.senderName !== '未命名' &&
+      !isGenericBotName(msg.senderName)
+    ) {
       return msg.senderName.trim().slice(0, 24)
     }
     if (msg.senderType && msg.senderType !== 'user') {
@@ -2364,12 +2512,22 @@ export class Engine {
         return this.s.identity.name || '机器人'
       }
       if (msg.senderId) {
+        const managed = this.managedBotIdentities().find((p) =>
+          [p.id, p.openId, p.appId].includes(msg.senderId)
+        )
+        if (managed && !isGenericBotName(managed.name)) return managed.name.trim().slice(0, 24)
         const known = this.knownIdentities().find((p) =>
           [p.id, p.openId, p.appId].includes(msg.senderId)
         )
         if (known && !isGenericBotName(known.name)) return known.name.trim().slice(0, 24)
+        if (this.io.resolveBotName) {
+          const fetched = await this.io.resolveBotName(m.room, msg.senderId).catch(() => undefined)
+          if (fetched && fetched.trim() && !isGenericBotName(fetched)) {
+            return fetched.trim().slice(0, 24)
+          }
+        }
       }
-      return '机器人'
+      return ''
     }
     const uidKey = msg.senderId
     if (uidKey) {
@@ -2402,11 +2560,25 @@ export class Engine {
       }
       const ids = new Set(extractSenderIdentifiers(m))
       if (ids.size > 0) {
+        const managed = this.managedBotIdentities().find(
+          (p) =>
+            [p.id, p.openId, p.appId].some((id) => Boolean(id && ids.has(id.trim()))) &&
+            !isGenericBotName(p.name)
+        )
+        if (managed) return managed.name.trim().slice(0, 24)
         const known = this.knownIdentities().find((p) =>
           [p.id, p.openId, p.appId].some((id) => Boolean(id && ids.has(id.trim()))) &&
           !isGenericBotName(p.name)
         )
         if (known) return known.name.trim().slice(0, 24)
+        if (this.io.resolveBotName) {
+          for (const id of ids) {
+            const fetched = await this.io.resolveBotName(m.room, id).catch(() => undefined)
+            if (fetched && fetched.trim() && !isGenericBotName(fetched)) {
+              return fetched.trim().slice(0, 24)
+            }
+          }
+        }
       }
       return '外部机器人'
     }
@@ -2488,6 +2660,11 @@ export class Engine {
             // Stream closed with preview markdown.
           } else if (allowProgressPatch && cardJob.progress) {
             await this.io.patch(cardJob.progress, previewCard)
+          } else if (effectiveReplyMode(f) === '简洁文本') {
+            previewDelivery = await this.sendOutbound(input, previewMd, keyFor('overflow_preview'), {
+              topic: t,
+              feature: f
+            })
           } else {
             previewDelivery = await this.sendOutbound(input, previewCard, keyFor('overflow_preview'), {
               topic: t,
@@ -3885,6 +4062,7 @@ export class Engine {
     }
   }
   async resolve(id: string, action: 'discard' | 'redeliver') {
+    if (action === 'discard') this.scopedContext?.store.revokeByJob(id)
     await this.db.edit((s) => {
       const j = s.jobs[id]
       requireThat(j?.stage === 'review', '仅处理待核对记录')

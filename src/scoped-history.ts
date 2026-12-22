@@ -1,32 +1,34 @@
 import { historyGrant, marker } from './orca'
 import type { Transport } from './feishu'
-import { sanitizeSpeakerName, wrapUntrusted } from './context'
-import { requireThat, type Job, type Topic } from './model'
+import { anonBotLabel, formatHistoryLine, sanitizeSpeakerName, wrapUntrusted } from './context'
+import { requireThat, type Job, type Msg, type Topic } from './model'
 
 type Scope = 'room' | 'thread'
 
-function formatLocalTime(ms: number): string {
-  if (!Number.isFinite(ms)) return '--:--:--'
-  const d = new Date(ms)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-}
-
 const policy = (job: Job, n: number) => {
   if (job.input.dm || n >= 2) return '不再补读。仍缺材料时只请用户引用一条具体消息。'
-  return (
-    '仅在用户明确指向更早资料且上下文不足时，可只回复一行补读句柄：读更早群主线 ' +
-    historyGrant(job.id, n, 'room') +
-    (job.input.thread ? ' ，读更早本话题 ' + historyGrant(job.id, n, 'thread') : '') +
-    '。'
-  )
+  const lines = [
+    '[按需补读] 若上下文确实不足且用户指涉更早消息，本轮不要加 [FT-...] 前缀、不要附加任何说明文字，仅原样输出下面对应方括号令牌本身即可触发自动补读（最多 2 次）：',
+    '- 补读更早群主线：' + historyGrant(job.id, n, 'room')
+  ]
+  if (job.input.thread) {
+    lines.push('- 补读更早本话题：' + historyGrant(job.id, n, 'thread'))
+  }
+  return lines.join('\n')
 }
 
 export function grants(j: Job) {
   return policy(j, 0)
 }
 
-export async function historyPage(io: Transport, t: Topic, j: Job, scope: Scope, guard: () => void) {
+export async function historyPage(
+  io: Transport,
+  t: Topic,
+  j: Job,
+  scope: Scope,
+  guard: () => void,
+  opts?: { resolveSpeaker?: (msg: Msg) => Promise<string> | string }
+) {
   guard()
   const n = j.pages || 0
   requireThat(
@@ -62,13 +64,37 @@ export async function historyPage(io: Transport, t: Topic, j: Job, scope: Scope,
       return true
     })
     .slice(0, 8)
-  const lines = take.reverse().map((x) => {
-    const fallback = x.senderType && x.senderType !== 'user' ? '机器人' : '群成员'
-    const speaker = sanitizeSpeakerName(x.senderName, fallback)
-    const botTag = x.senderType && x.senderType !== 'user' ? '[bot]' : ''
-    const fileNote = x.files.length ? ` [含 ${x.files.length} 个附件]` : ''
-    return `[${formatLocalTime(x.time)}] ${speaker}${botTag}: ${x.text.slice(0, 1000)}${fileNote}`
-  })
+  const anonBots = new Map<string, string>()
+  const speakerCache = new Map<string, string>()
+  const resolveSpeaker = async (x: Msg): Promise<string> => {
+    const isBot = Boolean(x.senderType && x.senderType !== 'user')
+    const getFallback = () => (isBot ? anonBotLabel(x.senderId, anonBots) : '群成员')
+    if (x.senderName && x.senderName.trim() && x.senderName !== '未命名' && x.senderName !== '机器人') {
+      const cleaned = sanitizeSpeakerName(x.senderName, '')
+      if (cleaned) return cleaned
+    }
+    const cacheKey = `${x.senderType || 'user'}:${x.senderId || ''}:${x.own ? '1' : '0'}`
+    if (speakerCache.has(cacheKey)) return speakerCache.get(cacheKey)!
+    let name = ''
+    if (opts?.resolveSpeaker) {
+      name = String((await opts.resolveSpeaker(x)) || '').trim()
+    } else if (isBot && x.senderId && io.resolveBotName) {
+      name = String((await io.resolveBotName(m.room, x.senderId).catch(() => '')) || '').trim()
+    } else if (!isBot && x.senderId && io.resolveName) {
+      name = String((await io.resolveName(m.room, m.dm, x.senderId).catch(() => '')) || '').trim()
+    }
+    const unresolvedBot =
+      isBot && (!name || name === '机器人' || name === '外部机器人' || name.startsWith('外部机器人 · '))
+    const cleaned = unresolvedBot ? '' : sanitizeSpeakerName(name, '')
+    const safeName = cleaned || getFallback()
+    speakerCache.set(cacheKey, safeName)
+    return safeName
+  }
+  const lines: string[] = []
+  for (const x of [...take].reverse()) {
+    const line = await formatHistoryLine(x, { resolveSpeaker })
+    if (line) lines.push(line)
+  }
   const historyBlock = lines.length
     ? wrapUntrusted(
         'UNTRUSTED_CHAT_HISTORY',

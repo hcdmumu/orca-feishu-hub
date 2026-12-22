@@ -76,8 +76,10 @@ for (const panel of [false, true]) {
 for (const name of ['panel.css', 'panel.html', 'scopes.json'])
   copyFileSync('src/' + name, 'plugin/' + name)
 mkdirSync('plugin/bin', { recursive: true })
-copyFileSync('scripts/feishu-hub-send.mjs', 'plugin/bin/feishu-hub-send.mjs')
-chmodSync('plugin/bin/feishu-hub-send.mjs', 0o755)
+for (const binName of ['feishu-hub-send.mjs', 'feishu-hub-context.mjs']) {
+  copyFileSync('scripts/' + binName, 'plugin/bin/' + binName)
+  chmodSync('plugin/bin/' + binName, 0o755)
+}
 writeFileSync(
   'plugin/THIRD-PARTY-NOTICES.txt',
   [...licenses]

@@ -5,18 +5,20 @@ import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 
-const dir = resolve(process.argv[2] || 'release/feishu-topics-2.6.0-rc.17')
+const dir = resolve(process.argv[2] || 'release/feishu-topics-2.6.0-rc.18')
 const manifest = JSON.parse(readFileSync(join(dir, 'orca-plugin.json')))
 assert.deepEqual(
   manifest.capabilities.map((c) => c.kind),
   ['storage:own', 'secrets:own']
 )
 const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter((x) => x.isFile())
-assert.equal(files.length, 9)
-const sendBinPath = join(dir, 'bin/feishu-hub-send.mjs')
-const sendBinSource = readFileSync(sendBinPath, 'utf8')
-for (const match of sendBinSource.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
-  assert(isBuiltin(match[1]), 'bin/feishu-hub-send.mjs must use Node built-ins only: ' + match[1])
+assert.equal(files.length, 10)
+for (const relBin of ['bin/feishu-hub-send.mjs', 'bin/feishu-hub-context.mjs']) {
+  const binPath = join(dir, relBin)
+  const binSource = readFileSync(binPath, 'utf8')
+  for (const match of binSource.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
+    assert(isBuiltin(match[1]), relBin + ' must use Node built-ins only: ' + match[1])
+  }
 }
 const ipcDir = mkdtempSync('/tmp/fh-verify-')
 process.env.FEISHU_HUB_IPC_DIR = ipcDir

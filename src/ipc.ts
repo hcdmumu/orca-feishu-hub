@@ -4,8 +4,14 @@ import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Issue, reason, requireThat } from './model'
+import type {
+  DownloadResourceRequest,
+  DownloadResourceResult,
+  ReadHistoryRequest,
+  ReadHistoryResult
+} from './scoped-context'
 
-export const PLUGIN_VERSION = '2.6.0-rc.17'
+export const PLUGIN_VERSION = '2.6.0-rc.18'
 export const MAX_IPC_REQUEST_BYTES = 256 * 1024
 export const IPC_TIMEOUT_MS = 30_000
 
@@ -58,6 +64,8 @@ export type IpcSnapshot = {
 export interface IpcHandler {
   ipcApps(): IpcAppSummary[]
   sendAndBind(req: SendAndBindRequest): Promise<SendAndBindResult>
+  readHistory?(req: ReadHistoryRequest): Promise<ReadHistoryResult>
+  downloadResource?(req: DownloadResourceRequest): Promise<DownloadResourceResult>
 }
 
 export function resolveIpcDir(override?: string): string {
@@ -266,6 +274,51 @@ export class IpcServer {
             ...(Array.isArray(parsed.mentions) ? { mentions: parsed.mentions } : {})
           }
           response = await this.handler.sendAndBind(req)
+        } else if (parsed.action === 'read_history') {
+          requireThat(typeof this.handler.readHistory === 'function', '当前实例未启用历史补读接口')
+          requireThat(
+            parsed.chatId === undefined &&
+              parsed.chat_id === undefined &&
+              parsed.room === undefined &&
+              parsed.app === undefined &&
+              parsed.appId === undefined &&
+              parsed.app_id === undefined,
+            '补读接口仅限当前令牌作用域，不允许指定任意群聊或应用'
+          )
+          const req: ReadHistoryRequest = {
+            scopeToken: typeof parsed.scopeToken === 'string' ? parsed.scopeToken.trim() : '',
+            ...(typeof parsed.scope === 'string' && parsed.scope.trim()
+              ? { scope: parsed.scope.trim() as 'room' | 'thread' }
+              : {}),
+            ...(parsed.before !== undefined && parsed.before !== null
+              ? { before: parsed.before }
+              : {}),
+            ...(parsed.limit !== undefined && parsed.limit !== null
+              ? { limit: Number(parsed.limit) }
+              : {})
+          }
+          response = await this.handler.readHistory(req)
+        } else if (parsed.action === 'download_resource') {
+          requireThat(
+            typeof this.handler.downloadResource === 'function',
+            '当前实例未启用附件按需下载接口'
+          )
+          requireThat(
+            parsed.messageId === undefined &&
+              parsed.message_id === undefined &&
+              parsed.fileKey === undefined &&
+              parsed.file_key === undefined &&
+              parsed.imageKey === undefined &&
+              parsed.image_key === undefined &&
+              parsed.chatId === undefined &&
+              parsed.chat_id === undefined,
+            '附件下载仅接受本轮签发的 handle，不允许指定任意消息或资源键'
+          )
+          const req: DownloadResourceRequest = {
+            scopeToken: typeof parsed.scopeToken === 'string' ? parsed.scopeToken.trim() : '',
+            handle: typeof parsed.handle === 'string' ? parsed.handle.trim() : ''
+          }
+          response = await this.handler.downloadResource(req)
         } else {
           throw new Issue('不支持的 IPC 操作')
         }

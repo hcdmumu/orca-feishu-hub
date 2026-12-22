@@ -45,6 +45,31 @@ export function historyGrant(id: string, n: number, scope: 'room' | 'thread') {
   return '[FT-READ-' + hash(id, n, scope).slice(0, 28) + ']'
 }
 
+export function parseHistoryGrant(
+  rawText: string,
+  jobId: string,
+  pages: number
+): 'room' | 'thread' | undefined {
+  let cleaned = String(rawText || '').trim()
+  if (!cleaned) return undefined
+  cleaned = cleaned.replace(/^```[\w-]*\s*\n?([\s\S]*?)\n?```$/u, '$1').trim()
+  cleaned = cleaned.replace(/^`+([\s\S]*?)`+$/u, '$1').trim()
+  const turnTag = marker(jobId)
+  if (cleaned.startsWith('[' + turnTag + ']')) {
+    cleaned = cleaned.slice(turnTag.length + 2).trim()
+  }
+  cleaned = cleaned
+    .replace(/^(?:[-*•]\s*)?(?:补读更早群主线|读更早群主线|补读更早本话题|读更早本话题)\s*[:：-]?\s*/u, '')
+    .trim()
+  cleaned = cleaned.replace(/^`+([\s\S]*?)`+$/u, '$1').trim()
+  cleaned = cleaned.replace(/[。.,，;；!！\s]+$/u, '').trim()
+  cleaned = cleaned.replace(/^`+([\s\S]*?)`+$/u, '$1').trim()
+  for (const scope of ['room', 'thread'] as const) {
+    if (cleaned === historyGrant(jobId, pages, scope)) return scope
+  }
+  return undefined
+}
+
 export type Poll = {
   history?: 'room' | 'thread'
   draft?: string
@@ -54,6 +79,8 @@ export type Poll = {
   phase?: string
   activityAt?: number
   saidHash?: string
+  missingTag?: boolean
+  missingTagHash?: string
 }
 
 export type ChatEntry = {
@@ -862,8 +889,8 @@ export class NativeBots implements BotPort {
       typeof latest.text === 'string'
     ) {
       if (finished && wait?.status !== 'timed_out' && !j.input.dm && (j.pages || 0) < 2) {
-        for (const scope of ['room', 'thread'] as const)
-          if (latest.text.trim() === historyGrant(j.id, j.pages || 0, scope)) return { history: scope }
+        const matchedScope = parseHistoryGrant(latest.text, j.id, j.pages || 0)
+        if (matchedScope) return { history: matchedScope }
       }
       if (v.state === 'working') {
         const full = stripLeadingMarker(latest.text, token)
@@ -953,6 +980,38 @@ export class NativeBots implements BotPort {
     if (answer && question) return { answer, question, ...meta }
     if (question) return { question, ...meta }
     if (answer) return { answer, ...meta }
+    if (
+      finished &&
+      wait?.status !== 'timed_out' &&
+      latest?.kind === 'message' &&
+      latest.role === 'assistant' &&
+      !latest.shortened &&
+      typeof latest.text === 'string'
+    ) {
+      let belongsToCurrentTurn = Boolean(wait && wait.status !== 'timed_out')
+      if (!belongsToCurrentTurn) {
+        let lastUserText: string | undefined
+        for (let i = v.entries.length - 2; i >= 0; i--) {
+          const entry = v.entries[i]
+          if (entry?.kind === 'message' && entry.role === 'user' && typeof entry.text === 'string') {
+            lastUserText = entry.text
+            break
+          }
+        }
+        belongsToCurrentTurn =
+          lastUserText === undefined ||
+          lastUserText.includes(token) ||
+          lastUserText.includes('[格式纠偏]')
+      }
+      if (belongsToCurrentTurn) {
+        return {
+          missingTag: true,
+          missingTagHash: hash(latest.text),
+          ...meta,
+          phase: '回复缺少本轮标记'
+        }
+      }
+    }
     return {
       ...(draft ? { draft } : {}),
       phase: wait?.blockedOn

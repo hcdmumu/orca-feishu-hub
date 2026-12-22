@@ -163,6 +163,7 @@ export class IO implements Transport {
   rows: Msg[] = []
   cardkit?: Transport['cardkit']
   roomName?: (room: string) => Promise<string | undefined>
+  resolveBotName?: Transport['resolveBotName']
   pollRoomBotMessages?: Transport['pollRoomBotMessages']
   upload?: Transport['upload']
   async react(m: Incoming, emoji: string) {

@@ -22,6 +22,134 @@ export class FeishuApiError extends Issue {
   }
 }
 
+export type ResourceErrorCode = 'no_permission' | 'too_large' | 'unavailable' | 'network'
+
+export class ResourceDownloadError extends Issue {
+  constructor(
+    readonly reasonCode: ResourceErrorCode,
+    message: string
+  ) {
+    super(message)
+  }
+}
+
+export const DEGRADED_CARD_RE = /请升级至最新版本客户端|升级飞书.*查看|Please upgrade.*view/i
+export const DEGRADED_CARD_ANNOTATION = '[交互卡片消息：飞书接口未返回卡片正文]'
+
+export function isDegradedCardText(text: string): boolean {
+  const trimmed = String(text || '').trim()
+  return (
+    !trimmed ||
+    DEGRADED_CARD_RE.test(trimmed) ||
+    trimmed.startsWith('[交互卡片消息：飞书接口未返回卡片正文')
+  )
+}
+
+export class SharedCardTextCache {
+  private map = new Map<string, string>()
+  private dirty = false
+  private loaded = false
+  private saveTimer?: ReturnType<typeof setTimeout>
+
+  constructor(
+    private maxEntries = 800,
+    private persist?: {
+      load?: () => Promise<unknown>
+      save?: (entries: [string, string][]) => Promise<void>
+    }
+  ) {}
+
+  get size(): number {
+    return this.map.size
+  }
+
+  has(messageId: string): boolean {
+    return this.map.has(messageId)
+  }
+
+  get(messageId: string): string | undefined {
+    const val = this.map.get(messageId)
+    if (val === undefined) return undefined
+    this.map.delete(messageId)
+    this.map.set(messageId, val)
+    return val
+  }
+
+  set(messageId: string, text: string): void {
+    const cleaned = String(text || '').trim().slice(0, 8000)
+    if (!messageId || !cleaned || isDegradedCardText(cleaned)) return
+    if (this.map.has(messageId)) this.map.delete(messageId)
+    this.map.set(messageId, cleaned)
+    while (this.map.size > this.maxEntries) {
+      const oldest = this.map.keys().next().value
+      if (oldest === undefined) break
+      this.map.delete(oldest)
+    }
+    this.dirty = true
+    this.scheduleSave()
+  }
+
+  private scheduleSave(): void {
+    if (!this.persist?.save || this.saveTimer) return
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = undefined
+      void this.flush().catch(() => {})
+    }, 1500)
+    if (typeof (this.saveTimer as any).unref === 'function') {
+      ;(this.saveTimer as any).unref()
+    }
+  }
+
+  async load(): Promise<void> {
+    if (this.loaded || !this.persist?.load) return
+    this.loaded = true
+    try {
+      const raw = await this.persist.load()
+      if (!Array.isArray(raw)) return
+      const loadedPairs: [string, string][] = []
+      for (const item of raw.slice(-this.maxEntries)) {
+        if (
+          Array.isArray(item) &&
+          typeof item[0] === 'string' &&
+          typeof item[1] === 'string' &&
+          item[0].trim() &&
+          item[1].trim() &&
+          !isDegradedCardText(item[1])
+        ) {
+          loadedPairs.push([item[0].trim(), item[1].trim().slice(0, 8000)])
+        }
+      }
+      if (!loadedPairs.length) return
+      const newer = [...this.map.entries()]
+      this.map.clear()
+      for (const [k, v] of loadedPairs) this.map.set(k, v)
+      for (const [k, v] of newer) {
+        if (this.map.has(k)) this.map.delete(k)
+        this.map.set(k, v)
+      }
+      while (this.map.size > this.maxEntries) {
+        const oldest = this.map.keys().next().value
+        if (oldest === undefined) break
+        this.map.delete(oldest)
+      }
+    } catch {}
+  }
+
+  async flush(): Promise<void> {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer)
+      this.saveTimer = undefined
+    }
+    if (!this.dirty || !this.persist?.save) return
+    this.dirty = false
+    try {
+      await this.persist.save([...this.map.entries()])
+    } catch {
+      this.dirty = true
+    }
+  }
+}
+
 export function isThreadUnsupportedError(error: unknown): boolean {
   if (!(error instanceof FeishuApiError)) return false
   if (error.code === 230072) return true
@@ -165,6 +293,7 @@ export interface Transport {
   senderName?(m: Incoming): Promise<string | undefined>
   roomName?(room: string): Promise<string | undefined>
   resolveName?(room: string, dm: boolean, userId: string): Promise<string | undefined>
+  resolveBotName?(room: string, senderId: string): Promise<string | undefined>
   pollRoomBotMessages?(
     room: string,
     startTimeSec: number,
@@ -199,11 +328,11 @@ export interface Transport {
 function extractInteractive(
   node: any,
   parts: string[],
-  add: (kind: Resource['kind'], o: any) => void,
+  add: (kind: Resource['kind'], o: any, mediaType?: Resource['mediaType']) => void,
   self: string,
   depth = 0
 ) {
-  if (!node || typeof node !== 'object' || depth > 12) return
+  if (!node || typeof node !== 'object' || depth > 14) return
   if (Array.isArray(node)) {
     const allInline =
       node.length > 0 &&
@@ -230,7 +359,7 @@ function extractInteractive(
             if (name) line.push(name.startsWith('@') ? name : '@' + name)
           }
         } else if (o.tag === 'img') {
-          add('image', o)
+          add('image', o, 'image')
         }
       }
       const joined = line.join('').trim()
@@ -239,6 +368,18 @@ function extractInteractive(
     }
     for (const item of node) extractInteractive(item, parts, add, self, depth + 1)
     return
+  }
+
+  for (const jsonField of ['json_card', 'raw_card_content', 'card'] as const) {
+    const rawNested = node[jsonField]
+    if (typeof rawNested === 'string' && rawNested.trim()) {
+      try {
+        const parsedNested = JSON.parse(rawNested)
+        extractInteractive(parsedNested, parts, add, self, depth + 1)
+      } catch {}
+    } else if (rawNested && typeof rawNested === 'object') {
+      extractInteractive(rawNested, parts, add, self, depth + 1)
+    }
   }
 
   if (typeof node.title === 'string' && node.title.trim()) parts.push(node.title.trim())
@@ -256,6 +397,7 @@ function extractInteractive(
   }
 
   const tag = node.tag
+  if (tag === 'standard_icon' || tag === 'hr') return
   if (tag === 'markdown' || tag === 'lark_md' || tag === 'plain_text' || tag === 'md') {
     const t = String(node.content ?? node.text ?? '').trim()
     if (t) parts.push(t)
@@ -274,10 +416,9 @@ function extractInteractive(
     return
   }
   if (tag === 'img') {
-    add('image', node)
+    add('image', node, 'image')
     return
   }
-  if (tag === 'hr') return
 
   if (typeof node.content === 'string' && !tag && node.content.trim()) {
     parts.push(node.content.trim())
@@ -285,6 +426,9 @@ function extractInteractive(
   if (node.text) {
     if (typeof node.text === 'string' && node.text.trim()) parts.push(node.text.trim())
     else if (typeof node.text === 'object') extractInteractive(node.text, parts, add, self, depth + 1)
+  }
+  if (node.property && typeof node.property === 'object') {
+    extractInteractive(node.property, parts, add, self, depth + 1)
   }
   if (Array.isArray(node.fields)) {
     for (const field of node.fields) extractInteractive(field, parts, add, self, depth + 1)
@@ -316,8 +460,9 @@ export function parseMessage(raw: any, self: string, app: string): Msg {
   let mediaWarning = false
   // The official post has two independent sets of structured media. Never interpret
   // markdown or <file> strings from the user as download authority.
-  const add = (kind: Resource['kind'], o: any) => {
-    const key = kind === 'image' ? o?.image_key : o?.file_key
+  const add = (kind: Resource['kind'], o: any, mediaType?: Resource['mediaType']) => {
+    if (o?.tag === 'standard_icon') return
+    const key = kind === 'image' ? o?.image_key || o?.img_key : o?.file_key
     if (
       o?.is_folder ||
       Number(o?.file_size ?? o?.size ?? 0) > maxBytes ||
@@ -337,11 +482,24 @@ export function parseMessage(raw: any, self: string, app: string): Msg {
       mediaWarning = true
       return
     }
+    const defaultName =
+      kind === 'image'
+        ? '图片'
+        : mediaType === 'audio'
+          ? '语音消息'
+          : mediaType === 'media' || mediaType === 'video'
+            ? '视频/媒体'
+            : '附件'
     files.push({
       kind,
       key,
       name:
-        kind === 'image' ? '图片' : typeof o.file_name === 'string' && o.file_name ? o.file_name : '附件'
+        kind === 'image'
+          ? '图片'
+          : typeof o.file_name === 'string' && o.file_name
+            ? o.file_name
+            : defaultName,
+      ...(mediaType ? { mediaType } : {})
     })
   }
   if (type === 'post') {
@@ -359,22 +517,41 @@ export function parseMessage(raw: any, self: string, app: string): Msg {
           const name = String(o.user_name || o.text || '').trim()
           if (name) line.push(name.startsWith('@') ? name : '@' + name)
         }
-        if (o.tag === 'img') add('image', o)
-        if (o.tag === 'file' || o.tag === 'media') add('file', o)
+        if (o.tag === 'img') add('image', o, 'image')
+        if (o.tag === 'file') add('file', o, 'file')
+        if (o.tag === 'media') add('file', o, 'media')
       }
       const joined = line.join('').trim()
       if (joined) parts.push(joined)
     }
     for (const zone of post === data ? [data.files] : [post.files, data.files]) {
-      if (Array.isArray(zone)) for (const ref of zone) add('file', ref)
+      if (Array.isArray(zone)) for (const ref of zone) add('file', ref, 'file')
       else if (zone != null) mediaWarning = true
     }
   } else if (type === 'interactive') {
     extractInteractive(data, parts, add, self)
   } else if (type === 'text') parts.push(data.text || '')
-  else if (['image', 'file', 'media', 'audio'].includes(type))
-    add(type === 'image' ? 'image' : 'file', data)
+  else if (['image', 'file', 'media', 'audio', 'video'].includes(type)) {
+    const mt = (type === 'image' ? 'image' : type === 'audio' ? 'audio' : type === 'file' ? 'file' : 'media') as Resource['mediaType']
+    add(type === 'image' ? 'image' : 'file', data, mt)
+  }
   let text = parts.join('\n')
+  if (type === 'interactive') {
+    const nonDegradedParts = parts.filter((p) => p.trim() && !DEGRADED_CARD_RE.test(p))
+    if (nonDegradedParts.length > 0) {
+      text = nonDegradedParts.join('\n')
+    } else if ((!text.trim() && files.length === 0) || DEGRADED_CARD_RE.test(text)) {
+      const rawSummary = firstNonEmpty(
+        data?.config?.summary?.content,
+        data?.summary?.content,
+        typeof data?.summary === 'string' ? data.summary : ''
+      )
+      text =
+        rawSummary && !DEGRADED_CARD_RE.test(rawSummary)
+          ? `[交互卡片消息：飞书接口未返回卡片正文（摘要：${rawSummary.slice(0, 120)}）]`
+          : DEGRADED_CARD_ANNOTATION
+    }
+  }
   for (const mention of raw.mentions ?? []) {
     if (!mention?.key) continue
     if (mention.id?.open_id === self || mention.id === self) {
@@ -390,7 +567,12 @@ export function parseMessage(raw: any, self: string, app: string): Msg {
     raw.sender?.app_id
   ) || undefined
   const senderName =
-    typeof raw.sender?.name === 'string' && raw.sender.name.trim() ? raw.sender.name.trim() : undefined
+    firstNonEmpty(
+      raw.sender?.name,
+      raw.sender?.sender_name,
+      raw.sender?.sender_i18n_names?.zh_cn,
+      raw.sender?.sender_i18n_names?.en_us
+    ) || undefined
   const senderType =
     typeof raw.sender?.sender_type === 'string' && raw.sender.sender_type.trim()
       ? raw.sender.sender_type.trim()
@@ -668,20 +850,50 @@ export class Feishu implements Transport {
   private cooldown = 0
   private logger?: (note: string) => void
   private memberCache = new Map<string, { at: number; names: Map<string, string> }>()
-  private appMemberCache = new Map<string, { at: number; bots: Named[] }>()
+  private appMemberCache = new Map<string, { at: number; bots: Named[]; failed?: boolean }>()
+  private mentionNameCache = new Map<string, { at: number; name: string }>()
   private userCache = new Map<string, { at: number; name: string }>()
   private groupCache = new Map<string, { at: number; name: string }>()
   private groupListAt = 0
   private sentReplyCache = new Map<string, string>()
   private cardMsgMap = new Map<string, string>()
+  setSharedCardCache(cache: SharedCardTextCache) {
+    this.sharedCardCache = cache
+  }
+  private lookupSent(messageId: string): string | undefined {
+    return this.sentReplyCache.get(messageId) || this.sharedCardCache?.get(messageId)
+  }
   private rememberSent(messageId: string, text: string) {
     const cleaned = String(text || '').trim().slice(0, 8000)
-    if (!messageId || !cleaned) return
+    if (!messageId || !cleaned || isDegradedCardText(cleaned)) return
     if (this.sentReplyCache.has(messageId)) this.sentReplyCache.delete(messageId)
     this.sentReplyCache.set(messageId, cleaned)
     if (this.sentReplyCache.size > 200) {
       const oldest = this.sentReplyCache.keys().next().value
       if (oldest) this.sentReplyCache.delete(oldest)
+    }
+    this.sharedCardCache?.set(messageId, cleaned)
+  }
+  private collectMentionNames(raw: any) {
+    if (!Array.isArray(raw?.mentions) || !raw.mentions.length) return
+    const now = Date.now()
+    for (const mention of raw.mentions) {
+      const name = typeof mention?.name === 'string' ? mention.name.trim() : ''
+      if (!name || name === '未命名' || isGenericBotName(name)) continue
+      const ids = [
+        typeof mention?.id === 'string' ? mention.id.trim() : '',
+        typeof mention?.id?.open_id === 'string' ? mention.id.open_id.trim() : '',
+        typeof mention?.id?.open_bot_id === 'string' ? mention.id.open_bot_id.trim() : '',
+        typeof mention?.id?.app_id === 'string' ? mention.id.app_id.trim() : ''
+      ].filter(Boolean)
+      for (const id of ids) {
+        if (this.mentionNameCache.has(id)) this.mentionNameCache.delete(id)
+        this.mentionNameCache.set(id, { at: now, name })
+        if (this.mentionNameCache.size > 500) {
+          const oldest = this.mentionNameCache.keys().next().value
+          if (oldest) this.mentionNameCache.delete(oldest)
+        }
+      }
     }
   }
   private extractSentText(body: unknown): string {
@@ -692,15 +904,73 @@ export class Feishu implements Transport {
     extractInteractive(body, parts, () => {}, this.self)
     return parts.join('\n').trim()
   }
+  private isDegradedInteractiveMsg(raw: any, parsed: Msg): boolean {
+    const type = raw?.msg_type ?? raw?.message_type
+    if (type !== 'interactive') return false
+    if (!parsed.text.trim() && parsed.files.length > 0) return false
+    return isDegradedCardText(parsed.text)
+  }
   private restoreCachedCard(raw: any, parsed: Msg): Msg {
     const type = raw?.msg_type ?? raw?.message_type
     if (type !== 'interactive') return parsed
-    const cached = this.sentReplyCache.get(parsed.id)
+    const cached = this.lookupSent(parsed.id)
     if (!cached) return parsed
-    const degraded =
-      !parsed.text.trim() ||
-      /请升级至最新版本客户端|升级飞书.*查看|Please upgrade.*view/i.test(parsed.text)
-    return degraded ? { ...parsed, text: cached } : parsed
+    return this.isDegradedInteractiveMsg(raw, parsed) ? { ...parsed, text: cached } : parsed
+  }
+  private async fetchRawCardMessage(messageId: string, m: Incoming): Promise<Msg | undefined> {
+    for (const contentType of ['raw_card_content', 'user_card_content'] as const) {
+      try {
+        const { data } = await this.request(
+          'im/v1/messages/' + enc(messageId) + '?card_msg_content_type=' + contentType
+        )
+        const item = Array.isArray(data?.items) ? data.items[0] : undefined
+        if (
+          !item ||
+          item.message_id !== messageId ||
+          (item.chat_id && item.chat_id !== m.room) ||
+          (item.sender?.tenant_key && item.sender.tenant_key !== m.tenant)
+        ) {
+          continue
+        }
+        this.collectMentionNames(item)
+        const parsed = parseMessage(item, this.self, this.app)
+        if (!isDegradedCardText(parsed.text)) {
+          this.rememberSent(messageId, parsed.text)
+          return parsed
+        }
+      } catch {}
+    }
+    return undefined
+  }
+  private async backfillDegradedCards(
+    entries: { raw: any; msg: Msg }[],
+    m: Incoming,
+    deadline: number,
+    guard = () => {}
+  ): Promise<void> {
+    const targets = entries
+      .filter(({ raw, msg }) => this.isDegradedInteractiveMsg(raw, msg) && !this.lookupSent(msg.id))
+      .sort((a, b) => b.msg.time - a.msg.time)
+      .slice(0, 5)
+    if (!targets.length) return
+    let idx = 0
+    const workerCount = Math.min(3, targets.length)
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (idx < targets.length) {
+          if (Date.now() >= deadline) return
+          guard()
+          const current = targets[idx++]
+          const fetched = await this.fetchRawCardMessage(current.msg.id, m)
+          if (fetched && !isDegradedCardText(fetched.text)) {
+            current.msg.text = fetched.text
+            if (fetched.files.length > 0 && current.msg.files.length === 0) {
+              current.msg.files = fetched.files
+            }
+          }
+        }
+      })
+    )
   }
   scopeTo(self: string) {
     this.self = self
@@ -755,6 +1025,49 @@ export class Feishu implements Transport {
       return undefined
     }
   }
+  async resolveBotName(room: string, senderId: string): Promise<string | undefined> {
+    if (!senderId) return undefined
+    const now = Date.now()
+    const ttl = 10 * 60 * 1000
+    const failTtl = 2 * 60 * 1000
+    const findInBots = (bots: readonly Named[]): string | undefined => {
+      const hit = bots.find(
+        (b) =>
+          (b.id === senderId || b.openId === senderId || b.appId === senderId) &&
+          !isGenericBotName(b.name)
+      )
+      return hit?.name.trim() || undefined
+    }
+    if (room) {
+      const cached = this.appMemberCache.get(room)
+      const validTtl = cached?.failed ? failTtl : ttl
+      if (cached && now - cached.at < validTtl) {
+        const hit = findInBots(cached.bots)
+        if (hit) return hit
+      } else {
+        try {
+          const v2 = await this.listRoomMembersV2(room)
+          if (v2) {
+            this.appMemberCache.set(room, { at: now, bots: v2.bots })
+            if (v2.users.length) this.cacheMembers(room, v2.users)
+            const hit = findInBots(v2.bots)
+            if (hit) return hit
+          } else {
+            this.appMemberCache.set(room, { at: now, bots: [], failed: true })
+          }
+        } catch {
+          this.appMemberCache.set(room, { at: now, bots: [], failed: true })
+        }
+      }
+    }
+    for (const entry of this.appMemberCache.values()) {
+      const hit = findInBots(entry.bots)
+      if (hit) return hit
+    }
+    const mentioned = this.mentionNameCache.get(senderId)
+    if (mentioned && !isGenericBotName(mentioned.name)) return mentioned.name
+    return undefined
+  }
   async senderName(m: Incoming): Promise<string | undefined> {
     return this.resolveName(m.room, m.dm, m.actor)
   }
@@ -797,7 +1110,8 @@ export class Feishu implements Transport {
   constructor(
     readonly app: string,
     private secret: string,
-    private fetcher = fetch
+    private fetcher = fetch,
+    private sharedCardCache?: SharedCardTextCache
   ) {}
   private async json(path: string, method = 'GET', data?: any, key?: string) {
     // A rate-limited tenant only backs off its own client. The outbox
@@ -1149,6 +1463,7 @@ export class Feishu implements Transport {
       const senderIds = [...new Set([resolvedAppId, resolvedOpenBotId, rawId].filter(Boolean))]
       if (senderIds.some((id) => isManagedId(id))) continue
 
+      this.collectMentionNames(x)
       const parsed = parseMessage(x, this.self, this.app)
       if (parsed.removed || parsed.own) continue
       const resolvedName = !isGenericBotName(parsed.senderName)
@@ -1262,14 +1577,19 @@ export class Feishu implements Transport {
       if (msgId) this.rememberSent(msgId, text)
     },
     close: async (id, seq, summary) => {
+      const cardId = enc(id)
       const summaryText = summary ? summaryFromMarkdown(summary, 72) : '查看回复'
-      await this.request('cardkit/v1/cards/' + enc(id) + '/settings', 'PATCH', {
+      await this.request('cardkit/v1/cards/' + cardId + '/settings', 'PATCH', {
         settings: JSON.stringify({
           config: { streaming_mode: false, summary: { content: summaryText || '查看回复' } }
         }),
         sequence: seq,
         uuid: 's_' + id + '_' + seq
       })
+      const msgId = this.cardMsgMap.get(cardId)
+      if (msgId && summary && !this.lookupSent(msgId)) {
+        this.rememberSent(msgId, summary)
+      }
     }
   }
   async reply(m: Incoming, body: OutboundBody, key: string, opts?: ReplyOptions) {
@@ -1478,6 +1798,7 @@ export class Feishu implements Transport {
       '消息来源不一致或已撤回'
     )
     requireThat(this.inScope(raw, m), '消息所属机器人不一致')
+    this.collectMentionNames(raw)
     const full = parseMessage(raw, this.self, this.app)
     return {
       ...m,
@@ -1495,7 +1816,7 @@ export class Feishu implements Transport {
     requireThat(raw.length && raw[0].message_id === id && raw[0].chat_id === m.room, '引用不在当前会话')
     const isForwardContainer =
       raw[0].msg_type === 'merge_forward' || raw[0].message_type === 'merge_forward'
-    return raw
+    const entries = raw
       .filter(
         (x: any, idx: number) =>
           (!x.sender?.tenant_key || x.sender.tenant_key === m.tenant) &&
@@ -1504,12 +1825,14 @@ export class Feishu implements Transport {
       )
       .slice(0, 40)
       .map((x: any, idx: number) => {
+        this.collectMentionNames(x)
         const parsed = this.restoreCachedCard(x, parseMessage(x, this.self, this.app))
-        if (isForwardContainer && idx > 0 && parsed.id !== id) {
-          return { ...parsed, containerId: id }
-        }
-        return parsed
+        const msg =
+          isForwardContainer && idx > 0 && parsed.id !== id ? { ...parsed, containerId: id } : parsed
+        return { raw: x, msg }
       })
+    await this.backfillDegradedCards(entries, m, Date.now() + 8000)
+    return entries.map((e: { raw: any; msg: Msg }) => e.msg)
   }
   async history(
     m: Incoming,
@@ -1520,16 +1843,17 @@ export class Feishu implements Transport {
   ): Promise<HistoryResult> {
     requireThat(m.app === this.app, '历史不属于此应用')
     requireThat(!thread || m.thread, '缺少话题标识')
-    const effLimit = Math.min(Math.max(1, limit), 20)
+    const effLimit = Math.min(Math.max(1, limit), 30)
     const deadline = Date.now() + 15000
     const acceptRow = (x: any, minTimeExclusive: number): Msg | undefined => {
       if (
-        !this.inScope(x, m) ||
+        (x.sender?.tenant_key && x.sender.tenant_key !== m.tenant) ||
         x.chat_id !== m.room ||
         (thread && x.thread_id !== m.thread) ||
         (!thread && x.thread_id && x.root_id)
       )
         return undefined
+      this.collectMentionNames(x)
       const msg = this.restoreCachedCard(x, parseMessage(x, this.self, this.app))
       if (msg.own || msg.removed || msg.id === m.id || msg.time >= m.time) return undefined
       if (minTimeExclusive > 0 ? msg.time <= minTimeExclusive : msg.time < 0) return undefined
@@ -1548,20 +1872,20 @@ export class Feishu implements Transport {
         end_time: String(Math.floor(m.time / 1000) + 1)
       })
       const { data } = await this.request('im/v1/messages?' + descQ)
-      const valid: Msg[] = []
+      const valid: { raw: any; msg: Msg }[] = []
       const seenIds = new Set<string>()
       for (const x of data?.items || []) {
         const msg = acceptRow(x, 0)
         if (msg && !seenIds.has(msg.id)) {
           seenIds.add(msg.id)
-          valid.push(msg)
+          valid.push({ raw: x, msg })
         }
       }
       const recentCap = Math.max(1, effLimit - 1)
       if (data?.has_more) {
         const recent = valid.slice(0, recentCap)
-        const recentIds = new Set(recent.map((x) => x.id))
-        let rootMsg: Msg | undefined
+        const recentIds = new Set(recent.map((x) => x.msg.id))
+        let rootEntry: { raw: any; msg: Msg } | undefined
         if (Date.now() < deadline) {
           guard()
           try {
@@ -1573,42 +1897,51 @@ export class Feishu implements Transport {
               end_time: String(Math.floor(m.time / 1000) + 1)
             })
             const ascRes = await this.request('im/v1/messages?' + ascQ)
-            const ascValid: Msg[] = []
+            const ascValid: { raw: any; msg: Msg }[] = []
             for (const x of ascRes?.data?.items || []) {
               const msg = acceptRow(x, 0)
-              if (msg) ascValid.push(msg)
+              if (msg) ascValid.push({ raw: x, msg })
             }
-            rootMsg =
-              (m.root ? ascValid.find((x) => x.id === m.root) : undefined) || ascValid[0]
+            rootEntry =
+              (m.root ? ascValid.find((x) => x.msg.id === m.root) : undefined) || ascValid[0]
           } catch {
             // Gracefully keep recent page even if root anchor lookup fails.
           }
         }
-        if (rootMsg && !recentIds.has(rootMsg.id)) {
-          return Object.assign([...recent, rootMsg], {
+        const chosen =
+          rootEntry && !recentIds.has(rootEntry.msg.id) ? [...recent, rootEntry] : recent
+        await this.backfillDegradedCards(chosen, m, deadline, guard)
+        return Object.assign(
+          chosen.map((e) => e.msg),
+          {
             hasMoreOmitted: true,
-            rootId: rootMsg.id
-          })
-        }
-        return Object.assign(recent, {
-          hasMoreOmitted: !rootMsg || !recentIds.has(rootMsg.id),
-          ...(rootMsg ? { rootId: rootMsg.id } : {})
-        })
+            ...(rootEntry ? { rootId: rootEntry.msg.id } : {})
+          }
+        )
       }
       if (valid.length > effLimit) {
         const recent = valid.slice(0, recentCap)
-        const recentIds = new Set(recent.map((x) => x.id))
-        const rootMsg =
-          (m.root ? valid.find((x) => x.id === m.root) : undefined) || valid[valid.length - 1]
-        if (rootMsg && !recentIds.has(rootMsg.id)) {
-          return Object.assign([...recent, rootMsg], {
-            hasMoreOmitted: true,
-            rootId: rootMsg.id
-          })
+        const recentIds = new Set(recent.map((x) => x.msg.id))
+        const rootEntry =
+          (m.root ? valid.find((x) => x.msg.id === m.root) : undefined) || valid[valid.length - 1]
+        if (rootEntry && !recentIds.has(rootEntry.msg.id)) {
+          const chosen = [...recent, rootEntry]
+          await this.backfillDegradedCards(chosen, m, deadline, guard)
+          return Object.assign(
+            chosen.map((e) => e.msg),
+            {
+              hasMoreOmitted: true,
+              rootId: rootEntry.msg.id
+            }
+          )
         }
-        return valid.slice(0, effLimit)
+        const chosen = valid.slice(0, effLimit)
+        await this.backfillDegradedCards(chosen, m, deadline, guard)
+        return chosen.map((e) => e.msg)
       }
-      return valid.slice(0, effLimit)
+      const chosen = valid.slice(0, effLimit)
+      await this.backfillDegradedCards(chosen, m, deadline, guard)
+      return chosen.map((e) => e.msg)
     }
 
     const q = new URLSearchParams({
@@ -1619,32 +1952,92 @@ export class Feishu implements Transport {
       end_time: String(Math.floor(m.time / 1000) + 1)
     })
     if (after) q.set('start_time', String(Math.floor(after / 1000)))
-    const rows: Msg[] = []
+    const rows: { raw: any; msg: Msg }[] = []
     for (let p = 0; p < 10; p++) {
       guard()
       if (Date.now() > deadline) break
       const { data } = await this.request('im/v1/messages?' + q)
       for (const x of data?.items || []) {
         const msg = acceptRow(x, after)
-        if (msg) rows.push(msg)
+        if (msg) rows.push({ raw: x, msg })
       }
       if (rows.length >= effLimit || !data?.has_more || !data?.page_token) break
       q.set('page_token', data.page_token)
     }
-    return rows.slice(0, effLimit)
+    const chosen = rows.slice(0, effLimit)
+    await this.backfillDegradedCards(chosen, m, deadline, guard)
+
+    // Lightly enrich recent main-room messages that have a thread_id with up to 4 latest sub-replies.
+    if (!thread && chosen.length > 0 && Date.now() < deadline - 2000) {
+      const threaded = chosen
+        .filter((e) => Boolean(e.msg.thread) && !e.msg.replies?.length)
+        .sort((a, b) => b.msg.time - a.msg.time)
+        .slice(0, 3)
+      for (const entry of threaded) {
+        if (Date.now() >= deadline - 1500) break
+        guard()
+        try {
+          const subQ = new URLSearchParams({
+            container_id_type: 'thread',
+            container_id: entry.msg.thread!,
+            sort_type: 'ByCreateTimeDesc',
+            page_size: '6',
+            end_time: String(Math.floor(m.time / 1000) + 1)
+          })
+          const subRes = await this.request('im/v1/messages?' + subQ)
+          const subEntries: { raw: any; msg: Msg }[] = []
+          for (const sx of subRes?.data?.items || []) {
+            if (
+              !sx?.message_id ||
+              sx.deleted ||
+              sx.message_id === entry.msg.id ||
+              sx.message_id === m.id ||
+              sx.chat_id !== m.room ||
+              (sx.sender?.tenant_key && sx.sender.tenant_key !== m.tenant)
+            )
+              continue
+            this.collectMentionNames(sx)
+            const sm = this.restoreCachedCard(sx, parseMessage(sx, this.self, this.app))
+            if (sm.removed || sm.time >= m.time) continue
+            subEntries.push({ raw: sx, msg: sm })
+          }
+          if (subEntries.length) {
+            const topSubs = subEntries.slice(0, 4)
+            await this.backfillDegradedCards(topSubs, m, deadline, guard)
+            entry.msg.replies = topSubs.map((e) => e.msg).sort((a, b) => a.time - b.time)
+          }
+        } catch {}
+      }
+    }
+
+    return chosen.map((e) => e.msg)
   }
   private async downloadResource(
     msgId: string,
     r: Resource
-  ): Promise<{ ok: true; data: Buffer } | { ok: false; retryable: boolean }> {
-    const res = await this.fetcher(
-      api + 'im/v1/messages/' + enc(msgId) + '/resources/' + enc(r.key) + '?type=' + r.kind,
-      {
-        headers: { Authorization: 'Bearer ' + (await this.token()) },
-        redirect: 'error',
-        signal: AbortSignal.timeout(20000)
+  ): Promise<
+    | { ok: true; data: Buffer }
+    | { ok: false; retryable: boolean; reasonCode: ResourceErrorCode; message: string }
+  > {
+    let res: Response
+    try {
+      res = await this.fetcher(
+        api + 'im/v1/messages/' + enc(msgId) + '/resources/' + enc(r.key) + '?type=' + r.kind,
+        {
+          headers: { Authorization: 'Bearer ' + (await this.token()) },
+          redirect: 'error',
+          signal: AbortSignal.timeout(20000)
+        }
+      )
+    } catch (err) {
+      if (err instanceof Issue) throw err
+      return {
+        ok: false,
+        retryable: false,
+        reasonCode: 'network',
+        message: '下载超时或网络异常'
       }
-    )
+    }
     if (!res.ok) {
       let code: number | undefined
       try {
@@ -1652,13 +2045,28 @@ export class Feishu implements Transport {
         const parsed = JSON.parse(text)
         if (typeof parsed?.code === 'number') code = parsed.code
       } catch {}
+      if (res.status === 403 || code === 99991672 || code === 99991668 || code === 99991663) {
+        return {
+          ok: false,
+          retryable: false,
+          reasonCode: 'no_permission',
+          message: '缺少附件读取权限 im:resource'
+        }
+      }
       const retryable = res.status === 400 || res.status === 404 || code === 234003
-      return { ok: false, retryable }
+      return {
+        ok: false,
+        retryable,
+        reasonCode: 'unavailable',
+        message: retryable ? '资源不可用或已失效' : '飞书附件接口拒绝访问'
+      }
     }
-    requireThat(
-      res.body && Number(res.headers.get('content-length') || 0) <= maxBytes,
-      '附件不可用或超过 12 MB'
-    )
+    if (!res.body) {
+      return { ok: false, retryable: false, reasonCode: 'unavailable', message: '资源不可用或已失效' }
+    }
+    if (Number(res.headers.get('content-length') || 0) > maxBytes) {
+      return { ok: false, retryable: false, reasonCode: 'too_large', message: '超过 12 MB 大小上限' }
+    }
     const reader = res.body.getReader(),
       parts: Buffer[] = []
     let size = 0
@@ -1667,7 +2075,14 @@ export class Feishu implements Transport {
         const chunk = await reader.read()
         if (chunk.done) break
         size += chunk.value.length
-        requireThat(size <= maxBytes, '附件超过 12 MB')
+        if (size > maxBytes) {
+          return {
+            ok: false,
+            retryable: false,
+            reasonCode: 'too_large',
+            message: '超过 12 MB 大小上限'
+          }
+        }
         parts.push(Buffer.from(chunk.value))
       }
     } finally {
@@ -1679,7 +2094,23 @@ export class Feishu implements Transport {
       try {
         const parsed = JSON.parse(buf.toString('utf8'))
         if (parsed && parsed.code === 234003 && typeof parsed.msg === 'string') {
-          return { ok: false, retryable: true }
+          return {
+            ok: false,
+            retryable: true,
+            reasonCode: 'unavailable',
+            message: '资源不可用或已失效'
+          }
+        }
+        if (
+          parsed &&
+          (parsed.code === 99991672 || parsed.code === 99991668 || parsed.code === 99991663)
+        ) {
+          return {
+            ok: false,
+            retryable: false,
+            reasonCode: 'no_permission',
+            message: '缺少附件读取权限 im:resource'
+          }
         }
       } catch {}
     }
@@ -1691,7 +2122,8 @@ export class Feishu implements Transport {
     if (primary.retryable && fallbackId && fallbackId !== id) {
       const secondary = await this.downloadResource(fallbackId, r)
       if (secondary.ok) return secondary.data
+      throw new ResourceDownloadError(secondary.reasonCode, secondary.message)
     }
-    throw new Issue('附件不可用或超过 12 MB')
+    throw new ResourceDownloadError(primary.reasonCode, primary.message)
   }
 }

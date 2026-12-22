@@ -180,7 +180,12 @@ export type Chat = Named & {
   lastSaid?: string
 }
 export type Channel = { room: string; dm: boolean; actor: string }
-export type Resource = { kind: 'image' | 'file'; key: string; name: string }
+export type Resource = {
+  kind: 'image' | 'file'
+  key: string
+  name: string
+  mediaType?: 'image' | 'file' | 'audio' | 'video' | 'media'
+}
 export type Msg = {
   id: string
   time: number
@@ -328,6 +333,8 @@ export type Job = {
   rulesHash?: string
   outAt?: number
   parts?: number
+  tagRetryCount?: number
+  missingTagHash?: string
   groupDelivered?: boolean
   ownerDmOnly?: boolean
   shared?: string
@@ -1040,6 +1047,26 @@ export function redactSecrets(x: string): { text: string; matched: string[] } {
       if (SECRET_PLACEHOLDER_RE.test(val) || /^(.)\1+$/.test(val)) return full
       return `${key}${sep}[已脱敏]${quote}`
     }
+  )
+  replaceWith(
+    /(?<![A-Za-z0-9_-])fhs_[a-f0-9]{16,64}(?![A-Za-z0-9_-])/gi,
+    '补读临时令牌',
+    '[已脱敏]'
+  )
+  replaceWith(
+    /(?:~|(?:\/[^\s/"'`<>()（）\[\]【】，。；：！？、]+)*)\/[^\s/"'`<>()（）\[\]【】，。；：！？、]*feishu-hub-(?:context|send)\.mjs/gi,
+    '本机工具路径',
+    '[已脱敏]'
+  )
+  replaceWith(
+    /(?:~|(?:\/[^\s/"'`<>()（）\[\]【】，。；：！？、]+)*)\/Library\/Application Support\/orca\/feishu-hub(?:\/[^\s"'`<>()（）\[\]【】，。；：！？、]*)?/gi,
+    '本机桥接路径',
+    '[已脱敏]'
+  )
+  replaceWith(
+    /(?:~|(?:\/[^\s/"'`<>()（）\[\]【】，。；：！？、]+)*)\/feishu-hub\/(?:ipc\.sock|ipc\.token)/gi,
+    '本机桥接路径',
+    '[已脱敏]'
   )
   replaceWith(
     /(?:~|(?:\/[^\s/"'`<>()（）\[\]【】，。；：！？、]+)*)\/\.orca\/feishu-tmp(?:\/[^\s"'`<>()（）\[\]【】，。；：！？、]*)?/gi,

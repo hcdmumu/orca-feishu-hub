@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "feishu-topics",
   "name": "Feishu Hub",
-  "version": "2.6.0-rc.17",
+  "version": "2.6.0-rc.18",
   "description": "连接多个飞书机器人，独立管理每个 Orca Bot 的会话方式、回复样式与访问权限，在原话题内回复。",
   "engines": {
     "orca": ">=1.4.306"

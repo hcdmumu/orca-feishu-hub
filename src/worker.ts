@@ -1,10 +1,22 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { NativeBots } from './orca'
 import { Engine, formatAutoWatchLog } from './engine'
 import { Store, Serial, credentialKey, selectionKey } from './store'
 import { Accounts, emptyApp, reserved } from './accounts'
-import { click, message, connect, dispatcher, Feishu, FeishuApiError, register, type OutboundMention } from './feishu'
+import {
+  click,
+  message,
+  connect,
+  dispatcher,
+  Feishu,
+  FeishuApiError,
+  register,
+  SharedCardTextCache,
+  type OutboundMention
+} from './feishu'
 import {
   IpcServer,
   type IpcAppSummary,
@@ -13,6 +25,13 @@ import {
   type SendAndBindRequest,
   type SendAndBindResult
 } from './ipc'
+import {
+  ScopedContextStore,
+  type DownloadResourceRequest,
+  type DownloadResourceResult,
+  type ReadHistoryRequest,
+  type ReadHistoryResult
+} from './scoped-context'
 import {
   diagnostic,
   log,
@@ -43,6 +62,23 @@ type Platform = {
 
 const PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const PAIR_TTL_MS = 30 * 60 * 1000
+const CARD_CACHE_STORAGE_KEY = 'robots.v1.cardCache'
+
+export function resolveContextHelperPath(): string | undefined {
+  const candidates = [
+    './bin/feishu-hub-context.mjs',
+    '../bin/feishu-hub-context.mjs',
+    '../scripts/feishu-hub-context.mjs',
+    '../plugin/bin/feishu-hub-context.mjs'
+  ]
+  for (const rel of candidates) {
+    try {
+      const p = fileURLToPath(new URL(rel, import.meta.url))
+      if (existsSync(p)) return p
+    } catch {}
+  }
+  return undefined
+}
 
 function namedIds(entry: Named): string[] {
   return [...new Set([entry.id, entry.openId, entry.appId].filter((v): v is string => Boolean(v && v.trim())))]
@@ -120,6 +156,8 @@ export function makePairingCode(): string {
 
 export class Controller implements IpcHandler {
   readonly accounts: Accounts
+  readonly cardCache: SharedCardTextCache
+  readonly scopedContext = new ScopedContextStore()
   private catalog = new Serial()
   private indicators = new Serial()
   private stopped = false
@@ -127,19 +165,27 @@ export class Controller implements IpcHandler {
   private last = ''
   private bots: NativeBots
   private ipc?: IpcServer
+  private ipcCustomDir?: string
+  private platform: Platform
   constructor(
     private host: OrcaWorkerApi,
     bots: NativeBots | undefined = undefined,
-    private platform: Platform = {
-      connect,
-      register,
-      create: (app, secret) => new Feishu(app, secret)
-    }
+    platform?: Platform
   ) {
     this.bots = bots || new NativeBots()
     this.accounts = new Accounts(host)
+    this.cardCache = new SharedCardTextCache(800, {
+      load: () => this.host.storage.get(CARD_CACHE_STORAGE_KEY),
+      save: (entries) => this.host.storage.set(CARD_CACHE_STORAGE_KEY, entries)
+    })
+    this.platform = platform || {
+      connect,
+      register,
+      create: (app, secret) => new Feishu(app, secret, fetch, this.cardCache)
+    }
   }
   async startIpc(dirOverride?: string): Promise<boolean> {
+    if (dirOverride) this.ipcCustomDir = dirOverride
     if (!this.ipc) {
       this.ipc = new IpcServer(this, dirOverride)
     }
@@ -147,9 +193,25 @@ export class Controller implements IpcHandler {
     this.host.panels.post('update', {})
     return ok
   }
+  ipcReady(): boolean {
+    return Boolean(this.ipc?.snapshot().ready)
+  }
+  ipcDirOverride(): string | undefined {
+    if (this.ipcCustomDir) return this.ipcCustomDir
+    const envDir = process.env.FEISHU_HUB_IPC_DIR
+    return envDir && envDir.trim() ? envDir.trim() : undefined
+  }
   ipcStatus(): IpcSnapshot {
     if (this.ipc) return this.ipc.snapshot()
     return new IpcServer(this).snapshot()
+  }
+  async readHistory(req: ReadHistoryRequest): Promise<ReadHistoryResult> {
+    requireThat(!this.stopped, '插件正在关闭')
+    return this.scopedContext.readHistory(req)
+  }
+  async downloadResource(req: DownloadResourceRequest): Promise<DownloadResourceResult> {
+    requireThat(!this.stopped, '插件正在关闭')
+    return this.scopedContext.downloadResource(req)
   }
   ipcApps(): IpcAppSummary[] {
     return [...this.entries.values()]
@@ -281,6 +343,22 @@ export class Controller implements IpcHandler {
     }
     return ids
   }
+  managedBotIdentities(): Named[] {
+    const out: Named[] = []
+    for (const entry of this.entries.values()) {
+      const i = entry.s.identity
+      if (!i.app && !i.self) continue
+      const id = i.self || i.app
+      out.push({
+        id,
+        name: i.name || '机器人',
+        kind: 'bot',
+        ...(i.self ? { openId: i.self } : {}),
+        ...(i.app ? { appId: i.app } : {})
+      })
+    }
+    return out
+  }
   private selected() {
     return this.entries.get(this.last) || [...this.entries.values()].find((r) => r.s.identity.app)
   }
@@ -292,6 +370,7 @@ export class Controller implements IpcHandler {
     if (this.entries.size) {
       const last = await this.host.storage.get(selectionKey)
       if (typeof last === 'string' && this.entries.has(last)) this.last = last
+      await this.cardCache.load()
     }
     await Promise.all([...this.entries.values()].map((entry) => entry.init()))
     this.status()
@@ -389,8 +468,10 @@ export class Controller implements IpcHandler {
   }
   async shutdown() {
     this.stopped = true
+    this.scopedContext.revokeAll()
     await this.ipc?.stop().catch(() => {})
     await Promise.allSettled([...this.entries.values()].map((e) => e.shutdown()))
+    await this.cardCache.flush().catch(() => {})
     await this.indicators.run(async () => {})
   }
 }
@@ -644,6 +725,7 @@ class Robot {
       const secret = await this.host.secrets.get(credentialKey(this.key))
       requireThat(secret, '未找到应用凭据')
       this.io = this.platform.create(state.identity.app, secret)
+      if (this.io instanceof Feishu) this.io.setSharedCardCache(this.owner.cardCache)
       if (state.online) {
         if (await this.host.storage.get('robots.v1.stopped.' + this.key))
           await this.db.edit((s) => {
@@ -677,8 +759,9 @@ class Robot {
       '当前机器人与应用不匹配，请使用添加机器人'
     )
     await this.secure()
-    const io = this.platform.create(app, secret),
-      who = await io.identify(),
+    const io = this.platform.create(app, secret)
+    if (io instanceof Feishu) io.setSharedCardCache(this.owner.cardCache)
+    const who = await io.identify(),
       grants = await io.grants()
     requireThat(!signal?.aborted && !this.teardown, '申请失效或应用已连接')
     requireThat(who.app === app && who.self && who.name, '无法确认飞书机器人身份')
@@ -842,6 +925,7 @@ class Robot {
     )
     this.problem = ''
     if (this.io instanceof Feishu) {
+      this.io.setSharedCardCache(this.owner.cardCache)
       this.io.scopeTo(this.s.identity.self)
       this.io.cacheGroups(this.groups)
       this.io.onLog((note) => {
@@ -859,7 +943,14 @@ class Robot {
       undefined,
       () => this.owner.managedBotIds(),
       undefined,
-      () => this.people
+      () => this.people,
+      () => this.owner.managedBotIdentities(),
+      {
+        store: this.owner.scopedContext,
+        helperPath: () => resolveContextHelperPath(),
+        ipcDir: () => this.owner.ipcDirOverride(),
+        isReady: () => this.owner.ipcReady()
+      }
     )
     if (initiallyPaired) await engine.recover()
     requireThat(!this.stopped, '插件正在关闭')
