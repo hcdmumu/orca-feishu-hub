@@ -11,6 +11,8 @@ import {
   type Job,
   type Topic
 } from '../src/model'
+import { DEFAULT_BRIDGE_RULES, DEFAULT_SESSION_BRIDGE_RULES } from '../src/context'
+import { Feishu } from '../src/feishu'
 import { marker, NativeBots, stripLeadingMarker, type Run } from '../src/orca'
 import { Controller } from '../src/worker'
 import { Accounts } from '../src/accounts'
@@ -430,4 +432,148 @@ test('4. 普通 Bot 会话端到端回归：保留 Needs you 桥接规则与尾�
   assert.equal(f.io.sends.length, 1)
   assert.equal(f.io.sends[0].body, REAL_REPRO_BODY)
 })
+
+test('5. 问题 A 端到端回归：保存 groupReplyMode=quote 持久化到 storage.set 后，群内全新顶层消息 "@Bot 你好" 在全部回复样式下 Feishu.reply 严格传递 reply_in_thread=false', async () => {
+  const { host, secrets, storage } = testHost()
+  const scope = uid()
+  const base = config()
+  base.identity = {
+    app: 'cli_quote_repro_001',
+    tenant: 'tenant',
+    owner: 'ou_owner',
+    self: 'ou_robot',
+    name: '叶小码-数基'
+  }
+  base.rules.features[0].mode = '简洁文本'
+  base.rules.features[0].groupReplyMode = 'thread'
+  base.rules.features[0].groups = ['oc_group_quote']
+  base.rules.features[0].groupAt = true
+
+  const accounts = new Accounts(host)
+  await accounts.read()
+  await accounts.save(scope, base)
+  await secrets.set(credentialKey(scope), 'test-secret-quote')
+
+  let storageSetCount = 0
+  const origSet = host.storage.set.bind(host.storage)
+  host.storage.set = async (k: string, v: unknown) => {
+    storageSetCount++
+    return origSet(k, v)
+  }
+
+  const runStub: Run = async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return { bots: [{ id: 'portrait', name: '商品画像' }, { id: 'sales', name: '销售趋势' }] }
+    }
+    throw new Error('unexpected CLI: ' + args.join(' '))
+  }
+
+  const controller = new Controller(host, new NativeBots(runStub))
+  try {
+    await controller.init()
+    const snapBefore = await controller.handle('snapshot', { scope })
+    assert.equal(snapBefore.rules.features[0].groupReplyMode, 'thread')
+
+    const nextRules = structuredClone(snapBefore.rules)
+    nextRules.features[0].groupReplyMode = 'quote'
+    const saved = await controller.handle('save', {
+      scope,
+      revision: snapBefore.revision,
+      rules: nextRules,
+      expand: false
+    })
+    assert.equal(saved.rules.features[0].groupReplyMode, 'quote')
+    assert(storageSetCount > 0, 'save 必须真正写入 storage.set')
+  } finally {
+    await controller.shutdown().catch(() => {})
+  }
+
+  // Reload from storage and verify groupReplyMode='quote' survived persistence
+  const reloadedAccounts = new Accounts(host)
+  const loaded = await reloadedAccounts.read()
+  const persistedState = loaded.find(([k]) => k === scope)?.[1]
+  assert.ok(persistedState)
+  assert.equal(persistedState.rules.features[0].groupReplyMode, 'quote')
+  assert.ok(storage.size > 0)
+
+  // Verify runtime Engine + real Feishu HTTP transport sends reply_in_thread: false for brand-new top-level "@Bot 你好" across all 3 reply modes
+  const allModes = ['简洁文本', '流式卡片', '分步折叠'] as const
+  for (let idx = 0; idx < allModes.length; idx++) {
+    const mode = allModes[idx]
+    const httpCalls: { url: string; body: any }[] = []
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = String(input)
+      if (url.includes('tenant_access_token')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 'tok', expire: 7200 }))
+      }
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : undefined
+      httpCalls.push({ url, body: parsedBody })
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: { message_id: 'om_reply_' + httpCalls.length, chat_id: 'oc_group_quote' }
+        })
+      )
+    }
+
+    const s = structuredClone(persistedState)
+    s.rules.features[0].mode = mode
+    s.rules.features[0].groupReplyMode = 'quote'
+    const f = fixture(s)
+    const realFeishu = new Feishu('cli_quote_repro_001', 'secret', fetcher)
+    realFeishu.scopeTo('ou_robot')
+    // Wire engine's io.reply to real Feishu.reply so we assert the exact HTTP JSON payload
+    f.io.reply = (m, body, key, opts) => realFeishu.reply(m, body, key, opts)
+    f.bot.status = { answer: '你好！有什么可以帮你？' }
+
+    const topLevelHello = incoming({
+      app: 'cli_quote_repro_001',
+      room: 'oc_group_quote',
+      actor: 'ou_owner',
+      id: 'om_top_hello_' + idx,
+      text: '你好',
+      at: true,
+      dm: false,
+      parent: undefined,
+      root: undefined,
+      thread: undefined
+    })
+
+    await f.engine.receive(topLevelHello)
+    await f.ticks(3)
+
+    assert.equal(f.jobs()[0].stage, 'done')
+    const replyRequests = httpCalls.filter((c) => c.url.includes('/im/v1/messages/') && c.url.endsWith('/reply'))
+    assert(replyRequests.length >= 1, `mode=${mode} 应调用 Feishu reply 接口`)
+    for (const req of replyRequests) {
+      assert.equal(
+        req.body.reply_in_thread,
+        false,
+        `mode=${mode} 群回复方式为 quote 时，全新顶层消息 "@Bot 你好" 必须传递 reply_in_thread: false`
+      )
+    }
+  }
+})
+
+test('6. 问题 B 回归：[飞书桥接规则] 明确禁止调用 orca orchestration reply，避免模型纠结或多余工具调用', async () => {
+  assert.match(DEFAULT_BRIDGE_RULES, /不要调用\s*`orca orchestration reply`/)
+  assert.match(DEFAULT_BRIDGE_RULES, /\[FT-\.\.\.\]/)
+  assert.match(DEFAULT_BRIDGE_RULES, /Needs you 事项/)
+  assert.match(DEFAULT_SESSION_BRIDGE_RULES, /不要调用\s*`orca orchestration reply`/)
+  assert.doesNotMatch(DEFAULT_SESSION_BRIDGE_RULES, /Needs you/)
+
+  const f = fixture()
+  f.state().rules.features[0].mode = '简洁文本'
+  f.bot.status = { answer: '你好！' }
+  await f.engine.receive(incoming({ id: 'om_hi_1', text: '你好' }))
+  await f.ticks(3)
+
+  assert.equal(f.bot.calls.length, 1)
+  const sentPrompt = f.bot.calls[0].text
+  assert.match(sentPrompt, /不要调用\s*`orca orchestration reply`/)
+  assert.match(sentPrompt, /\[Reply: orca orchestration reply/)
+  assert.equal(f.io.sends.length, 1)
+  assert.equal(f.io.sends[0].body, '你好！')
+})
+
 

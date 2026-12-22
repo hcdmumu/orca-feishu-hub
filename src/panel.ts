@@ -387,7 +387,56 @@ function mark() {
   const bar = $('#bar')
   if (bar) bar.hidden = false
   const hint = $('#dirty')
-  if (hint) hint.textContent = '有未保存的修改'
+  if (hint) hint.textContent = '有未保存的修改（点击右侧保存后生效）'
+}
+
+function canAutoSaveCleanDraft(feat: Feature | undefined): boolean {
+  if (!feat) return false
+  if (!state?.rules?.features?.some((x: Feature) => x.key === feat.key)) return false
+  if (revision !== state.revision) return false
+  if (botGroupScopeMode === 'selected' && !feat.groups.length) return false
+  for (const f of draft.features) {
+    if (f.policy.kind === 'bind' && !f.policy.chat) return false
+    for (const rule of f.autoWatch || []) {
+      if (!rule.name.trim()) return false
+      if (rule.enabled && !rule.chatIds.length) return false
+    }
+  }
+  const botExpand = draft.features.some(
+    (f) => !f.groups.length && state.rules.features.find((b: Feature) => b.key === f.key)?.groups.length
+  )
+  if (botExpand) return false
+  return true
+}
+
+async function autoSaveModeChange(wasDirty: boolean, feat: Feature | undefined, toastText: string) {
+  if (wasDirty || busy || !canAutoSaveCleanDraft(feat)) {
+    mark()
+    render()
+    return
+  }
+  mark()
+  render()
+  busy = true
+  try {
+    for (const f of draft.features) {
+      for (const rule of f.autoWatch || []) {
+        rule.senderMode = rule.senderIds.length > 0 ? 'specific_senders' : 'any_sender'
+      }
+    }
+    update(await bridge('save', { revision, rules: draft, expand: false }), true)
+    render()
+    notice(toastText)
+  } catch (err) {
+    notice(err instanceof Error ? err.message : '自动保存失败，请点击底部「保存修改」')
+    render()
+  } finally {
+    busy = false
+    if (again) {
+      again = false
+      void refresh()
+    }
+  }
 }
 
 function update(s: any, reset = false) {
@@ -1656,7 +1705,7 @@ function render(reset = false) {
       ${
         showMain
           ? `<div class="bar" id="bar" ${dirty ? '' : 'hidden'}>
-              <small id="dirty">${revision !== state.revision ? '设置已变更，请还原后重试' : '有未保存的修改'}</small>
+              <small id="dirty">${revision !== state.revision ? '设置已变更，请还原后重试' : '有未保存的修改（点击右侧保存后生效）'}</small>
               <div class="line">${button('reset', '还原', 'ghost sm') + button('save', '保存修改', 'primary sm')}</div>
             </div>`
           : ''
@@ -1778,14 +1827,14 @@ async function change(el: HTMLInputElement) {
   const feat = current()
 
   if (groupReplyOverride && feat) {
+    const wasDirty = dirty
     feat.groupReplyModeOverrides ||= {}
     if (v === 'thread' || v === 'quote') {
       feat.groupReplyModeOverrides[groupReplyOverride] = v
     } else {
       delete feat.groupReplyModeOverrides[groupReplyOverride]
     }
-    mark()
-    render()
+    await autoSaveModeChange(wasDirty, feat, '已保存：按群回复方式覆盖已更新')
     return
   }
 
@@ -1914,16 +1963,26 @@ async function change(el: HTMLInputElement) {
       return
     case 'dmSessionMode':
       if (feat && DM_SESSION_MODES.some((m) => m.id === v)) {
+        const wasDirty = dirty
         feat.dmSessionMode = v as DmSessionMode
-        mark()
-        render()
+        const label = DM_SESSION_MODES.find((m) => m.id === v)?.label || ''
+        await autoSaveModeChange(
+          wasDirty,
+          feat,
+          label ? '已保存：私聊会话模式已切换为' + label : '已保存私聊会话模式'
+        )
       }
       return
     case 'groupReplyMode':
       if (feat && GROUP_REPLY_MODES.some((m) => m.id === v)) {
+        const wasDirty = dirty
         feat.groupReplyMode = v as GroupReplyMode
-        mark()
-        render()
+        const label = GROUP_REPLY_MODES.find((m) => m.id === v)?.label || ''
+        await autoSaveModeChange(
+          wasDirty,
+          feat,
+          label ? '已保存：群回复方式已切换为' + label : '已保存群回复方式'
+        )
       }
       return
     case 'memberAccessMode':

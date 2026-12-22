@@ -316,9 +316,35 @@ try {
   await theme('light')
   await shot('07-editor-stream-582-light', '群内待确认卡片')
 
+  // Verify switching 群回复方式 on a clean persisted Bot auto-saves immediately (no off-screen save bar trap!) and survives reload
+  await select('#groupReplyMode', 'quote')
+  await wait('已保存：群回复方式已切换为直接引用回复（不开话题框）')
+  assert.equal(
+    await evaluate('document.querySelector("#bar")?.hidden === true && document.querySelector("#groupReplyMode")?.value === "quote"'),
+    true,
+    'Clean-draft #groupReplyMode switch must auto-save and clear dirty state'
+  )
+  await command('reload')
+  await wait('群引用回复')
+  await click('[data-act="edit"][data-value="portrait"]')
+  await wait('访问与安全')
+  assert.equal(
+    await evaluate('document.querySelector("#groupReplyMode")?.value === "quote"'),
+    true,
+    'Auto-saved groupReplyMode=quote must persist across reload'
+  )
+  await select('#groupReplyMode', 'thread')
+  await wait('已保存：群回复方式已切换为独立话题回复（默认）')
+  console.log('PASS 群回复方式在干净草稿下即时自动保存并跨重载持久化')
+
   // Expand 仅限指定人员 -> verify default first group is pre-selected & clicking 读取成员 directly WITHOUT changing dropdown works!
   await select('#memberAccessMode', 'selected')
   await command('wait', '--selector', '#room')
+  assert.equal(
+    await evaluate('getComputedStyle(document.querySelector("#bar")).position === "sticky" && document.querySelector("#bar").hidden === false'),
+    true,
+    'Unsaved changes bar #bar must stay visible via position: sticky'
+  )
   assert.equal(
     await evaluate('document.querySelector("#room")?.value === "project"'),
     true,
