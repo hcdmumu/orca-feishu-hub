@@ -305,6 +305,7 @@ let draft: Rules
 let bots: (Named & { paused?: boolean })[] = []
 let selected = ''
 let dirty = false
+let saving = false
 let revision = 0
 let room = ''
 let botGroupScopeMode: 'all' | 'selected' = 'all'
@@ -415,9 +416,10 @@ async function autoSaveModeChange(wasDirty: boolean, feat: Feature | undefined, 
     render()
     return
   }
+  busy = true
+  saving = true
   mark()
   render()
-  busy = true
   try {
     for (const f of draft.features) {
       for (const rule of f.autoWatch || []) {
@@ -425,13 +427,13 @@ async function autoSaveModeChange(wasDirty: boolean, feat: Feature | undefined, 
       }
     }
     update(await bridge('save', { revision, rules: draft, expand: false }), true)
-    render()
     notice(toastText)
   } catch (err) {
     notice(err instanceof Error ? err.message : '自动保存失败，请点击底部「保存修改」')
-    render()
   } finally {
+    saving = false
     busy = false
+    render()
     if (again) {
       again = false
       void refresh()
@@ -1705,8 +1707,8 @@ function render(reset = false) {
       ${
         showMain
           ? `<div class="bar" id="bar" ${dirty ? '' : 'hidden'}>
-              <small id="dirty">${revision !== state.revision ? '设置已变更，请还原后重试' : '有未保存的修改（点击右侧保存后生效）'}</small>
-              <div class="line">${button('reset', '还原', 'ghost sm') + button('save', '保存修改', 'primary sm')}</div>
+              <small id="dirty">${saving ? '正在保存修改…' : revision !== state.revision ? '设置已变更，请还原后重试' : '有未保存的修改（点击右侧保存后生效）'}</small>
+              <div class="line">${button('reset', '还原', 'ghost sm', '', saving ? 'disabled' : '') + button('save', saving ? '保存中…' : '保存修改', 'accent sm', '', saving ? 'disabled' : '')}</div>
             </div>`
           : ''
       }
@@ -2102,8 +2104,14 @@ async function save() {
     !(await confirmAction('放开为全部已加入群后，所有已加入的群均可触发该 Bot，确认保存？'))
   )
     return
-  update(await bridge('save', { revision, rules: draft, expand: botExpand }), true)
-  notice('已保存「' + appName() + '」的修改')
+  saving = true
+  render()
+  try {
+    update(await bridge('save', { revision, rules: draft, expand: botExpand }), true)
+    notice('已保存「' + appName() + '」的修改')
+  } finally {
+    saving = false
+  }
 }
 
 async function act(a: string, v: string, ruleRef = '') {
@@ -2628,9 +2636,12 @@ app.onclick = async (ev) => {
     app.inert = true
     await p
   } catch (err) {
+    saving = false
     notice(err instanceof Error ? err.message : '操作失败')
+    render()
   } finally {
     app.inert = false
+    saving = false
     busy = false
     if (again) {
       again = false

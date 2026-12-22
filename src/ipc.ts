@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Issue, reason, requireThat } from './model'
 
-export const PLUGIN_VERSION = '2.6.0-rc.15'
+export const PLUGIN_VERSION = '2.6.0-rc.16'
 export const MAX_IPC_REQUEST_BYTES = 256 * 1024
 export const IPC_TIMEOUT_MS = 30_000
 

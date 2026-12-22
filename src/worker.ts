@@ -1001,7 +1001,9 @@ class Robot {
       const old = this.s.rules.features.find((v) => v.key === f.key)
       requireThat(
         (!old || old.bot === f.bot) &&
-          !Object.values(this.s.topics).some((t) => t.key === f.key && t.bot !== f.bot),
+          !Object.values(this.s.topics).some(
+            (t) => t.targetKind !== 'session' && t.key === f.key && t.bot !== f.bot
+          ),
         '不可更换已绑定的 Bot，请单独添加'
       )
       requireThat(
@@ -1020,8 +1022,9 @@ class Robot {
         requireThat(
           !Object.values(this.s.topics).some(
             (t) =>
-              t.source === chat ||
-              (t.chat === chat && (t.bot !== f.bot || t.key !== f.key || t.strategy !== 'bind'))
+              t.targetKind !== 'session' &&
+              (t.source === chat ||
+                (t.chat === chat && (t.bot !== f.bot || t.key !== f.key || t.strategy !== 'bind')))
           ),
           '此会话已由其他 Bot 或话题使用'
         )
@@ -1044,7 +1047,9 @@ class Robot {
         for (const chat of p.kind === 'bind' ? [p.chat] : p.kind === 'branch' ? p.branches : []) {
           await this.bots.verify(f.bot, chat)
           if (p.kind === 'branch') {
-            const existing = Object.values(this.s.topics).find((t) => t.chat === chat)
+            const existing = Object.values(this.s.topics).find(
+              (t) => t.targetKind !== 'session' && t.chat === chat
+            )
             if (existing)
               requireThat(
                 existing.source === p.source && existing.anchor === p.anchor,
@@ -1055,13 +1060,14 @@ class Robot {
           requireThat(
             !Object.values(this.s.topics).some(
               (t) =>
-                t.source === chat ||
-                (t.chat === chat &&
-                  (t.dm ||
-                    t.room !== o.group ||
-                    t.bot !== f.bot ||
-                    t.key !== f.key ||
-                    t.strategy !== p.kind))
+                t.targetKind !== 'session' &&
+                (t.source === chat ||
+                  (t.chat === chat &&
+                    (t.dm ||
+                      t.room !== o.group ||
+                      t.bot !== f.bot ||
+                      t.key !== f.key ||
+                      t.strategy !== p.kind)))
             ),
             '此会话已由其他群或私聊使用'
           )
@@ -1090,6 +1096,7 @@ class Robot {
         if (c.state !== 'open') continue
         const j = s.jobs[c.job],
           t = s.topics[j.topic]
+        if (t?.targetKind === 'session') continue
         const f = t && r.features.find((f) => f.key === t.key)
         const stillValid = t?.autoWatchRuleId
           ? !!f?.enabled &&
@@ -1119,7 +1126,7 @@ class Robot {
       const removedTopics = new Set<string>()
       const removedChats = new Set<string>()
       for (const [topicKey, t] of Object.entries(s.topics)) {
-        if (t.key === key) {
+        if (t.key === key && t.targetKind !== 'session') {
           removedTopics.add(topicKey)
           if (t.chat) removedChats.add(t.chat)
         }
@@ -1143,6 +1150,11 @@ class Robot {
           .filter((o) => o.defaultKey || o.policies.length)
       }
       for (const topicKey of removedTopics) delete s.topics[topicKey]
+      for (const t of Object.values(s.topics)) {
+        if (t.targetKind === 'session' && t.key === key) {
+          t.key = ''
+        }
+      }
       for (const [refKey, topicKey] of Object.entries(s.refs)) {
         if (removedTopics.has(topicKey)) delete s.refs[refKey]
       }

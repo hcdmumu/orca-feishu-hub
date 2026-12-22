@@ -129,7 +129,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.15/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.16/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -162,7 +162,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.15', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.16', { recursive: true })
   const url = await ready
   if (driver === 'orca') {
     page = (await command('tab', 'create', '--url', url + '/')).browserPageId
@@ -244,7 +244,7 @@ try {
   console.log('PASS 多机器人切换与快捷在线开关')
 
   // 1b. Newly bound Orca Bot defaults to 简洁文本（推荐） as the first option
-  await click('[data-act="add"][data-value="todo"]')
+  await click('[data-act="add"][data-value="fba3ca87-f0d6-431a-9e48-f55e36aae966"]')
   await wait('回复样式')
   assert.equal(
     await evaluate(
@@ -316,7 +316,7 @@ try {
   await theme('light')
   await shot('07-editor-stream-582-light', '群内待确认卡片')
 
-  // Verify switching 群回复方式 on a clean persisted Bot auto-saves immediately (no off-screen save bar trap!) and survives reload
+  // Verify switching 群回复方式 on a clean persisted Bot (WITH pre-existing targetKind=session outbound topic!) auto-saves immediately and survives reload
   await select('#groupReplyMode', 'quote')
   await wait('已保存：群回复方式已切换为直接引用回复（不开话题框）')
   assert.equal(
@@ -333,9 +333,65 @@ try {
     true,
     'Auto-saved groupReplyMode=quote must persist across reload'
   )
+  // Verify clean-draft #dmSessionMode auto-saves and persists across reload without bot-swap false positive
+  await select('#dmSessionMode', 'topic')
+  await wait('已保存：私聊会话模式已切换为按每条私聊独立建会话（用飞书话题隔离）')
+  assert.equal(
+    await evaluate('document.querySelector("#bar")?.hidden === true && document.querySelector("#dmSessionMode")?.value === "topic"'),
+    true,
+    'Clean-draft #dmSessionMode switch must auto-save cleanly'
+  )
+  await select('#dmSessionMode', 'reuse')
+  await wait('已保存：私聊会话模式已切换为连续复用同一会话（直接回复，发 /new 开新会话）')
+
+  // Verify transient auto-save error does NOT leave 保存修改 button disabled, and manual 保存修改 recovers cleanly
+  await evaluate(
+    'window.orca.plugin.request("topics", { action: "simulateSaveErrorOnce", data: { message: "模拟保存临时失败，请点击保存重试" } })'
+  )
+  await select('#groupReplyMode', 'thread')
+  await wait('模拟保存临时失败，请点击保存重试')
+  assert.equal(
+    await evaluate(
+      '(() => { const bar = document.querySelector("#bar"); const btn = document.querySelector("#bar [data-act=save]"); return !!bar && bar.hidden === false && !!btn && btn.disabled === false && btn.textContent.trim() === "保存修改"; })()'
+    ),
+    true,
+    'After auto-save error, sticky #bar must stay visible and 保存修改 button must remain enabled (not stuck disabled)'
+  )
+  await act('save')
+  await wait('已保存「云帆助手」')
+  assert.equal(
+    await evaluate('document.querySelector("#bar")?.hidden === true && document.querySelector("#groupReplyMode")?.value === "thread"'),
+    true,
+    'Manual 保存修改 after auto-save error must succeed and clear dirty bar'
+  )
+  console.log('PASS 群回复方式/私聊会话模式在含本地会话外发 topic 下自动保存持久化 + 异常后保存按钮绝不卡死 disabled')
+
+  // Verify UUID-bound Bot on secondary robot (青禾助手 / 任务清单 with targetKind=session topic) also auto-saves #groupReplyMode cleanly
+  await act('back')
+  await click('[data-robot-card]:nth-child(2) .robot-tab-main')
+  await wait('任务清单')
+  await click('[data-act="edit"][data-value="checklist"]')
+  await wait('访问与安全')
+  await select('#groupReplyMode', 'quote')
+  await wait('已保存：群回复方式已切换为直接引用回复（不开话题框）')
+  await command('reload')
+  await click('[data-robot-card]:nth-child(2) .robot-tab-main')
+  await wait('群引用回复')
+  await click('[data-act="edit"][data-value="checklist"]')
+  await wait('访问与安全')
+  assert.equal(
+    await evaluate('document.querySelector("#groupReplyMode")?.value === "quote"'),
+    true,
+    'UUID-bound Bot auto-saved groupReplyMode=quote must persist across reload'
+  )
   await select('#groupReplyMode', 'thread')
   await wait('已保存：群回复方式已切换为独立话题回复（默认）')
-  console.log('PASS 群回复方式在干净草稿下即时自动保存并跨重载持久化')
+  await act('back')
+  await click('[data-robot-card]:nth-child(1) .robot-tab-main')
+  await wait('数据分析师')
+  await click('[data-act="edit"][data-value="portrait"]')
+  await wait('访问与安全')
+  console.log('PASS UUID Bot（含本地会话外发 topic）群回复方式自动保存并跨重载持久化')
 
   // Expand 仅限指定人员 -> verify default first group is pre-selected & clicking 读取成员 directly WITHOUT changing dropdown works!
   await select('#memberAccessMode', 'selected')

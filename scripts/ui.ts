@@ -7,7 +7,7 @@ import { Controller } from '../src/worker'
 import { Bot, config, fixture, incoming, testHost } from '../tests/fixture'
 import { Accounts } from '../src/accounts'
 import { credentialKey } from '../src/store'
-import { scopes, reason, uid } from '../src/model'
+import { scopes, reason, ref, uid } from '../src/model'
 import { FeishuApiError } from '../src/feishu'
 import { NativeBots } from '../src/orca'
 
@@ -68,6 +68,25 @@ s.grants = scopes.filter((v) => !['cardkit:card:write', 'im:resource'].includes(
 const f = fixture(s)
 await f.engine.receive(incoming({ text: '/report 核对本周核心指标' }))
 await f.ticks(2)
+f.state().topics[ref({ room: 'project', dm: false, actor: 'me' }, 'om_ui_outbound_1')] = {
+  root: 'om_ui_outbound_1',
+  key: 'portrait',
+  bot: '',
+  room: 'project',
+  dm: false,
+  person: 'me',
+  chat: '63c1b83a',
+  strategy: 'new',
+  version: 1,
+  policyVersion: 1,
+  cursor: 0,
+  seen: [],
+  label: '本地会话 1',
+  replyInThread: false,
+  targetKind: 'session',
+  outboundBoundAt: Date.now() - 60000,
+  outboundApp: f.state().identity.app
+}
 f.state().logs.unshift(
   { time: Date.now() - 120000, note: '飞书接口短暂超时，已自动重试并恢复' },
   { time: Date.now() - 480000, note: '已同步最新机器人头像与名称' }
@@ -78,6 +97,7 @@ const accounts = new Accounts(host)
 await accounts.read()
 await accounts.save(scope, f.state())
 
+const SECONDARY_UUID = 'fba3ca87-f0d6-431a-9e48-f55e36aae966'
 const secondary = uid()
 const other = config()
 other.identity = { ...other.identity, name: '青禾助手', self: 'second-bot', app: 'cli_second0000000002' }
@@ -87,7 +107,7 @@ other.directory = { groups: [{ id: 'design', name: '设计协作群' }], people:
 other.rules.features = [
   {
     ...other.rules.features[0],
-    bot: 'todo',
+    bot: SECONDARY_UUID,
     name: '任务清单',
     key: 'checklist',
     alias: 'todo',
@@ -101,15 +121,35 @@ other.rules.features = [
   }
 ]
 other.rules.fallback = 'checklist'
+other.topics[ref({ room: 'design', dm: false, actor: 'me' }, 'om_ui_outbound_2')] = {
+  root: 'om_ui_outbound_2',
+  key: 'checklist',
+  bot: '',
+  room: 'design',
+  dm: false,
+  person: 'me',
+  chat: '88a2c41e',
+  strategy: 'new',
+  version: 1,
+  policyVersion: 1,
+  cursor: 0,
+  seen: [],
+  label: '本地会话 1',
+  replyInThread: false,
+  targetKind: 'session',
+  outboundBoundAt: Date.now() - 30000,
+  outboundApp: other.identity.app
+}
 await accounts.save(secondary, other)
 await host.secrets.set(credentialKey(secondary), 'test-only-second')
 
 const states = new Map<string, (status: string) => void>()
+let failNextSaveError = ''
 const panelBot = new Bot()
 panelBot.bots = async () => [
   { id: 'portrait', name: '数据分析师' },
   { id: 'sales', name: '周报助手' },
-  { id: 'todo', name: '任务清单' }
+  { id: SECONDARY_UUID, name: '任务清单' }
 ]
 panelBot.chats = async (botId: string) => {
   if (botId === 'portrait') {
@@ -264,6 +304,19 @@ export const server = createServer(async (req, res) => {
         if (!['在线', '连接失败', '重连中'].includes(data.status)) throw Error()
         states.get('demo')?.(data.status)
         res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      if (action === 'simulateSaveErrorOnce' && req.url === '/bridge') {
+        failNextSaveError = String(data?.message || '模拟保存临时失败，请点击保存重试')
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      if (action === 'save' && req.url === '/bridge' && failNextSaveError) {
+        const msg = failNextSaveError
+        failNextSaveError = ''
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ ok: false, error: msg }))
         return
       }
       if (
