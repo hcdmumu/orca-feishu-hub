@@ -15,7 +15,7 @@ import {
   type Resource,
   type Incoming
 } from '../src/model'
-import { context, fileType, folder } from '../src/context'
+import { ATTACHMENT_TTL_MS, context, fileType, folder } from '../src/context'
 import { Vault, Store, registryKey, credentialKey } from '../src/store'
 import { Controller } from '../src/worker'
 import { config, fixture, incoming, question, testHost, Bot } from './fixture'
@@ -258,8 +258,9 @@ test('预取 0 不自动拉历史，拒绝补权后保留本问，撤销中止�
     })
   )
 })
-test('合并转发展开一次，临时资料权限 0700 / 0600，结束清理', async () => {
-  const f = fixture(),
+test('合并转发展开一次，临时资料权限 0700 / 0600，15 分钟 TTL 到期后由 maintain 清理', async () => {
+  let now = Date.now()
+  const f = fixture(config(), { clock: () => now }),
     m = incoming({ forward: true })
   f.io.rows = [
     incoming({
@@ -276,6 +277,10 @@ test('合并转发展开一次，临时资料权限 0700 / 0600，结束清理',
   assert.equal(await readFile(d + '/资料1.txt', 'utf8'), 'report')
   assert(f.bot.calls[0].text.includes('转发内容'))
   await f.ticks()
+  // Within 15-minute TTL after delivery, attachment remains readable
+  assert.equal(await readFile(d + '/资料1.txt', 'utf8'), 'report')
+  now += ATTACHMENT_TTL_MS + 1000
+  await f.engine.maintain()
   await assert.rejects(stat(d))
 })
 test('加密分页快照原子切换，断电保留上一代，损坏拒绝加载', async () => {

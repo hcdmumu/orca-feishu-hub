@@ -200,7 +200,7 @@ test('真实 macOS sips 大图缩放，长边不超过 2048、原图无修改、
   const { PNG } = createRequire(import.meta.url)('pngjs')
   const id = uid(),
     dir = folder(id)
-  await mkdir(dir, { mode: 0o700 })
+  await mkdir(dir, { recursive: true, mode: 0o700 })
   try {
     const p = join(dir, 'image.png'),
       src = new PNG({ width: 4096, height: 320 })

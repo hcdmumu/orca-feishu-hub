@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { Store, Vault, credentialKey } from '../src/store'
 import { Engine } from '../src/engine'
 import { Controller } from '../src/worker'
-import { buildBridgeRules, context, formatTimelineTime } from '../src/context'
+import { buildBridgeRules, clean, context, formatTimelineTime } from '../src/context'
 import {
   extractTaskSummary,
   formatSessionTitle,
@@ -273,6 +273,8 @@ test('1. 引用消息 + 空 @Yebot：显式置顶 [被引用消息]、禁止乱�
   assert(filePrompt.includes('[附件]'))
   assert(filePrompt.includes('用户发送了附件并 @ 你'))
   assert(!filePrompt.includes('请检查随附资料'))
+  const fileJob = Object.values(db.state.jobs).find((x) => x.input.id === 'om_file_only')
+  if (fileJob) await clean(fileJob.id, fileJob.dir ? { dirSlug: fileJob.dir } : undefined)
 
   // Quoted bot message shows [bot] suffix
   const botQuoted: Msg = {

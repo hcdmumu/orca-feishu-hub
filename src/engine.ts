@@ -24,6 +24,7 @@ import {
   findTopic,
   hash,
   Issue,
+  TransientIssue,
   log,
   normalize,
   permitted,
@@ -50,7 +51,7 @@ import {
   type Named
 } from './model'
 import { Store } from './store'
-import { buildBridgeRules, clean, context, fileType } from './context'
+import { ATTACHMENT_TTL_MS, buildBridgeRules, clean, context, fileType } from './context'
 import {
   extractTaskSummary,
   formatSessionTitle,
@@ -468,14 +469,16 @@ function alias(s: State, j: Job, d: Delivery) {
   if (!j.topic) return
   aliasTopic(s, j.topic, j.input, d)
 }
-const finish = (j: Job) => {
+const finish = (j: Job, now = Date.now()) => {
   j.stage = 'done'
   j.input.text = ''
   j.input.files = []
   delete j.policy
   delete j.replay
   delete j.reply
-  delete j.dir
+  if (j.dir) {
+    j.cleanAfter = Math.max(j.cleanAfter || 0, now + ATTACHMENT_TTL_MS)
+  }
   delete j.present
   delete j.latestMessageId
   delete j.latestAtMs
@@ -762,20 +765,28 @@ export class Engine {
     })
   }
   async recover() {
-    const dirs: string[] = []
+    const now = this.clock()
+    const dirs: { id: string; dir?: string }[] = []
     await this.db.edit((s) => {
       for (const j of Object.values(s.jobs)) {
         if (j.stage === 'creating') {
           j.stage = 'review'
           j.error = '投递中断，先在 Orca 核对，不自动重发'
         }
-        if (j.stage === 'queued' || j.stage === 'done' || j.stage === 'review') dirs.push(j.id)
+        const expired = typeof j.cleanAfter === 'number' && j.cleanAfter <= now
+        if (expired || j.stage === 'queued' || j.stage === 'done' || j.stage === 'review') {
+          dirs.push({ id: j.id, dir: j.dir })
+          delete j.cleanAfter
+          delete j.dir
+        }
       }
       for (const c of Object.values(s.cards)) {
         if (c.state === 'locked' && c.type !== 'ask') c.state = 'open'
       }
     })
-    await Promise.all(dirs.map((id) => clean(id).catch(() => {})))
+    await Promise.all(
+      dirs.map(({ id, dir }) => clean(id, dir ? { dirSlug: dir } : undefined).catch(() => {}))
+    )
   }
   private async sendCard(token: string) {
     const c = this.s.cards[token],
@@ -1671,12 +1682,40 @@ export class Engine {
     await Promise.all(batch)
   }
   async maintain() {
-    const now = Date.now()
+    const now = this.clock()
     for (const c of Object.values(this.s.cards)) {
       if (c.receipt && !c.sent && this.s.jobs[c.job]?.stage !== 'review' && now - c.at! < 30 * minute)
         await this.ack(c.token).catch(() => {})
     }
+    const dueDirs: { id: string; dir?: string }[] = []
+    for (const j of Object.values(this.s.jobs)) {
+      const expired = typeof j.cleanAfter === 'number' && j.cleanAfter <= now
+      const purgingWithDir =
+        j.stage === 'done' &&
+        now - j.start > 26 * 60 * minute &&
+        !cards(this.s, j).length &&
+        !!j.dir
+      if (expired || purgingWithDir) {
+        dueDirs.push({ id: j.id, dir: j.dir })
+      }
+    }
+    if (dueDirs.length) {
+      await Promise.all(
+        dueDirs.map(({ id, dir }) =>
+          clean(id, dir ? { dirSlug: dir } : undefined).catch(() => {})
+        )
+      )
+    }
+    const cleanedIds = new Set(dueDirs.map((x) => x.id))
     await this.db.edit((s) => {
+      for (const id of cleanedIds) {
+        const j = s.jobs[id]
+        if (!j) continue
+        if (typeof j.cleanAfter !== 'number' || j.cleanAfter <= now) {
+          delete j.cleanAfter
+          delete j.dir
+        }
+      }
       for (const [key, v] of Object.entries(s.seen)) if (v < now - 25 * 60 * minute) delete s.seen[key]
       for (const [k, c] of Object.entries(s.cards))
         if (c.expires < now - 24 * 60 * minute && s.jobs[c.job]?.stage === 'done') delete s.cards[k]
@@ -1887,6 +1926,7 @@ export class Engine {
             a.before = data.before
             a.sourceCount = data.ids.length - 1
             a.partial = data.partial
+            if (data.dir) a.dir = data.dir
             if (data.previews) s.checks.preview = Date.now()
             if (data.files) s.checks.files = Date.now()
             if (a.sourceCount) s.checks.history = Date.now()
@@ -2197,6 +2237,7 @@ export class Engine {
               id
             ).catch(() => '回复已自动脱敏发送')
           : ''
+        const now = this.clock()
         await this.db.edit((s) => {
           const a = s.jobs[id],
             topic = s.topics[j.topic]
@@ -2204,31 +2245,61 @@ export class Engine {
           a.activityAt = result.activityAt
           a.saidHash = result.saidHash
           a.stage = 'outbox'
-          a.outAt = Date.now()
+          a.outAt = now
+          if (a.dir) a.cleanAfter = now + ATTACHMENT_TTL_MS
           a.attempt = 0
           if (redactNote) log(s, redactNote)
-          if (topic.cursor) s.checks.follow = Date.now()
+          if (topic.cursor) s.checks.follow = now
           const nextCursor = Math.max(topic.cursor, a.latestAtMs || a.input.time)
           topic.cursor = nextCursor
           topic.lastSeenAtMs = Math.max(topic.lastSeenAtMs || 0, nextCursor)
           topic.lastSeenMessageId = a.latestMessageId || a.input.id
           topic.seen = [...new Set([...topic.seen, ...(a.present || [])])].slice(-300)
         })
-        await clean(id).catch(() => {})
         j = this.s.jobs[id]
       }
       if (j.stage === 'outbox') await this.deliver(j, t)
     } catch (e) {
       if (this.closing) return
-      const stage = this.s.jobs[id]?.stage
+      const curJob = this.s.jobs[id]
+      const stage = curJob?.stage
+      const now = this.clock()
+      const isTransientCliIssue =
+        e instanceof TransientIssue ||
+        (e instanceof Issue && e.message === 'Orca 命令未获确认，请在本机核对')
+      const retryableError = !(e instanceof Issue) || isTransientCliIssue
       const retry =
-        (stage === 'outbox' && Date.now() - (j.outAt || 0) < 4 * minute) ||
+        (stage === 'outbox' && now - (j.outAt || 0) < 4 * minute) ||
         (stage === 'queued' && !(e instanceof Issue) && (j.attempt || 0) < 2) ||
-        (['running', 'verifying', 'answering', 'asking'].includes(stage) &&
+        (['running', 'verifying'].includes(stage || '') &&
+          retryableError &&
+          (j.attempt || 0) < 5) ||
+        (['answering', 'asking'].includes(stage || '') &&
           !(e instanceof Issue) &&
           (j.attempt || 0) < 5)
       await this.issue(id, e, !retry)
-      if (!retry || stage === 'queued') await clean(id).catch(() => {})
+      if (stage === 'queued') {
+        const dirSlug = curJob?.dir
+        await clean(id, dirSlug ? { dirSlug } : undefined).catch(() => {})
+        await this.db
+          .edit((s) => {
+            const a = s.jobs[id]
+            if (a) {
+              delete a.dir
+              delete a.cleanAfter
+            }
+          })
+          .catch(() => {})
+      } else if (!retry && curJob?.dir) {
+        await this.db
+          .edit((s) => {
+            const a = s.jobs[id]
+            if (a && a.dir && typeof a.cleanAfter !== 'number') {
+              a.cleanAfter = now + ATTACHMENT_TTL_MS
+            }
+          })
+          .catch(() => {})
+      }
       if (!retry && stage !== 'outbox') {
         try {
           const cur = this.s.jobs[id] || j
@@ -2969,7 +3040,7 @@ export class Engine {
         }
         if (job) {
           job.parts = 1
-          if (job.stage !== 'done') finish(job)
+          if (job.stage !== 'done') finish(job, now)
         }
       })
       return
@@ -3002,7 +3073,7 @@ export class Engine {
           topic.watchActive = true
           delete topic.desktopInterruptedAt
         }
-        finish(s.jobs[j.id])
+        finish(s.jobs[j.id], now)
         log(s, '低扰表情反馈：' + reactionEmoji)
       })
       return
@@ -3051,7 +3122,7 @@ export class Engine {
               topic.watchActive = true
               delete topic.desktopInterruptedAt
             }
-            finish(s.jobs[j.id])
+            finish(s.jobs[j.id], now)
           }
         })
       }
@@ -3748,20 +3819,28 @@ export class Engine {
               typeof latest.text !== 'string'
             )
               continue
+            const latestSaidHash = hash(latest.text)
             const parsed = parseAssistantText(latest.text)
             if (this.isActiveJobTag(parsed.tag)) continue
             const chatInfo = { lastActivityAt: now, lastSaid: latest.text, lastAsked: undefined as string | undefined }
             const resolved = this.resolveAsyncTarget(entries, snap.entries, chatInfo, parsed.tag)
+            const unchangedSaid = entries.every(({ t }) => t.lastObservedSaidHash === latestSaidHash)
             const isIgnoredText =
               !parsed.text ||
               /^NO_REPLY$/i.test(parsed.text) ||
               /^\[?FT-READ-/i.test(parsed.text)
             if (isIgnoredText) {
+              if (unchangedSaid) continue
               await this.recordObserved(
                 entries.map((e) => e.topicKey),
                 chatInfo
               )
             } else if (resolved.desktopInterrupted) {
+              if (
+                unchangedSaid &&
+                entries.every(({ t }) => typeof t.desktopInterruptedAt === 'number')
+              )
+                continue
               await this.recordObserved(
                 entries.map((e) => e.topicKey),
                 chatInfo,
@@ -3775,6 +3854,7 @@ export class Engine {
                 targetTopic?.lastDeliveredTextHash === cleanHash ||
                 targetTopic?.deliveredHashes?.includes(cleanHash)
               if (alreadyDelivered) {
+                if (unchangedSaid) continue
                 await this.recordObserved(
                   entries.map((e) => e.topicKey),
                   chatInfo
@@ -3811,10 +3891,10 @@ export class Engine {
       if (action === 'redeliver') {
         requireThat(j.reply, '没有可补投的结果')
         j.stage = 'outbox'
-        j.outAt = Date.now()
+        j.outAt = this.clock()
         delete j.retry
       } else {
-        finish(j)
+        finish(j, this.clock())
         for (const c of cards(s, j)) c.state = 'closed'
       }
       log(s, action === 'discard' ? '已手动结束核对' : '已申请仅补投原结果')

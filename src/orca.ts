@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import {
   hash,
   Issue,
+  TransientIssue,
   requireThat,
   safe,
   sanitizeOutbound,
@@ -162,7 +163,7 @@ export const run: Run = (args, body) =>
           )
             return reject(new ChatGoneError('会话已关闭或不存在'))
         } catch {}
-        reject(new Issue('Orca 命令未获确认，请在本机核对'))
+        reject(new TransientIssue('Orca 命令未获确认，请在本机核对'))
       }
     )
     proc.stdin?.on('error', () => {})

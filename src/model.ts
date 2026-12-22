@@ -29,6 +29,7 @@ export const uid = () => randomUUID()
 export const hash = (...args: unknown[]) =>
   createHash('sha256').update(JSON.stringify(args)).digest('hex')
 export class Issue extends Error {}
+export class TransientIssue extends Issue {}
 export function requireThat(val: unknown, message: string): asserts val {
   if (!val) throw new Issue(message)
 }
@@ -314,6 +315,7 @@ export type Job = {
   attempt?: number
   retry?: number
   dir?: string
+  cleanAfter?: number
   answerBy?: string
   lastCheck?: number
   partial?: string
@@ -1038,6 +1040,16 @@ export function redactSecrets(x: string): { text: string; matched: string[] } {
       if (SECRET_PLACEHOLDER_RE.test(val) || /^(.)\1+$/.test(val)) return full
       return `${key}${sep}[已脱敏]${quote}`
     }
+  )
+  replaceWith(
+    /(?:~|(?:\/[^\s/"'`<>()（）\[\]【】，。；：！？、]+)*)\/\.orca\/feishu-tmp(?:\/[^\s"'`<>()（）\[\]【】，。；：！？、]*)?/gi,
+    '本机临时附件路径',
+    '[已脱敏]'
+  )
+  replaceWith(
+    /(?:\/[^\s/"'`<>()（）\[\]【】，。；：！？、]+)+\/ft-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\/[^\s"'`<>()（）\[\]【】，。；：！？、]*)?/gi,
+    '本机临时附件路径',
+    '[已脱敏]'
   )
   return { text, matched: [...matched] }
 }

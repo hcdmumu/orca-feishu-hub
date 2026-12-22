@@ -1,12 +1,13 @@
 import { preview } from './images'
 import { grants } from './scoped-history'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { chmod, mkdir, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join, extname } from 'node:path'
 import { marker } from './orca'
 import { maxBytes, type Transport } from './feishu'
 import {
   hash,
+  Issue,
   requireThat,
   type Resource,
   type Msg,
@@ -83,13 +84,74 @@ export function formatTimelineTime(ms: number): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
-export function folder(id: string) {
-  requireThat(/^[\da-f-]{36}$/i.test(id), '非法临时目录')
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const SHORT_HEX_RE = /^[0-9a-f]{8,12}$/
+export const SHORT_DIR_LEN = 12
+export const ATTACHMENT_TTL_MS = 15 * 60 * 1000
+
+export function resolveTmpRoot(override?: string): string {
+  const chosen = override !== undefined ? override : process.env.FEISHU_HUB_TMP_DIR
+  if (chosen && chosen.trim()) return chosen.trim()
+  return join(homedir(), '.orca', 'feishu-tmp')
+}
+
+export function shortFolderName(id: string): string {
+  const raw = typeof id === 'string' ? id : ''
+  let slug = ''
+  if (UUID_RE.test(raw)) {
+    slug = raw.replaceAll('-', '').toLowerCase().slice(0, SHORT_DIR_LEN)
+  } else if (SHORT_HEX_RE.test(raw)) {
+    slug = raw
+  }
+  requireThat(SHORT_HEX_RE.test(slug), '非法临时目录')
+  return slug
+}
+
+export function legacyFolder(id: string): string {
+  requireThat(UUID_RE.test(id), '非法临时目录')
   return join(tmpdir(), 'ft-' + id)
 }
 
-export async function clean(id: string) {
-  await rm(folder(id), { recursive: true, force: true })
+export function folder(id: string, tmpRoot?: string) {
+  const slug = shortFolderName(id)
+  return join(resolveTmpRoot(tmpRoot), slug)
+}
+
+async function createAttachmentDir(
+  id: string,
+  tmpRoot?: string
+): Promise<{ dir: string; slug: string }> {
+  const root = resolveTmpRoot(tmpRoot)
+  await mkdir(root, { recursive: true, mode: 0o700 })
+  await chmod(root, 0o700)
+  const primary = shortFolderName(id)
+  const candidates = [
+    primary,
+    ...Array.from({ length: 4 }, (_, i) => hash('tmp-collision', id, i + 1).slice(0, SHORT_DIR_LEN))
+  ]
+  for (const slug of candidates) {
+    requireThat(SHORT_HEX_RE.test(slug), '非法临时目录')
+    const dir = join(root, slug)
+    try {
+      await mkdir(dir, { mode: 0o700 })
+      await chmod(dir, 0o700)
+      return { dir, slug }
+    } catch (e: any) {
+      if (e && e.code === 'EEXIST') continue
+      throw e
+    }
+  }
+  throw new Issue('临时附件目录创建冲突，请重试')
+}
+
+export async function clean(id: string, opts?: { tmpRoot?: string; dirSlug?: string }) {
+  const slug = shortFolderName(id)
+  const root = resolveTmpRoot(opts?.tmpRoot)
+  const targetSlug = opts?.dirSlug ? shortFolderName(opts.dirSlug) : slug
+  await rm(join(root, targetSlug), { recursive: true, force: true })
+  if (UUID_RE.test(id)) {
+    await rm(legacyFolder(id), { recursive: true, force: true })
+  }
 }
 
 export function fileType(b: Buffer, r: Resource) {
@@ -128,6 +190,7 @@ export type ContextOptions = {
   ignoreWatermark?: boolean
   ambientMessages?: Msg[]
   sourceRoomName?: string
+  tmpRoot?: string
 }
 
 function clipText(raw: string, max = MAX_SINGLE_MESSAGE_CHARS): string {
@@ -378,34 +441,47 @@ export async function context(
     }
   }
   const paths: string[] = []
-  let made = false
+  let madeDir = ''
+  let madeSlug = ''
   let total = 0
-  for (const [name, { id, fallbackId, r }] of handles) {
-    guard()
-    try {
-      const b = await io.file(id, r, fallbackId)
+  try {
+    for (const [name, { id, fallbackId, r }] of handles) {
       guard()
-      const ext = fileType(b, r)
-      total += b.length
-      requireThat(total <= 32 * 1024 * 1024, '本轮资料过大')
-      if (!made) {
-        await mkdir(folder(j.id), { mode: 0o700 })
-        made = true
-      }
-      const path = join(folder(j.id), name + ext)
-      await writeFile(path, b, { flag: 'wx', mode: 0o600 })
-      if (r.kind === 'image') {
-        try {
-          const small = await preview(path, guard)
-          if (small) paths.push(small)
-        } catch {
-          addWarning(name + ' 未生成缩放预览，原图保留')
+      try {
+        const b = await io.file(id, r, fallbackId)
+        guard()
+        const ext = fileType(b, r)
+        total += b.length
+        requireThat(total <= 32 * 1024 * 1024, '本轮资料过大')
+        if (!madeDir) {
+          const created = await createAttachmentDir(j.id, opts?.tmpRoot)
+          madeDir = created.dir
+          madeSlug = created.slug
         }
+        const path = join(madeDir, name + ext)
+        await writeFile(path, b, { flag: 'wx', mode: 0o600 })
+        await chmod(path, 0o600)
+        if (r.kind === 'image') {
+          try {
+            const small = await preview(path, guard)
+            if (small) paths.push(small)
+          } catch {
+            addWarning(name + ' 未生成缩放预览，原图保留')
+          }
+        }
+        paths.push(path)
+      } catch {
+        addWarning(name + ' 未能读取')
       }
-      paths.push(path)
-    } catch {
-      addWarning(name + ' 未能读取')
     }
+    if (madeDir && paths.length === 0) {
+      await rm(madeDir, { recursive: true, force: true }).catch(() => {})
+      madeDir = ''
+      madeSlug = ''
+    }
+  } catch (e) {
+    if (madeDir) await rm(madeDir, { recursive: true, force: true }).catch(() => {})
+    throw e
   }
 
   // Speaker name resolution with per-turn memoization and strict anti-spoofing sanitization.
@@ -722,6 +798,7 @@ export async function context(
     partial: [...warnings].join('、'),
     files: paths.length,
     previews: paths.filter((x) => x.endsWith('.preview.png')).length,
+    ...(madeSlug ? { dir: madeSlug } : {}),
     userText: m.text,
     quotedText: parentMsg?.text || '',
     userFiles: m.files

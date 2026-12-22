@@ -7,7 +7,7 @@ import { Controller } from '../src/worker'
 import { fromBus, ProfileClient } from '../src/profile'
 import { parseMessage, message, maxBytes, type Transport } from '../src/feishu'
 import { historyPage } from '../src/scoped-history'
-import { context, folder, clean } from '../src/context'
+import { ATTACHMENT_TTL_MS, context, folder, clean } from '../src/context'
 import { safe, uid, scopes, type Job, type Topic, type Incoming } from '../src/model'
 import { Vault, credentialKey } from '../src/store'
 
@@ -402,8 +402,9 @@ test('SDK 与 CLI 的富文本均在路由校验后才按原消息补读', async
   await f.ticks()
   assert.equal(reads, 0)
 })
-test('同条富文本附件进入真实输入构建器，清理且不泄露资源键', async () => {
-  const f = fixture(),
+test('同条富文本附件进入真实输入构建器，15 分钟 TTL 后清理且不泄露资源键', async () => {
+  let now = Date.now()
+  const f = fixture(config(), { clock: () => now }),
     { api, m } = transport()
   ;(f.io as Transport).hydrate = api.hydrate.bind(api)
   const got: string[] = []
@@ -420,6 +421,10 @@ test('同条富文本附件进入真实输入构建器，清理且不泄露资�
   const dir = folder(f.jobs()[0].id)
   assert.equal(await readFile(dir + '/资料2.csv', 'utf8'), 'col,value\nx,1')
   await f.ticks()
+  // Within 15-minute TTL after delivery, attachment remains readable
+  assert.equal(await readFile(dir + '/资料2.csv', 'utf8'), 'col,value\nx,1')
+  now += ATTACHMENT_TTL_MS + 1000
+  await f.engine.maintain()
   await assert.rejects(stat(dir))
 })
 test('无权限、过期与超限只隔离失败资源，其余文件仍可读', async () => {
