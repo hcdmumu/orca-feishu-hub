@@ -137,9 +137,17 @@ export type OutboundBody =
   | string
   | Attachment
   | { type: 'interactive'; content: { type: 'card'; data: { card_id: string } } }
+export type OutboundMention = { openId: string; name?: string }
+export type ReplyOptions = { replyInThread?: boolean }
+export type SendMessageOptions = { mentions?: OutboundMention[] }
 export type CardKit = {
   create: (title: string, status: string) => Promise<string>
-  attach: (m: Incoming, id: string, key: string, opts?: { direct?: boolean }) => Promise<Delivery>
+  attach: (
+    m: Incoming,
+    id: string,
+    key: string,
+    opts?: { direct?: boolean; replyInThread?: boolean }
+  ) => Promise<Delivery>
   update: (id: string, seq: number, text: string) => Promise<void>
   close: (id: string, seq: number, summary?: string) => Promise<void>
 }
@@ -163,8 +171,18 @@ export interface Transport {
     opts?: PollBotMessagesOptions
   ): Promise<Incoming[]>
   react(m: Incoming, emoji: string): Promise<void>
-  reply(m: Incoming, body: Card | string | Attachment, key: string): Promise<Delivery>
-  sendMessage?(chatId: string, body: Card | string | Attachment, key: string): Promise<Delivery>
+  reply(
+    m: Incoming,
+    body: Card | string | Attachment,
+    key: string,
+    opts?: ReplyOptions
+  ): Promise<Delivery>
+  sendMessage?(
+    chatId: string,
+    body: Card | string | Attachment,
+    key: string,
+    opts?: SendMessageOptions
+  ): Promise<Delivery>
   sendDirect?(openId: string, body: Card | string | Attachment, key: string): Promise<Delivery>
   upload?(b: Buffer, ext: string, image: boolean, fileName?: string): Promise<Attachment>
   patch(id: string, body: Card): Promise<void>
@@ -1225,7 +1243,7 @@ export class Feishu implements Transport {
       }
       const delivery = opts?.direct
         ? await this.sendMessage(m.room, payload, key)
-        : await this.reply(m, payload, key)
+        : await this.reply(m, payload, key, { replyInThread: opts?.replyInThread })
       this.cardMsgMap.set(cardId, delivery.id)
       if (this.cardMsgMap.size > 100) {
         const oldest = this.cardMsgMap.keys().next().value
@@ -1254,9 +1272,10 @@ export class Feishu implements Transport {
       })
     }
   }
-  async reply(m: Incoming, body: OutboundBody, key: string) {
+  async reply(m: Incoming, body: OutboundBody, key: string, opts?: ReplyOptions) {
     requireThat(m.app === this.app, '消息不属于此应用')
     const attached = typeof body === 'object' && 'type' in body ? body : null
+    const wantThread = opts?.replyInThread !== false
     const sendOnce = async (msgType: string, contentObj: unknown, inThread: boolean, reqKey: string) =>
       this.request('im/v1/messages/' + enc(m.id) + '/reply', 'POST', {
         msg_type: msgType,
@@ -1265,6 +1284,9 @@ export class Feishu implements Transport {
         uuid: reqKey
       })
     const sendWithThread = async (msgType: string, contentObj: unknown, reqKey: string) => {
+      if (!wantThread) {
+        return await sendOnce(msgType, contentObj, false, reqKey)
+      }
       try {
         return await sendOnce(msgType, contentObj, true, reqKey)
       } catch (error) {
@@ -1302,7 +1324,12 @@ export class Feishu implements Transport {
     if (sentText) this.rememberSent(data.message_id, sentText)
     return { id: data.message_id, thread: data.thread_id || undefined }
   }
-  async sendMessage(chatId: string, body: OutboundBody, key: string): Promise<Delivery> {
+  async sendMessage(
+    chatId: string,
+    body: OutboundBody,
+    key: string,
+    opts?: SendMessageOptions
+  ): Promise<Delivery> {
     requireThat(/^[\w-]+$/.test(chatId), '无效会话标识')
     const attached = typeof body === 'object' && 'type' in body ? body : null
     const sendOnce = (msgType: string, contentObj: unknown, reqKey: string) =>
@@ -1312,17 +1339,54 @@ export class Feishu implements Transport {
         content: JSON.stringify(contentObj),
         uuid: reqKey
       })
+    const cleanMentions = (opts?.mentions || [])
+      .filter(
+        (x): x is OutboundMention =>
+          !!x && typeof x.openId === 'string' && /^(?:all|[\w-]+)$/.test(x.openId.trim())
+      )
+      .slice(0, 20)
+      .map((x) => ({
+        openId: x.openId.trim(),
+        name: String(x.name || '')
+          .replace(/[<>\r\n\t]/g, ' ')
+          .trim()
+          .slice(0, 32)
+      }))
     let res: any
     if (typeof body === 'string') {
-      const postBody = { zh_cn: { title: '', content: [[{ tag: 'md', text: body }]] } }
-      try {
-        res = await sendOnce('post', postBody, key)
-      } catch (error) {
-        if (error instanceof FeishuApiError) {
-          this.logger?.('飞书富文本消息未通过，已改用纯文本发送')
-          res = await sendOnce('text', { text: body }, key.slice(0, 44) + '_tx')
-        } else {
-          throw error
+      const mentionTags = cleanMentions
+        .map((m) => `<at user_id="${m.openId}">${m.name}</at>`)
+        .join(' ')
+      const textBody = mentionTags ? `${mentionTags} ${body}` : body
+      if (/<at\s+user_id=/i.test(body)) {
+        res = await sendOnce('text', { text: textBody }, key)
+      } else if (cleanMentions.length > 0) {
+        const atRow = cleanMentions.flatMap((m) => [
+          { tag: 'at', user_id: m.openId, ...(m.name ? { user_name: m.name } : {}) },
+          { tag: 'text', text: ' ' }
+        ])
+        const postBody = { zh_cn: { title: '', content: [atRow, [{ tag: 'md', text: body }]] } }
+        try {
+          res = await sendOnce('post', postBody, key)
+        } catch (error) {
+          if (error instanceof FeishuApiError) {
+            this.logger?.('飞书富文本消息未通过，已改用纯文本发送')
+            res = await sendOnce('text', { text: textBody }, key.slice(0, 44) + '_tx')
+          } else {
+            throw error
+          }
+        }
+      } else {
+        const postBody = { zh_cn: { title: '', content: [[{ tag: 'md', text: body }]] } }
+        try {
+          res = await sendOnce('post', postBody, key)
+        } catch (error) {
+          if (error instanceof FeishuApiError) {
+            this.logger?.('飞书富文本消息未通过，已改用纯文本发送')
+            res = await sendOnce('text', { text: body }, key.slice(0, 44) + '_tx')
+          } else {
+            throw error
+          }
         }
       }
     } else {
@@ -1333,7 +1397,12 @@ export class Feishu implements Transport {
       data?.message_id && (!data.chat_id || data.chat_id === chatId),
       '会话消息未获确认'
     )
-    const sentText = this.extractSentText(body)
+    const sentText =
+      typeof body === 'string' && cleanMentions.length > 0
+        ? cleanMentions.map((m) => (m.name ? '@' + m.name : '')).filter(Boolean).join(' ') +
+          (cleanMentions.some((m) => m.name) ? ' ' : '') +
+          body
+        : this.extractSentText(body)
     if (sentText) this.rememberSent(data.message_id, sentText)
     return {
       id: data.message_id,

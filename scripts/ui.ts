@@ -1,5 +1,7 @@
 import { createServer } from 'node:http'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { Controller } from '../src/worker'
 import { Bot, config, fixture, incoming, testHost } from '../tests/fixture'
@@ -207,7 +209,9 @@ const controller = new Controller(host, panelBot as unknown as NativeBots, {
 })
 
 await host.secrets.set(credentialKey(scope), 'test-only-primary')
+const uiIpcDir = mkdtempSync('/tmp/feishu-hub-ui-')
 await controller.init()
+await controller.startIpc(uiIpcDir)
 await controller.handle('groups', { scope })
 await Promise.all([scope, secondary].map((id) => controller.handle('open', { scope: id })))
 
@@ -240,6 +244,7 @@ await blank.init()
 export const stopUI = async () => {
   await blank.shutdown()
   await controller.shutdown()
+  rmSync(uiIpcDir, { recursive: true, force: true })
   server.close()
 }
 

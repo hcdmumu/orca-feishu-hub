@@ -127,7 +127,12 @@ function frame(title: string, elements: unknown[], tone = 'blue', summary?: stri
   }
 }
 
-export function ticketCard(c: Ticket, title: string, labels: string[] = []) {
+export function ticketCard(
+  c: Ticket,
+  title: string,
+  labels: string[] = [],
+  opts?: { replyInThread?: boolean }
+) {
   const sourceLabel = c.sourceGroupName || c.sourceRoom || ''
   const sourceLine =
     c.targetDm && sourceLabel
@@ -199,7 +204,11 @@ export function ticketCard(c: Ticket, title: string, labels: string[] = []) {
     return frame(
       '选择 Orca Bot · 仅发起人可选',
       [
-        md('原问题和附件保留 10 分钟。选定后在本话题回复。'),
+        md(
+          opts?.replyInThread === false
+            ? '原问题和附件保留 10 分钟。选定后以引用回复答复。'
+            : '原问题和附件保留 10 分钟。选定后在本话题回复。'
+        ),
         ...labels.map((l, i) => action(l, c.token, i))
       ],
       'blue',

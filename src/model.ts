@@ -57,6 +57,8 @@ export type ReplyMode = (typeof modes)[number]
 export const defaultReplyMode: ReplyMode = '简洁文本'
 export const dmSessionModes = ['reuse', 'topic'] as const
 export type DmSessionMode = (typeof dmSessionModes)[number]
+export const groupReplyModes = ['thread', 'quote'] as const
+export type GroupReplyMode = (typeof groupReplyModes)[number]
 export const memberAccessModes = ['owner_and_group_members', 'owner_only', 'selected'] as const
 export type MemberAccessMode = (typeof memberAccessModes)[number]
 export const groupConfirmModes = ['group_owner_and_requester', 'group_authorized', 'owner_dm'] as const
@@ -116,6 +118,8 @@ const feature = z.object({
   dm: z.boolean().default(true),
   dmSessionMode: z.enum(dmSessionModes).default('reuse'),
   groupAt: z.boolean().default(true),
+  groupReplyMode: z.enum(groupReplyModes).default('thread'),
+  groupReplyModeOverrides: z.record(z.string(), z.enum(groupReplyModes)).default({}),
   members: ids,
   groups: ids,
   memberAccessMode: z.enum(memberAccessModes).default('owner_and_group_members'),
@@ -273,6 +277,10 @@ export type Topic = {
   allowLowNoiseReaction?: boolean
   needsYouToOwnerDm?: boolean
   ownerDmMirror?: OwnerDmMirror
+  replyInThread?: boolean
+  targetKind?: 'bot' | 'session'
+  outboundBoundAt?: number
+  outboundApp?: string
 }
 export type Stage =
   | 'recovering'
@@ -443,6 +451,49 @@ export function effectiveDmSessionMode(
   f: { dmSessionMode?: DmSessionMode } | undefined
 ): DmSessionMode {
   return f?.dmSessionMode === 'topic' ? 'topic' : 'reuse'
+}
+export function effectiveGroupReplyMode(
+  f:
+    | {
+        groupReplyMode?: GroupReplyMode
+        groupReplyModeOverrides?: Record<string, GroupReplyMode>
+      }
+    | undefined,
+  room?: string
+): GroupReplyMode {
+  if (
+    room &&
+    f?.groupReplyModeOverrides &&
+    Object.hasOwn(f.groupReplyModeOverrides, room)
+  ) {
+    const ov = f.groupReplyModeOverrides[room]
+    if (ov === 'quote' || ov === 'thread') return ov
+  }
+  return f?.groupReplyMode === 'quote' ? 'quote' : 'thread'
+}
+export function virtualSessionFeature(s: State): Feature {
+  return {
+    key: '',
+    bot: '',
+    name: s.identity.name || '本地会话',
+    alias: 'session',
+    enabled: true,
+    public: false,
+    dm: true,
+    dmSessionMode: 'reuse',
+    groupAt: true,
+    groupReplyMode: 'quote',
+    groupReplyModeOverrides: {},
+    members: [],
+    groups: [],
+    memberAccessMode: 'owner_only',
+    groupConfirmMode: 'group_owner_and_requester',
+    delegate: false,
+    needsYouToOwnerDm: false,
+    autoWatch: [],
+    mode: defaultReplyMode,
+    policy: { kind: 'new' }
+  }
 }
 export function effectiveMemberAccessMode(
   f: Pick<Feature, 'members'> & { memberAccessMode?: MemberAccessMode }
@@ -674,8 +725,17 @@ export function findTopic(s: State, m: Incoming) {
   return hits[0] || ''
 }
 export function permitted(s: State, t: Topic, c: Channel) {
+  if (!c.actor || !s.identity.owner || !s.identity.tenant) return false
+  if (t.targetKind === 'session') {
+    if (t.room !== c.room || t.dm !== c.dm || (t.dm && t.person !== c.actor)) return false
+    if (t.key) {
+      const f = s.rules.features.find((x) => x.key === t.key)
+      return !!(f && featureAllowed(s, c, f))
+    }
+    return allowed(s, c)
+  }
   const f = s.rules.features.find((f) => f.key === t.key && f.bot === t.bot)
-  if (!f || !f.enabled || !s.identity.owner || !s.identity.tenant) return false
+  if (!f || !f.enabled) return false
   if (t.autoWatchRuleId) {
     const rule = f.autoWatch?.find((r) => r.id === t.autoWatchRuleId)
     const mode = effectiveMemberAccessMode(f)
@@ -793,15 +853,47 @@ export function route(
   selected?: string,
   opts?: { forceNewDmTopic?: boolean }
 ) {
-  if (m.app !== s.identity.app || m.tenant !== s.identity.tenant || !allowed(s, m))
+  if (m.app !== s.identity.app || m.tenant !== s.identity.tenant)
     return { stop: '消息来源或发送人未获授权' }
-  const list = s.rules.features.filter((f) => allowed(s, m, f))
   const alias = m.text.match(/^\/([^\s]+)/u)?.[1]
   const override = !m.dm ? s.rules.overrides.find((o) => o.group === m.room) : undefined
-  const exact = alias ? list.find((f) => normalize(f.alias) === normalize(alias)) : undefined
 
   let topic = opts?.forceNewDmTopic ? '' : findTopic(s, m)
   let bound = topic ? s.topics[topic] : undefined
+
+  if (
+    !m.dm &&
+    !m.thread &&
+    !m.at &&
+    bound &&
+    !bound.autoWatchRuleId &&
+    bound.replyInThread === false
+  ) {
+    return { stop: '非话题群聊回复需要真实 @' }
+  }
+
+  if (bound?.targetKind === 'session') {
+    if (!permitted(s, bound, m)) {
+      return { stop: '⚠️ 暂无权限：该会话当前无权访问，请检查群范围或人员权限设置。', hint: true }
+    }
+    const f =
+      (bound.key ? s.rules.features.find((x) => x.key === bound!.key) : undefined) ||
+      (s.rules.fallback
+        ? s.rules.features.find((x) => x.key === s.rules.fallback && x.enabled)
+        : undefined) ||
+      s.rules.features.find((x) => x.enabled) ||
+      virtualSessionFeature(s)
+    return {
+      feature: f,
+      topic,
+      policy: { kind: 'new' as const },
+      why: '回流本地会话'
+    }
+  }
+
+  if (!allowed(s, m)) return { stop: '消息来源或发送人未获授权' }
+  const list = s.rules.features.filter((f) => allowed(s, m, f))
+  const exact = alias ? list.find((f) => normalize(f.alias) === normalize(alias)) : undefined
   if (m.dm && bound && !opts?.forceNewDmTopic) {
     const boundFeat = s.rules.features.find((f) => f.key === bound!.key)
     const isReuse = bound.dmReuse || effectiveDmSessionMode(boundFeat) === 'reuse'

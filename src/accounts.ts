@@ -9,7 +9,7 @@ export const emptyApp = () => fresh({ app: '', tenant: '', owner: '', self: '', 
 export function reserved(rules: Rules, topics: State['topics'] = {}) {
   const ids = new Set<string>()
   for (const t of Object.values(topics)) {
-    if (t.chat) ids.add(t.chat)
+    if (t.chat && t.targetKind !== 'session') ids.add(t.chat)
     if (t.source) ids.add(t.source)
   }
   for (const f of rules.features) {

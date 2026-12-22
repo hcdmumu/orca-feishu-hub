@@ -3,6 +3,7 @@ import type {
   DmSessionMode,
   Feature,
   GroupConfirmMode,
+  GroupReplyMode,
   MemberAccessMode,
   Policy,
   Rules,
@@ -81,6 +82,26 @@ const DM_SESSION_MODES: readonly {
 
 const resolveDmSessionMode = (f: Feature): DmSessionMode =>
   f.dmSessionMode === 'topic' ? 'topic' : 'reuse'
+
+const GROUP_REPLY_MODES: readonly {
+  id: GroupReplyMode
+  label: string
+  desc: string
+}[] = [
+  {
+    id: 'thread',
+    label: '独立话题回复（默认）',
+    desc: '群内 @ 机器人默认拉起独立飞书话题回复，话题内后续对话无需重复 @'
+  },
+  {
+    id: 'quote',
+    label: '直接引用回复（不开话题框）',
+    desc: '在主群直接引用回复，不开飞书话题框；引用续聊仍需显式 @ 机器人'
+  }
+] as const
+
+const resolveGroupReplyMode = (f: Feature): GroupReplyMode =>
+  f.groupReplyMode === 'quote' ? 'quote' : 'thread'
 
 const MEMBER_ACCESS_MODES: readonly {
   id: MemberAccessMode
@@ -541,10 +562,15 @@ function botSummary(f: Feature) {
       ? '全部群'
       : `已选 ${f.groups.length} 群`
   const dmText = !f.dm ? '禁私聊' : resolveDmSessionMode(f) === 'topic' ? '私聊话题隔离' : '可私聊'
+  const groupReplyMode = resolveGroupReplyMode(f)
+  const groupOverrideCount = Object.keys(f.groupReplyModeOverrides || {}).length
   const activeWatch = (f.autoWatch || []).filter((r) => r.enabled).length
   const parts = [resolveReplyMode(f), policyText, whoText]
   if (confirmShort) parts.push(confirmShort)
-  parts.push(groupText, dmText)
+  parts.push(groupText)
+  if (groupReplyMode === 'quote') parts.push('群引用回复')
+  if (groupOverrideCount > 0) parts.push('含按群回复覆盖')
+  parts.push(dmText)
   if (activeWatch) parts.push(`免@监听 ${activeWatch} 条`)
   return parts.join(' · ')
 }
@@ -735,11 +761,25 @@ function routingCard() {
 function troubleshootSection() {
   const logs: { time: number; note: string }[] = state.logs || []
   const copyLogsLabel = copiedTag === 'logs' ? ICONS.check + '已复制' : ICONS.copy + '复制日志'
+  const ipc = state.ipc
+  const ipcReady = Boolean(ipc?.ready)
+  const ipcPath = ipc?.socketPath || '~/Library/Application Support/orca/feishu-hub/ipc.sock'
   return `<details class="troubleshoot" id="troubleshoot">
     <summary>
       <span class="line">${ICONS.wrench}<span>排障与日志</span></span>
       <span>${ICONS.chevron}</span>
     </summary>
+    <div class="setting-row" id="ipc-bridge-status">
+      <div class="setting-main">
+        <div class="setting-copy">
+          <strong>本地会话外发桥接：${ipcReady ? '已就绪（Unix Socket）' : '未启动'}</strong>
+          <small>Socket 路径：<code class="ipc-path">${e(ipcPath)}</code>${!ipcReady && ipc?.error ? ' · ' + e(ipc.error) : ''}</small>
+        </div>
+        <div class="setting-ctrl">
+          <span class="status-pill ${ipcReady ? 'ok' : ''}"><i class="dot"></i>${ipcReady ? '已就绪' : '未启动'}</span>
+        </div>
+      </div>
+    </div>
     <div class="setting-row">
       <div class="between">
         <strong>最近错误日志</strong>
@@ -854,6 +894,17 @@ function editorView(f: Feature) {
   const dmSessionMode = resolveDmSessionMode(f)
   const dmSessionInfo =
     DM_SESSION_MODES.find((m) => m.id === dmSessionMode) || DM_SESSION_MODES[0]
+  const groupReplyMode = resolveGroupReplyMode(f)
+  const groupReplyInfo =
+    GROUP_REPLY_MODES.find((m) => m.id === groupReplyMode) || GROUP_REPLY_MODES[0]
+  const groupOverrides = f.groupReplyModeOverrides || {}
+  const overrideKeys = Object.keys(groupOverrides)
+  const overrideGroups: Named[] = [
+    ...state.groups,
+    ...overrideKeys
+      .filter((gid) => !state.groups.some((g: Named) => g.id === gid))
+      .map((gid, i) => ({ id: gid, name: '已配置群 · 名称待读取 ' + (i + 1) }))
+  ]
   const dmDesc =
     memberMode === 'selected'
       ? '允许已配对主人及指定人员在飞书私聊直接提问'
@@ -1006,10 +1057,49 @@ function editorView(f: Feature) {
               <span class="row-ico">${ICONS.at}</span>
               <div class="setting-copy">
                 <strong>群内 @ 机器人</strong>
-                <small>在允许的群中 @ 机器人发起新话题，回复保留在原话题内</small>
+                <small>在允许的群中 @ 机器人发起对话（非话题模式也需显式 @ 触发）</small>
               </div>
             </div>
             <div class="setting-ctrl">${switchEl(f.groupAt, 'data-f="groupAt"', false, '群内 @ 机器人')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-lead">
+              <span class="row-ico">${ICONS.message}</span>
+              <div class="setting-copy">
+                <strong>群回复方式</strong>
+                <small>${e(groupReplyInfo.desc)}</small>
+              </div>
+            </div>
+            <div class="setting-ctrl">
+              <select id="groupReplyMode" class="wide-select" aria-label="群回复方式">
+                ${GROUP_REPLY_MODES.map((m) => option(m.id, m.label, groupReplyMode)).join('')}
+              </select>
+            </div>
+          </div>
+          <div class="setting-sub">
+            <details class="subtle-fold" id="group-reply-overrides">
+              <summary>按群单独覆盖（可选）${overrideKeys.length ? ` · 已覆盖 ${overrideKeys.length} 群` : ''}</summary>
+              ${
+                overrideGroups.length
+                  ? `<div class="override-list">${overrideGroups
+                      .map((g) => {
+                        const val = Object.hasOwn(groupOverrides, g.id) ? groupOverrides[g.id] : ''
+                        return `<div class="override-row">
+                          <span class="override-name">${e(g.name)}</span>
+                          <select class="override-select" data-group-reply-override="${e(g.id)}" aria-label="${e(g.name)} 群回复方式">
+                            ${option('', '跟随默认', val)}
+                            ${option('thread', '独立话题', val)}
+                            ${option('quote', '直接引用', val)}
+                          </select>
+                        </div>`
+                      })
+                      .join('')}</div>`
+                  : `<small class="setting-hint">尚未读取到已加入群，请点击上方「读取群聊」后可按群单独设置。</small>`
+              }
+            </details>
           </div>
         </div>
 
@@ -1683,9 +1773,21 @@ async function change(el: HTMLInputElement) {
     return
   }
 
-  const { r, f, list, id, rule: ruleId, watchField, watchLines, watchNum, watchBool, watchChat, watchSender } = el.dataset
+  const { r, f, list, id, rule: ruleId, watchField, watchLines, watchNum, watchBool, watchChat, watchSender, groupReplyOverride } = el.dataset
   const v: any = el.type === 'checkbox' ? el.checked : el.type === 'range' ? Number(el.value) : el.value
   const feat = current()
+
+  if (groupReplyOverride && feat) {
+    feat.groupReplyModeOverrides ||= {}
+    if (v === 'thread' || v === 'quote') {
+      feat.groupReplyModeOverrides[groupReplyOverride] = v
+    } else {
+      delete feat.groupReplyModeOverrides[groupReplyOverride]
+    }
+    mark()
+    render()
+    return
+  }
 
   if (ruleId && feat) {
     feat.autoWatch ||= []
@@ -1813,6 +1915,13 @@ async function change(el: HTMLInputElement) {
     case 'dmSessionMode':
       if (feat && DM_SESSION_MODES.some((m) => m.id === v)) {
         feat.dmSessionMode = v as DmSessionMode
+        mark()
+        render()
+      }
+      return
+    case 'groupReplyMode':
+      if (feat && GROUP_REPLY_MODES.some((m) => m.id === v)) {
+        feat.groupReplyMode = v as GroupReplyMode
         mark()
         render()
       }
@@ -2145,6 +2254,8 @@ async function act(a: string, v: string, ruleRef = '') {
         dm: true,
         dmSessionMode: 'reuse',
         groupAt: true,
+        groupReplyMode: 'thread',
+        groupReplyModeOverrides: {},
         memberAccessMode: 'owner_and_group_members',
         groupConfirmMode: 'group_owner_and_requester',
         delegate: false,

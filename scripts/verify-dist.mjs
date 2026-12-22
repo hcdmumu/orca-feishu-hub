@@ -1,18 +1,25 @@
 import { registerHooks, isBuiltin } from 'node:module'
-import { readFileSync, readdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 
-const dir = resolve(process.argv[2] || 'release/feishu-topics-2.6.0-rc.13')
+const dir = resolve(process.argv[2] || 'release/feishu-topics-2.6.0-rc.14')
 const manifest = JSON.parse(readFileSync(join(dir, 'orca-plugin.json')))
 assert.deepEqual(
   manifest.capabilities.map((c) => c.kind),
   ['storage:own', 'secrets:own']
 )
 const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter((x) => x.isFile())
-assert.equal(files.length, 8)
+assert.equal(files.length, 9)
+const sendBinPath = join(dir, 'bin/feishu-hub-send.mjs')
+const sendBinSource = readFileSync(sendBinPath, 'utf8')
+for (const match of sendBinSource.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
+  assert(isBuiltin(match[1]), 'bin/feishu-hub-send.mjs must use Node built-ins only: ' + match[1])
+}
+const ipcDir = mkdtempSync('/tmp/fh-verify-')
+process.env.FEISHU_HUB_IPC_DIR = ipcDir
 const worker = pathToFileURL(join(dir, manifest.main)).href
 const rejected = []
 const hook = registerHooks({
@@ -39,10 +46,12 @@ try {
   assert.deepEqual(response.data.apps, [])
   assert.equal(response.data.connected, false)
   assert.equal(response.data.auth, null)
+  assert.equal(response.data.ipc?.ready, true)
   assert.deepEqual(rejected, [])
 } finally {
   await main.deactivate()
   hook.deregister()
+  rmSync(ipcDir, { recursive: true, force: true })
 }
 const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex')
 console.log(

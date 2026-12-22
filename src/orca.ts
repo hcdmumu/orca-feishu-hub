@@ -72,10 +72,19 @@ export type NeedsYouBatch = {
   inProgressCount?: number
 }
 
+export type SessionInfo = {
+  id: string
+  state?: string
+  title?: string
+  lastActivityAt?: number
+  lastSaid?: string
+}
+
 export interface BotPort {
   bots(): Promise<Named[]>
   chats(bot: string): Promise<Chat[]>
-  verify(bot: string, chat: string): Promise<void>
+  verify(bot: string, chat: string, opts?: { targetKind?: 'bot' | 'session' }): Promise<void>
+  verifySession?(chat: string): Promise<SessionInfo | void>
   verifyBranch(
     bot: string,
     source: string,
@@ -89,7 +98,8 @@ export interface BotPort {
     id: string,
     guard?: () => void,
     replay?: Job['replay'],
-    subject?: string
+    subject?: string,
+    opts?: { targetKind?: 'bot' | 'session' }
   ): Promise<Receipt>
   poll(t: Topic, j: Job): Promise<Poll>
   current(t: Topic, q: Question): Promise<boolean>
@@ -618,7 +628,46 @@ export class NativeBots implements BotPort {
     if (!hit) throw new ChatGoneError('会话已关闭或属于其他 Bot，请重新选择')
     return hit
   }
-  async verify(bot: string, chat: string) {
+  async verifySession(chat: string): Promise<SessionInfo> {
+    const shown = await this.call(['agent', 'show', address(chat)])
+    const places: any[] = Array.isArray(shown?.places) ? shown.places : []
+    const place = places.find((p: any) => p?.orcaSessionId === chat) || places[0]
+    const kind = shown?.kind ?? place?.kind
+    if (!shown || (!shown.orcaSessionId && !place)) {
+      throw new ChatGoneError('会话已关闭或不存在')
+    }
+    if (kind === 'terminal') {
+      throw new Issue('仅支持 Chat 模式会话，不支持纯 terminal 终端会话')
+    }
+    requireThat(kind === 'chat', '仅支持 Chat 模式会话，不支持当前会话类型')
+    requireThat(
+      (!shown.orcaSessionId || shown.orcaSessionId === chat) &&
+        (!place?.orcaSessionId || place.orcaSessionId === chat),
+      '会话身份不一致'
+    )
+    if (shown.closed === true || place?.closed === true) {
+      throw new ChatGoneError('会话已关闭或不存在')
+    }
+    const lastActivityAt = parseTimestampMs(
+      place?.updatedAt ?? place?.lastActivityAt ?? shown.updatedAt
+    )
+    const lastSaid =
+      typeof place?.lastAssistantMessage === 'string' && place.lastAssistantMessage.trim()
+        ? place.lastAssistantMessage
+        : undefined
+    return {
+      id: chat,
+      ...(typeof place?.state === 'string' ? { state: place.state } : {}),
+      ...(typeof place?.title === 'string' ? { title: place.title } : {}),
+      ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+      ...(lastSaid ? { lastSaid } : {})
+    }
+  }
+  async verify(bot: string, chat: string, opts?: { targetKind?: 'bot' | 'session' }) {
+    if (opts?.targetKind === 'session') {
+      await this.verifySession(chat)
+      return
+    }
     await this.findChat(bot, chat)
   }
   async renameChat(chatId: string, name: string): Promise<boolean> {
@@ -659,7 +708,8 @@ export class NativeBots implements BotPort {
     id: string,
     guard = () => {},
     replay?: Job['replay'],
-    subject?: string
+    subject?: string,
+    opts?: { targetKind?: 'bot' | 'session' }
   ): Promise<Receipt> {
     if (replay && !chat) {
       const lookup = await this.call([
@@ -678,7 +728,7 @@ export class NativeBots implements BotPort {
     }
     const retry = replay ? ['--retry-request', replay.key] : []
     if (chat) {
-      await this.verify(bot, chat)
+      await this.verify(bot, chat, opts)
       guard()
       const r = await this.call(['agent', 'send', address(chat), text, ...retry])
       requireThat(
@@ -775,7 +825,8 @@ export class NativeBots implements BotPort {
   async poll(t: Topic, j: Job): Promise<Poll> {
     const chat = t.chat!,
       token = marker(j.id)
-    const chatMeta = await this.findChat(t.bot, chat)
+    const isSession = t.targetKind === 'session'
+    const chatMeta = isSession ? await this.verifySession(chat) : await this.findChat(t.bot, chat)
     const wait = j.request ? await this.call(['agent', 'wait', j.request, '--timeout', '1']) : undefined
     if (wait && wait.status !== 'timed_out') {
       const allowSharedTurn = Boolean(j.answerBy)
@@ -838,43 +889,46 @@ export class NativeBots implements BotPort {
       if (checked.redacted.length) redacted = checked.redacted
     }
 
-    // Always inspect Needs you items even when the assistant turn just completed.
+    // Always inspect Needs you items for Bot chats even when the assistant turn just completed.
+    // Non-Bot local Chat sessions (targetKind === 'session') do not have Bot Needs you items.
     let question: Question | undefined
-    const result = await this.call([
-      'bot',
-      'item',
-      'list',
-      '--bot',
-      t.bot,
-      '--chat',
-      chat,
-      '--status',
-      'needs-you',
-      '--limit',
-      '100'
-    ])
-    const items: any[] = Array.isArray(result?.items) ? result.items : []
-    const tagged = items.filter((x: any) => typeof x.question?.text === 'string' && x.question.text.includes(token))
-    requireThat(tagged.length <= 1 && !result?.nextCursor, '存在多个未决事项，请在 Orca 核对')
-    if (tagged.length) {
-      const shown = await this.show(tagged[0].number)
-      question = readQuestion(shown?.item, t, token, { events: shown?.events })
-    } else if (items.length) {
-      const untagged = items.filter((x: any) => {
-        if (x.chat?.id && x.chat.id !== chat) return false
-        const qText = typeof x.question?.text === 'string' ? x.question.text : ''
-        if (/FT-[0-9a-f]{32}/.test(qText)) return false
-        const tsRaw = x.updatedAt ?? x.createdAt
-        const ts = typeof tsRaw === 'number' ? tsRaw : Date.parse(String(tsRaw || ''))
-        if (Number.isFinite(ts) && ts < j.start - 15000) return false
-        return true
-      })
-      if (untagged.length) {
-        const shown = await this.show(untagged[0].number)
-        question = readQuestion(shown?.item, t, token, {
-          allowUntagged: true,
-          events: shown?.events
+    if (!isSession) {
+      const result = await this.call([
+        'bot',
+        'item',
+        'list',
+        '--bot',
+        t.bot,
+        '--chat',
+        chat,
+        '--status',
+        'needs-you',
+        '--limit',
+        '100'
+      ])
+      const items: any[] = Array.isArray(result?.items) ? result.items : []
+      const tagged = items.filter((x: any) => typeof x.question?.text === 'string' && x.question.text.includes(token))
+      requireThat(tagged.length <= 1 && !result?.nextCursor, '存在多个未决事项，请在 Orca 核对')
+      if (tagged.length) {
+        const shown = await this.show(tagged[0].number)
+        question = readQuestion(shown?.item, t, token, { events: shown?.events })
+      } else if (items.length) {
+        const untagged = items.filter((x: any) => {
+          if (x.chat?.id && x.chat.id !== chat) return false
+          const qText = typeof x.question?.text === 'string' ? x.question.text : ''
+          if (/FT-[0-9a-f]{32}/.test(qText)) return false
+          const tsRaw = x.updatedAt ?? x.createdAt
+          const ts = typeof tsRaw === 'number' ? tsRaw : Date.parse(String(tsRaw || ''))
+          if (Number.isFinite(ts) && ts < j.start - 15000) return false
+          return true
         })
+        if (untagged.length) {
+          const shown = await this.show(untagged[0].number)
+          question = readQuestion(shown?.item, t, token, {
+            allowUntagged: true,
+            events: shown?.events
+          })
+        }
       }
     }
 
@@ -901,6 +955,7 @@ export class NativeBots implements BotPort {
     return this.call(['bot', 'item', 'show', String(n)])
   }
   async current(t: Topic, q: Question) {
+    if (t.targetKind === 'session') return false
     await this.verify(t.bot, t.chat!)
     const { item, events } = await this.show(q.number)
     const now = readQuestion(item, t, undefined, { allowUntagged: true, events })

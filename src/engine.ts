@@ -19,6 +19,7 @@ import {
   dmReuseSlot,
   effectiveDmSessionMode,
   effectiveGroupConfirmMode,
+  effectiveGroupReplyMode,
   effectiveReplyMode,
   findTopic,
   hash,
@@ -33,7 +34,9 @@ import {
   safe,
   sanitizeOutbound,
   uid,
+  virtualSessionFeature,
   type AutoWatchRule,
+  type GroupReplyMode,
   type State,
   type Job,
   type Topic,
@@ -221,6 +224,17 @@ export function formatAutoWatchLog(params: {
   if (detail) parts.push(detail)
   return parts.join(' ')
 }
+export function resolveGroupReplyInThread(
+  f:
+    | {
+        groupReplyMode?: GroupReplyMode
+        groupReplyModeOverrides?: Record<string, GroupReplyMode>
+      }
+    | undefined,
+  room?: string
+): boolean {
+  return effectiveGroupReplyMode(f, room) !== 'quote'
+}
 const cards = (s: State, j: Job) => Object.values(s.cards).filter((c) => c.job === j.id)
 function claim(
   s: State,
@@ -252,14 +266,16 @@ function claim(
   const dmReuse = m.dm && effectiveDmSessionMode(f) === 'reuse' && (p.kind === 'new' || p.kind === 'seed')
   const key = r.topic || (opts?.forceNewDmTopic ? ref(m, m.id) : ref(m, root))
   if (!s.topics[key]) {
+    const groupReplyInThread = !m.dm ? Boolean(m.thread) || resolveGroupReplyInThread(f, m.room) : undefined
     const t: Topic = {
       root,
       key: f.key,
       bot: f.bot,
       room: m.room,
-      thread: dmReuse ? undefined : m.thread,
+      thread: dmReuse || groupReplyInThread === false ? undefined : m.thread,
       dm: m.dm,
       ...(dmReuse ? { dmReuse: true } : {}),
+      ...(groupReplyInThread !== undefined ? { replyInThread: groupReplyInThread } : {}),
       person: m.actor,
       strategy: p.kind,
       version: p.kind === 'seed' ? p.version : s.revision,
@@ -302,12 +318,16 @@ function claim(
   }
   j.topic = key
   const t = s.topics[key]
+  const quoteGroup = !m.dm && !m.thread && t.replyInThread === false
   if (dmReuse) {
     t.dmReuse = true
     s.dmSessions = { ...(s.dmSessions || {}), [dmReuseSlot(f.key, m.room, m.actor)]: key }
+  } else if (quoteGroup) {
+    t.thread = undefined
   } else {
     requireThat(!m.thread || !t.thread || t.thread === m.thread, '实际话题与已绑定话题不一致')
     t.thread ||= m.thread
+    if (!m.dm && m.thread) t.replyInThread = true
   }
   t.lastInputId = m.id
   t.lastActiveAt = Date.now()
@@ -317,7 +337,8 @@ function claim(
     t.ownerDmMirror.active = false
   }
   j.ownerDmOnly = false
-  for (const a of [t.root, m.id, ...(dmReuse ? [] : [m.thread])].filter(Boolean)) s.refs[ref(m, a!)] = key
+  for (const a of [t.root, m.id, ...(dmReuse || quoteGroup ? [] : [m.thread])].filter(Boolean))
+    s.refs[ref(m, a!)] = key
   s.jobs[id] = j
   return { id }
 }
@@ -342,6 +363,7 @@ function claimAutoWatch(
       room: m.room,
       thread: m.thread,
       dm: false,
+      replyInThread: true,
       person: m.actor,
       strategy: p.kind,
       version: p.kind === 'seed' ? p.version : s.revision,
@@ -386,6 +408,7 @@ function claimAutoWatch(
   }
   const t = s.topics[key]
   t.thread ||= m.thread
+  t.replyInThread = true
   t.lastInputId = m.id
   t.lastActiveAt = now
   t.autoWatchRuleId ||= rule.id
@@ -432,10 +455,11 @@ function aliasTopic(
 ) {
   const t = s.topics[topicKey]
   if (!t) return
-  if (d.thread && !t.thread && !t.dmReuse) t.thread = d.thread
+  const noThread = Boolean(t.dmReuse || (!t.dm && t.replyInThread === false))
+  if (d.thread && !t.thread && !noThread) t.thread = d.thread
   const idKey = ref(channel, d.id)
   if (!s.refs[idKey] || s.refs[idKey] === topicKey) s.refs[idKey] = topicKey
-  if (d.thread && !t.dmReuse) {
+  if (d.thread && !noThread) {
     const thKey = ref(channel, d.thread)
     if (!s.refs[thKey] || s.refs[thKey] === topicKey) s.refs[thKey] = topicKey
   }
@@ -553,13 +577,53 @@ export class Engine {
     this.polledMessageIds.clear()
     this.ambientBuffer.clear()
   }
+  private resolveTopicFeature(t: Topic | undefined): Feature | undefined {
+    if (!t) return undefined
+    if (t.targetKind === 'session') {
+      return (
+        (t.key ? this.s.rules.features.find((x) => x.key === t.key) : undefined) ||
+        (this.s.rules.fallback
+          ? this.s.rules.features.find((x) => x.key === this.s.rules.fallback && x.enabled)
+          : undefined) ||
+        this.s.rules.features.find((x) => x.enabled) ||
+        virtualSessionFeature(this.s)
+      )
+    }
+    return this.s.rules.features.find((x) => x.key === t.key && x.bot === t.bot)
+  }
+  private resolveHintFeature(m: Incoming, choices?: readonly string[]): Feature | undefined {
+    if (choices?.length) {
+      const first = this.s.rules.features.find((x) => x.key === choices[0])
+      if (first) return first
+    }
+    const alias = m.text?.match(/^\/([^\s]+)/u)?.[1]
+    if (alias) {
+      const byAlias = this.s.rules.features.find((x) => normalize(x.alias) === normalize(alias))
+      if (byAlias) return byAlias
+    }
+    if (this.s.rules.fallback) {
+      const fb = this.s.rules.features.find((x) => x.key === this.s.rules.fallback)
+      if (fb) return fb
+    }
+    const allowedFeats = this.s.rules.features.filter((x) => allowed(this.s, m, x))
+    if (allowedFeats.length === 1) return allowedFeats[0]
+    return undefined
+  }
+  private effectiveReplyInThread(m: Incoming, t?: Topic, f?: Feature): boolean {
+    if (m.dm) return true
+    if (m.thread) return true
+    if (t?.autoWatchRuleId) return true
+    if (typeof t?.replyInThread === 'boolean') return t.replyInThread
+    if (t?.targetKind === 'session') return false
+    return resolveGroupReplyInThread(f, m.room)
+  }
   private assert(j: Job, actor?: string) {
     const t = this.s.topics[j.topic]
     requireThat(
       !this.closing && !!t && permitted(this.s, t, { ...j.input, actor: actor || j.input.actor }),
       '权限或绑定变更，停止投递'
     )
-    return this.s.rules.features.find((x) => x.key === t.key)!
+    return this.resolveTopicFeature(t) || virtualSessionFeature(this.s)
   }
   private shouldSendDmDirect(
     m: Incoming,
@@ -625,7 +689,9 @@ export class Engine {
     ) {
       return this.io.sendMessage(m.room, body, key)
     }
-    return this.io.reply(m, body, key)
+    const feat = ctx?.feature || this.resolveHintFeature(m, ctx?.choices)
+    const replyInThread = this.effectiveReplyInThread(m, ctx?.topic, feat)
+    return this.io.reply(m, body, key, { replyInThread })
   }
   private async resolveRoomName(m: Incoming): Promise<string | undefined> {
     if (m.dm) return undefined
@@ -763,9 +829,15 @@ export class Engine {
       })
       return
     }
-    const f = t ? this.s.rules.features.find((x) => x.key === t.key && x.bot === t.bot) : undefined
+    const f = t ? this.resolveTopicFeature(t) : this.resolveHintFeature(m, c.choices)
     const directDm = this.shouldSendDmDirect(m, t, f, c.choices)
-    const card = ticketCard(c, directDm ? '等待确认' : '等待确认 · 请在原话题答复', labels)
+    const replyInThread = this.effectiveReplyInThread(m, t, f)
+    const cardTitle = directDm
+      ? '等待确认'
+      : replyInThread
+        ? '等待确认 · 请在原话题答复'
+        : '等待确认 · 请引用回复答复'
+    const card = ticketCard(c, cardTitle, labels, { replyInThread })
     let d: Delivery
     try {
       d = await this.sendOutbound(m, card, token, { topic: t, feature: f, choices: c.choices })
@@ -782,7 +854,7 @@ export class Engine {
     }
     await this.db.edit((s) => {
       s.cards[token].card = d.id
-      if (!directDm && d.thread) s.jobs[j.id].input.thread ||= d.thread
+      if (!directDm && replyInThread && d.thread) s.jobs[j.id].input.thread ||= d.thread
       alias(s, s.jobs[j.id], d)
     })
   }
@@ -819,6 +891,11 @@ export class Engine {
         const boundFeat = bound
           ? this.s.rules.features.find((f) => f.key === bound.key)
           : undefined
+        // Strict non-thread @Bot gate: in non-thread quote mode (replyInThread === false),
+        // replying without @Bot must be silently ignored (never trigger, never send denial).
+        if (!m.dm && !m.thread && !m.at && bound && !bound.autoWatchRuleId && bound.replyInThread === false) {
+          return undefined
+        }
         // Unauthorized regular member speaking WITHOUT @Bot inside a bound group topic:
         // stay silent (no denial) and buffer as untrusted ambient context for the next authorized turn.
         if (!m.dm && !m.at && bound && boundFeat?.enabled) {
@@ -852,8 +929,18 @@ export class Engine {
       result = await this.db.edit((s) => {
         if (this.closing || !identity(s, m) || !allowed(s, m)) return
         const existing = findTopic(s, m)
-        if (!m.dm && !m.at && !existing) return { tryAutoWatch: true as const }
         const existingBound = existing ? s.topics[existing] : undefined
+        if (
+          !m.dm &&
+          !m.at &&
+          (!existing ||
+            (!m.thread &&
+              existingBound &&
+              !existingBound.autoWatchRuleId &&
+              existingBound.replyInThread === false))
+        ) {
+          return { tryAutoWatch: true as const }
+        }
         if (!m.dm && !m.at && existingBound && !permitted(s, existingBound, m)) {
           const bf = s.rules.features.find((f) => f.key === existingBound.key)
           if (bf?.enabled) {
@@ -1765,6 +1852,8 @@ export class Engine {
           const ambientMessages = !t.dm
             ? this.ambientBuffer.peek(t.bot, ambientThreadId, this.clock())
             : undefined
+          const sourceRoomName =
+            t.targetKind === 'session' ? await this.resolveRoomName(j.input) : undefined
           const data = await context(
             this.io,
             t,
@@ -1779,7 +1868,8 @@ export class Engine {
               currentSpeaker: sender,
               resolveSpeaker: (msg) => this.resolveMsgSpeaker(j.input, msg),
               ignoreWatermark,
-              ambientMessages
+              ambientMessages,
+              ...(sourceRoomName ? { sourceRoomName } : {})
             }
           )
           this.assert(j)
@@ -1814,13 +1904,17 @@ export class Engine {
         if (!prompt) {
           if (t.chat) {
             try {
-              await this.bot.verify(t.bot, t.chat)
+              await this.bot.verify(t.bot, t.chat, { targetKind: t.targetKind })
               if (t.strategy === 'branch' && !t.cursor) {
                 requireThat(t.source && t.anchor, '缺少可核实的分支来源')
                 await this.bot.verifyBranch(t.bot, t.source, t.anchor, t.chat)
               }
             } catch (e) {
-              if ((t.strategy === 'new' || t.strategy === 'seed') && isChatGoneError(e)) {
+              if (
+                t.targetKind !== 'session' &&
+                (t.strategy === 'new' || t.strategy === 'seed') &&
+                isChatGoneError(e)
+              ) {
                 requireThat(
                   (await this.bot.bots()).some((b) => b.id === t.bot),
                   'Bot 已暂停，未读取资料'
@@ -1866,12 +1960,14 @@ export class Engine {
               this.assert(j)
             },
             j.replay,
-            subject
+            subject,
+            { targetKind: t.targetKind }
           )
         } catch (e) {
           if (
             t.chat &&
             !j.replay &&
+            t.targetKind !== 'session' &&
             (t.strategy === 'new' || t.strategy === 'seed') &&
             isChatGoneError(e)
           ) {
@@ -1925,11 +2021,12 @@ export class Engine {
                   (x !== topic &&
                     x.chat === rec.chat &&
                     !(
-                      topic.strategy === 'bind' &&
-                      x.strategy === 'bind' &&
-                      (featureBind || x.room === topic.room) &&
-                      x.key === topic.key &&
-                      x.bot === topic.bot
+                      (topic.targetKind === 'session' && x.targetKind === 'session') ||
+                      (topic.strategy === 'bind' &&
+                        x.strategy === 'bind' &&
+                        (featureBind || x.room === topic.room) &&
+                        x.key === topic.key &&
+                        x.bot === topic.bot)
                     ))
               ),
             '新会话归属冲突，停止投递'
@@ -1964,7 +2061,7 @@ export class Engine {
         t = this.s.topics[j.topic]
       }
       if (j.stage === 'verifying') {
-        await this.bot.verify(t.bot, t.chat!)
+        await this.bot.verify(t.bot, t.chat!, { targetKind: t.targetKind })
         await this.db.edit((s) => {
           s.jobs[id].stage = 'running'
           s.checks.chat = Date.now()
@@ -1992,9 +2089,18 @@ export class Engine {
           })
           try {
             this.assert(j)
-            const rec = await this.bot.start(t.bot, t.chat, page.text, id, () => {
-              this.assert(j)
-            })
+            const rec = await this.bot.start(
+              t.bot,
+              t.chat,
+              page.text,
+              id,
+              () => {
+                this.assert(j)
+              },
+              undefined,
+              undefined,
+              { targetKind: t.targetKind }
+            )
             requireThat(rec.chat === t.chat && rec.request, '补读结果未能送达同一 Chat')
             await this.db.edit((s) => {
               const a = s.jobs[id]
@@ -2621,11 +2727,12 @@ export class Engine {
             this.assert(j)
             try {
               const directDm = this.shouldSendDmDirect(j.input, t, f)
+              const replyInThread = this.effectiveReplyInThread(j.input, t, f)
               const d = await kit.attach(
                 j.input,
                 id,
                 sendingKey(j, status),
-                directDm ? { direct: true } : undefined
+                directDm ? { direct: true } : { replyInThread }
               )
               await this.db.edit((s) => {
                 alias(s, j, d)
@@ -3039,7 +3146,7 @@ export class Engine {
     chatInfo: { lastAsked?: string },
     tag?: string
   ): { target?: { topicKey: string; t: Topic }; desktopInterrupted?: boolean; isAsyncWake: boolean } {
-    if (entries.length === 1 && entries[0].t.strategy !== 'bind') {
+    if (entries.length === 1 && entries[0].t.strategy !== 'bind' && entries[0].t.targetKind !== 'session') {
       return { target: entries[0], isAsyncWake: true }
     }
     let triggerIdx = -1
@@ -3115,7 +3222,7 @@ export class Engine {
   ) {
     const t = this.s.topics[topicKey]
     if (!t || !t.chat || this.closing || this.syncBusyChat(t.chat)) return
-    const f = this.s.rules.features.find((x) => x.key === t.key && x.bot === t.bot)
+    const f = this.resolveTopicFeature(t)
     if (!f || !permitted(this.s, t, { room: t.room, dm: t.dm, actor: t.person })) return
     const cleanHash = hash(answer)
     const dmTakeover = this.shouldMirrorOwnerDm(t, now)
@@ -3297,6 +3404,7 @@ export class Engine {
     try {
       const expiredKeys: string[] = []
       const byBot = new Map<string, { topicKey: string; t: Topic }[]>()
+      const bySessionChat = new Map<string, { topicKey: string; t: Topic }[]>()
       for (const [topicKey, t] of Object.entries(this.s.topics)) {
         if (!t.chat || !t.watchActive) continue
         const lastActive = t.lastActiveAt || t.lastDeliveredAt || 0
@@ -3305,6 +3413,13 @@ export class Engine {
           continue
         }
         if (this.syncBusyTopic(topicKey) || this.syncBusyChat(t.chat)) continue
+        if (t.targetKind === 'session') {
+          if (!permitted(this.s, t, { room: t.room, dm: t.dm, actor: t.person })) continue
+          const list = bySessionChat.get(t.chat) || []
+          list.push({ topicKey, t })
+          bySessionChat.set(t.chat, list)
+          continue
+        }
         const f = this.s.rules.features.find((x) => x.key === t.key && x.bot === t.bot)
         if (!f?.enabled || !permitted(this.s, t, { room: t.room, dm: t.dm, actor: t.person })) continue
         const list = byBot.get(t.bot) || []
@@ -3596,6 +3711,92 @@ export class Engine {
           }
         }
         this.botHasPendingAsync.set(botId, botPending)
+      }
+      if (bySessionChat.size > 0 && this.bot.inspectChat) {
+        for (const [chatId, entries] of bySessionChat) {
+          if (this.closing || this.syncBusyChat(chatId)) continue
+          const sessionKey = '__session__:' + chatId
+          const hasActiveTopic = entries.some(
+            ({ t }) => now - (t.lastActiveAt || t.lastDeliveredAt || 0) <= ACTIVE_WINDOW_MS
+          )
+          const interval = hasActiveTopic || this.chatPending.has(chatId) ? ACTIVE_POLL_MS : QUIET_POLL_MS
+          if (!force && (this.botWatchNext.get(sessionKey) || 0) > now) continue
+          this.botWatchNext.set(sessionKey, now + interval)
+          entries.sort(
+            (a, b) =>
+              (b.t.lastActiveAt || b.t.lastDeliveredAt || 0) -
+              (a.t.lastActiveAt || a.t.lastDeliveredAt || 0)
+          )
+          this.watchingChats.add(chatId)
+          try {
+            if (this.closing || this.syncBusyChat(chatId)) continue
+            const snap = await this.bot.inspectChat('', chatId).catch(() => undefined)
+            if (!snap) continue
+            const finished = isFinishedChatState(snap.state)
+            if (!finished) {
+              this.chatPending.add(chatId)
+              continue
+            }
+            this.chatPending.delete(chatId)
+            const latest = snap.entries.at(-1)
+            if (
+              latest?.kind !== 'message' ||
+              latest.role !== 'assistant' ||
+              latest.shortened ||
+              typeof latest.text !== 'string'
+            )
+              continue
+            const parsed = parseAssistantText(latest.text)
+            if (this.isActiveJobTag(parsed.tag)) continue
+            const chatInfo = { lastActivityAt: now, lastSaid: latest.text, lastAsked: undefined as string | undefined }
+            const resolved = this.resolveAsyncTarget(entries, snap.entries, chatInfo, parsed.tag)
+            const isIgnoredText =
+              !parsed.text ||
+              /^NO_REPLY$/i.test(parsed.text) ||
+              /^\[?FT-READ-/i.test(parsed.text)
+            if (isIgnoredText) {
+              await this.recordObserved(
+                entries.map((e) => e.topicKey),
+                chatInfo
+              )
+            } else if (resolved.desktopInterrupted) {
+              await this.recordObserved(
+                entries.map((e) => e.topicKey),
+                chatInfo,
+                { desktopInterruptedAt: now }
+              )
+            } else if (resolved.target) {
+              const out = sanitizeOutbound(parsed.text)
+              const cleanHash = hash(out.ok ? out.text : parsed.text)
+              const targetTopic = this.s.topics[resolved.target.topicKey]
+              const alreadyDelivered =
+                targetTopic?.lastDeliveredTextHash === cleanHash ||
+                targetTopic?.deliveredHashes?.includes(cleanHash)
+              if (alreadyDelivered) {
+                await this.recordObserved(
+                  entries.map((e) => e.topicKey),
+                  chatInfo
+                )
+              } else if (!out.ok) {
+                await this.recordObserved([resolved.target.topicKey], chatInfo, {
+                  skipHash: cleanHash
+                })
+              } else {
+                await this.deliverAsyncReply(resolved.target.topicKey, out.text, chatInfo, now).catch(
+                  (e) => {
+                    this.chatPending.add(chatId)
+                    return this.issue('', e, false, {
+                      input: this.syntheticInput(resolved.target!.t, now),
+                      topic: resolved.target!.t
+                    })
+                  }
+                )
+              }
+            }
+          } finally {
+            this.watchingChats.delete(chatId)
+          }
+        }
       }
     } finally {
       this.watching = false

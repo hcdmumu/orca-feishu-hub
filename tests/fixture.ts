@@ -29,6 +29,8 @@ export function config() {
     dm: true,
     dmSessionMode: 'reuse',
     groupAt: true,
+    groupReplyMode: 'thread',
+    groupReplyModeOverrides: {},
     groups: [],
     members: [],
     memberAccessMode: 'owner_only',
@@ -101,7 +103,10 @@ export class Bot implements BotPort {
   async anchors(bot: string, chat: string) {
     return [{ anchor: 'demo', preview: '每周按自然周统计，以周一为起点。', date: '2026-12-01' }]
   }
-  async verify(bot: string, chat: string) {}
+  async verify(bot: string, chat: string, _opts?: { targetKind?: 'bot' | 'session' }) {}
+  async verifySession(chat: string) {
+    return { id: chat, state: 'idle' }
+  }
   async verifyBranch(bot: string, source: string, anchor: string, child: string) {
     if (source !== 'base' || !['a', 'b'].includes(child)) throw Error('fixture mismatch')
     return { entries: 2, matched: true }
@@ -137,8 +142,21 @@ export class Bot implements BotPort {
 }
 export class IO implements Transport {
   reads: string[] = []
-  sends: { m: Incoming; body: Card | string | Attachment; key: string; id: string; thread?: string }[] = []
-  chatSends: { chatId: string; body: Card | string | Attachment; key: string; id: string }[] = []
+  sends: {
+    m: Incoming
+    body: Card | string | Attachment
+    key: string
+    id: string
+    thread?: string
+    replyInThread?: boolean
+  }[] = []
+  chatSends: {
+    chatId: string
+    body: Card | string | Attachment
+    key: string
+    id: string
+    mentions?: { openId: string; name?: string }[]
+  }[] = []
   directSends: { openId: string; body: Card | string | Attachment; key: string; id: string; room: string }[] = []
   edits: { id: string; body: Card }[] = []
   reactions: string[] = []
@@ -150,16 +168,27 @@ export class IO implements Transport {
   async react(m: Incoming, emoji: string) {
     this.reactions.push(emoji)
   }
-  async reply(m: Incoming, body: Card | string | Attachment, key: string) {
+  async reply(
+    m: Incoming,
+    body: Card | string | Attachment,
+    key: string,
+    opts?: { replyInThread?: boolean }
+  ) {
     const id = uid()
+    const replyInThread = opts?.replyInThread !== false
     const parentThread = m.parent ? this.sends.find((x) => x.id === m.parent)?.thread : undefined
-    const thread = m.thread || parentThread || 'th-' + (m.root || m.id)
-    this.sends.push({ m, body, key, id, thread })
+    const thread = replyInThread ? m.thread || parentThread || 'th-' + (m.root || m.id) : undefined
+    this.sends.push({ m, body, key, id, thread, replyInThread })
     return { id, thread }
   }
-  async sendMessage(chatId: string, body: Card | string | Attachment, key: string) {
+  async sendMessage(
+    chatId: string,
+    body: Card | string | Attachment,
+    key: string,
+    opts?: { mentions?: { openId: string; name?: string }[] }
+  ) {
     const id = uid()
-    this.chatSends.push({ chatId, body, key, id })
+    this.chatSends.push({ chatId, body, key, id, ...(opts?.mentions ? { mentions: opts.mentions } : {}) })
     return { id, room: chatId }
   }
   async sendDirect(openId: string, body: Card | string | Attachment, key: string) {

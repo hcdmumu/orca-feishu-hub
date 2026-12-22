@@ -4,21 +4,34 @@ import { NativeBots } from './orca'
 import { Engine, formatAutoWatchLog } from './engine'
 import { Store, Serial, credentialKey, selectionKey } from './store'
 import { Accounts, emptyApp, reserved } from './accounts'
-import { click, message, connect, dispatcher, Feishu, FeishuApiError, register } from './feishu'
+import { click, message, connect, dispatcher, Feishu, FeishuApiError, register, type OutboundMention } from './feishu'
+import {
+  IpcServer,
+  type IpcAppSummary,
+  type IpcHandler,
+  type IpcSnapshot,
+  type SendAndBindRequest,
+  type SendAndBindResult
+} from './ipc'
 import {
   diagnostic,
   log,
   hash,
   Issue,
+  normalize,
   normalizeScopeGroups,
+  ref,
   requireThat,
   reason,
+  sanitizeOutbound,
   scopeDiff,
   validate,
   uid,
+  type Feature,
   type State,
   type Named,
-  type Incoming
+  type Incoming,
+  type Topic
 } from './model'
 
 export type Auth = { url: string; expires: number; scopeGroups: string[] }
@@ -105,7 +118,7 @@ export function makePairingCode(): string {
   return 'ORCA-' + suffix
 }
 
-export class Controller {
+export class Controller implements IpcHandler {
   readonly accounts: Accounts
   private catalog = new Serial()
   private indicators = new Serial()
@@ -113,6 +126,7 @@ export class Controller {
   private entries = new Map<string, Robot>()
   private last = ''
   private bots: NativeBots
+  private ipc?: IpcServer
   constructor(
     private host: OrcaWorkerApi,
     bots: NativeBots | undefined = undefined,
@@ -124,6 +138,132 @@ export class Controller {
   ) {
     this.bots = bots || new NativeBots()
     this.accounts = new Accounts(host)
+  }
+  async startIpc(dirOverride?: string): Promise<boolean> {
+    if (!this.ipc) {
+      this.ipc = new IpcServer(this, dirOverride)
+    }
+    const ok = await this.ipc.start()
+    this.host.panels.post('update', {})
+    return ok
+  }
+  ipcStatus(): IpcSnapshot {
+    if (this.ipc) return this.ipc.snapshot()
+    return new IpcServer(this).snapshot()
+  }
+  ipcApps(): IpcAppSummary[] {
+    return [...this.entries.values()]
+      .filter((entry) => entry.s.identity.app)
+      .map((entry) => ({
+        key: entry.key,
+        appId: entry.s.identity.app,
+        name: entry.s.identity.name,
+        ...entry.summary(),
+        bots: entry.s.rules.features.map((f) => ({
+          key: f.key,
+          bot: f.bot,
+          name: f.name,
+          alias: f.alias,
+          enabled: f.enabled
+        }))
+      }))
+  }
+  async sendAndBind(req: SendAndBindRequest): Promise<SendAndBindResult> {
+    requireThat(!this.stopped, '插件正在关闭')
+    const chatId = String(req.chatId || '').trim()
+    requireThat(/^[\w-]+$/.test(chatId), '请提供有效的飞书群聊 ID（chatId）')
+    const rawSession = String(req.sessionId || '')
+      .trim()
+      .replace(/^orca_session_id:/i, '')
+    requireThat(/^[a-zA-Z0-9_-]+$/.test(rawSession), '请提供有效的 Orca Chat 会话 ID（sessionId）')
+    const rawText = String(req.text || '').trim()
+    requireThat(rawText.length > 0 && rawText.length <= 14000, '请提供非空消息正文（不超过 14000 字）')
+    const checked = sanitizeOutbound(rawText)
+    requireThat(
+      checked.ok,
+      '外发正文含受限内部标记（' + (checked.blocked || '未通过校验') + '），已阻止发送'
+    )
+    const mentions: OutboundMention[] = Array.isArray(req.mentions)
+      ? req.mentions
+          .filter(
+            (m): m is OutboundMention =>
+              !!m &&
+              typeof m.openId === 'string' &&
+              /^(?:all|[\w-]+)$/.test(m.openId.trim())
+          )
+          .slice(0, 20)
+          .map((m) => ({
+            openId: m.openId.trim(),
+            ...(typeof m.name === 'string' && m.name.trim() ? { name: m.name.trim() } : {})
+          }))
+      : []
+
+    if (typeof this.bots.verifySession === 'function') {
+      await this.bots.verifySession(rawSession)
+    }
+
+    const configured = [...this.entries.values()].filter((r) => Boolean(r.s.identity.app))
+    let targetRobot: Robot | undefined
+    let matchedFeature: Feature | undefined
+    const matchFeat = (r: Robot, query: string): Feature | undefined => {
+      const nq = normalize(query)
+      return r.s.rules.features.find(
+        (f) =>
+          f.key === query ||
+          f.bot === query ||
+          normalize(f.alias) === nq ||
+          normalize(f.name) === nq
+      )
+    }
+
+    if (req.app) {
+      const q = req.app.trim()
+      targetRobot = configured.find(
+        (r) =>
+          r.s.identity.app === q ||
+          r.key === q ||
+          normalize(r.s.identity.name) === normalize(q)
+      )
+      requireThat(targetRobot, '未找到指定的飞书机器人应用：' + q)
+      if (req.bot) {
+        matchedFeature = matchFeat(targetRobot, req.bot.trim())
+        requireThat(matchedFeature, '在该飞书应用下未找到匹配的 Orca Bot：' + req.bot.trim())
+      }
+    } else if (req.bot) {
+      const q = req.bot.trim()
+      const hits: { robot: Robot; feature: Feature }[] = []
+      for (const r of configured) {
+        const hit = matchFeat(r, q)
+        if (hit) hits.push({ robot: r, feature: hit })
+      }
+      requireThat(hits.length > 0, '未找到匹配的 Orca Bot：' + q)
+      requireThat(hits.length === 1, '多个飞书应用均包含该 Bot，请同时指定 app')
+      targetRobot = hits[0].robot
+      matchedFeature = hits[0].feature
+    } else {
+      const paired = configured.filter((r) => r.paired && r.hasTransport())
+      if (paired.length === 1) {
+        targetRobot = paired[0]
+      } else if (paired.length > 1) {
+        const roomMatches = paired.filter((r) => r.allowsOutboundRoom(chatId))
+        requireThat(
+          roomMatches.length === 1,
+          '已接入多个飞书机器人，请通过 app 或 bot 参数明确指定发送账号'
+        )
+        targetRobot = roomMatches[0]
+      } else {
+        requireThat(false, '当前没有已配对可用的飞书机器人')
+      }
+    }
+
+    return targetRobot.sendAndBind({
+      chatId,
+      text: checked.text,
+      sessionId: rawSession,
+      replyInThread: req.replyInThread === true,
+      mentions,
+      feature: matchedFeature
+    })
   }
   private make(key: string, s: State) {
     const entry = new Robot(this, key, s, this.host, this.bots, this.platform)
@@ -217,7 +357,8 @@ export class Controller {
             paired: false,
             status: '未接入',
             rules: emptyApp().rules,
-            revision: 0
+            revision: 0,
+            ipc: this.ipcStatus()
           }
     }
     if (action === 'addApp')
@@ -248,6 +389,7 @@ export class Controller {
   }
   async shutdown() {
     this.stopped = true
+    await this.ipc?.stop().catch(() => {})
     await Promise.allSettled([...this.entries.values()].map((e) => e.shutdown()))
     await this.indicators.run(async () => {})
   }
@@ -305,6 +447,114 @@ class Robot {
   }
   get paired() {
     return !!this.s.identity.owner && !!this.s.identity.tenant
+  }
+  hasTransport() {
+    return !!this.io && typeof this.io.sendMessage === 'function'
+  }
+  allowsOutboundRoom(chatId: string): boolean {
+    const feats = this.s.rules.features
+    if (!feats.length) return true
+    return feats.some((f) => f.enabled && f.groupAt && (!f.groups.length || f.groups.includes(chatId)))
+  }
+  async sendAndBind(params: {
+    chatId: string
+    text: string
+    sessionId: string
+    replyInThread: boolean
+    mentions: OutboundMention[]
+    feature?: Feature
+  }): Promise<SendAndBindResult> {
+    requireThat(!this.stopped, '插件正在关闭')
+    requireThat(this.paired, '飞书机器人尚未完成主人验证')
+    requireThat(this.io && typeof this.io.sendMessage === 'function', '飞书发送通道未初始化')
+
+    const { chatId, text, sessionId, replyInThread, mentions } = params
+    let feat = params.feature
+    if (!feat && this.s.rules.features.length > 0) {
+      const override = this.s.rules.overrides.find((o) => o.group === chatId)
+      const candidates = [
+        override?.defaultKey
+          ? this.s.rules.features.find((f) => f.key === override.defaultKey)
+          : undefined,
+        this.s.rules.fallback
+          ? this.s.rules.features.find((f) => f.key === this.s.rules.fallback)
+          : undefined,
+        ...this.s.rules.features.filter(
+          (f) => f.enabled && f.groupAt && (!f.groups.length || f.groups.includes(chatId))
+        )
+      ].filter((f): f is Feature => Boolean(f))
+      feat = candidates.find(
+        (f) => f.enabled && f.groupAt && (!f.groups.length || f.groups.includes(chatId))
+      )
+      if (!feat) {
+        const disabledOrDenied = candidates[0]
+        if (disabledOrDenied && !disabledOrDenied.enabled) {
+          throw new Issue(`指定的 Bot「${disabledOrDenied.name}」已暂停`)
+        }
+        if (disabledOrDenied && !disabledOrDenied.groupAt) {
+          throw new Issue(`Bot「${disabledOrDenied.name}」未开启群聊响应`)
+        }
+        throw new Issue('目标群不在允许的群白名单范围内')
+      }
+    } else if (feat) {
+      requireThat(feat.enabled, `指定的 Bot「${feat.name}」已暂停`)
+      requireThat(feat.groupAt, `Bot「${feat.name}」未开启群聊响应`)
+      requireThat(
+        !feat.groups.length || feat.groups.includes(chatId),
+        `目标群不在 Bot「${feat.name}」允许的群白名单范围内`
+      )
+    }
+
+    const reqKey = hash('ipc-send', this.s.identity.app, sessionId, chatId, uid()).slice(0, 32)
+    const delivery = await this.io.sendMessage(
+      chatId,
+      text,
+      reqKey,
+      mentions.length ? { mentions } : undefined
+    )
+    const now = Date.now()
+    const channel = { room: chatId, dm: false, actor: this.s.identity.owner }
+    const topicKey = ref(channel, delivery.id)
+    await this.db.edit((s) => {
+      const t: Topic = {
+        root: delivery.id,
+        key: feat?.key || '',
+        bot: '',
+        room: chatId,
+        thread: replyInThread ? delivery.thread : undefined,
+        dm: false,
+        person: s.identity.owner,
+        chat: sessionId,
+        strategy: 'new',
+        version: s.revision,
+        policyVersion: s.revision,
+        cursor: 0,
+        seen: [],
+        label: '本地会话 ' + (Object.keys(s.topics).length + 1),
+        replyInThread,
+        targetKind: 'session',
+        outboundBoundAt: now,
+        outboundApp: s.identity.app,
+        lastInputId: delivery.id,
+        lastActiveAt: now,
+        watchActive: false
+      }
+      s.topics[topicKey] = t
+      s.refs[ref(channel, delivery.id)] = topicKey
+      if (replyInThread && delivery.thread) {
+        s.refs[ref(channel, delivery.thread)] = topicKey
+      }
+      log(s, '本地会话主动外发并预绑定回流')
+    })
+    return {
+      ok: true,
+      messageId: delivery.id,
+      topicKey,
+      chatId,
+      sessionId,
+      replyInThread,
+      app: this.s.identity.app
+    }
   }
   summary() {
     return {
@@ -822,6 +1072,7 @@ class Robot {
       const groupIds = new Set([
         ...r.groups,
         ...r.features.flatMap((f) => f.groups),
+        ...r.features.flatMap((f) => Object.keys(f.groupReplyModeOverrides || {})),
         ...r.features.flatMap((f) => (f.autoWatch || []).flatMap((w) => w.chatIds)),
         ...r.overrides.map((o) => o.group)
       ])
@@ -929,6 +1180,7 @@ class Robot {
       const groupIds = new Set([
         ...s.rules.groups,
         ...s.rules.features.flatMap((f) => f.groups),
+        ...s.rules.features.flatMap((f) => Object.keys(f.groupReplyModeOverrides || {})),
         ...s.rules.features.flatMap((f) => (f.autoWatch || []).flatMap((w) => w.chatIds)),
         ...s.rules.overrides.map((o) => o.group)
       ])
@@ -969,6 +1221,7 @@ class Robot {
       checks: s.checks,
       logs: s.logs.map((x) => ({ ...x, note: diagnostic(x.note) })),
       diff: scopeDiff(s.grants, s.checks),
+      ipc: this.owner.ipcStatus(),
       auth: this.auth && this.auth.expires > Date.now() ? this.auth : null,
       jobs: Object.values(s.jobs)
         .slice(-60)
@@ -1209,6 +1462,7 @@ let worker: Controller | undefined
 export default async function activate(host: OrcaWorkerApi) {
   const instance = (worker = new Controller(host))
   await instance.init()
+  await instance.startIpc().catch(() => {})
   host.panels.handle('topics', async (input: any) => {
     try {
       return JSON.parse(

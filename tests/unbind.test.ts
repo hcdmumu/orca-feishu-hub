@@ -178,6 +178,8 @@ test('当存在多个本机不可用且开启的 Bot 时，可直接逐个移除
     dm: true,
     dmSessionMode: 'reuse',
     groupAt: true,
+    groupReplyMode: 'thread',
+    groupReplyModeOverrides: {},
     groups: [],
     members: [],
     memberAccessMode: 'owner_only',

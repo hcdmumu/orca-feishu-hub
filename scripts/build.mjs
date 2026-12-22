@@ -1,5 +1,13 @@
 import { build } from 'esbuild'
-import { readFileSync, writeFileSync, readdirSync, copyFileSync, existsSync } from 'node:fs'
+import {
+  readFileSync,
+  writeFileSync,
+  readdirSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  chmodSync
+} from 'node:fs'
 import { dirname } from 'node:path'
 import { isBuiltin } from 'node:module'
 const licenses = new Map()
@@ -67,6 +75,9 @@ for (const panel of [false, true]) {
 }
 for (const name of ['panel.css', 'panel.html', 'scopes.json'])
   copyFileSync('src/' + name, 'plugin/' + name)
+mkdirSync('plugin/bin', { recursive: true })
+copyFileSync('scripts/feishu-hub-send.mjs', 'plugin/bin/feishu-hub-send.mjs')
+chmodSync('plugin/bin/feishu-hub-send.mjs', 0o755)
 writeFileSync(
   'plugin/THIRD-PARTY-NOTICES.txt',
   [...licenses]

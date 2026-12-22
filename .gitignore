@@ -12,6 +12,7 @@ plugin/panel.css
 plugin/panel.html
 plugin/scopes.json
 plugin/THIRD-PARTY-NOTICES.txt
+plugin/bin/
 
 # Local secrets & environment files
 .env

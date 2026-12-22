@@ -5,9 +5,72 @@ import { mkdir, copyFile } from 'node:fs/promises'
 import { ready, stopUI } from './ui'
 
 const cli = process.env.ORCA_CLI_COMMAND || 'orca'
+const abCli = process.env.AGENT_BROWSER_COMMAND || 'agent-browser'
+const abSession = 'feishu-hub-ui-' + process.pid
+let driver: 'orca' | 'agent-browser' =
+  process.env.UI_CHECK_DRIVER === 'agent-browser' ? 'agent-browser' : 'orca'
 let page = ''
+let abOpen = false
+
+const runAb = async (...args: string[]) => {
+  const result = await promisify(execFile)(abCli, ['--session', abSession, ...args, '--json'], {
+    maxBuffer: 8e6,
+    timeout: 30000
+  })
+  const json = JSON.parse(result.stdout)
+  assert.equal(json.success, true, json.error || args.join(' '))
+  return json.data
+}
 
 const command = async (...args: string[]) => {
+  if (driver === 'agent-browser') {
+    const cmd = args[0]
+    if (cmd === 'eval') {
+      const expr = args[args.indexOf('--expression') + 1]
+      const res = await runAb('eval', '-b', Buffer.from(expr, 'utf8').toString('base64'))
+      return { result: res?.result }
+    }
+    if (cmd === 'select') {
+      const selector = args[args.indexOf('--selector') + 1]
+      const value = args[args.indexOf('--value') + 1]
+      return runAb('select', selector, value)
+    }
+    if (cmd === 'viewport') {
+      const width = args[args.indexOf('--width') + 1]
+      const height = args[args.indexOf('--height') + 1]
+      return runAb('set', 'viewport', width, height)
+    }
+    if (cmd === 'wait') {
+      const textIdx = args.indexOf('--text')
+      if (textIdx >= 0) return runAb('wait', '--text', args[textIdx + 1])
+      const selIdx = args.indexOf('--selector')
+      if (selIdx >= 0) return runAb('wait', args[selIdx + 1])
+      return runAb('wait', '300')
+    }
+    if (cmd === 'fill') {
+      const selector = args[args.indexOf('--selector') + 1]
+      const value = args[args.indexOf('--value') + 1]
+      return runAb('fill', selector, value)
+    }
+    if (cmd === 'goto') {
+      const targetUrl = args[args.indexOf('--url') + 1]
+      return runAb('open', targetUrl)
+    }
+    if (cmd === 'reload') {
+      return runAb('reload')
+    }
+    if (cmd === 'screenshot' || cmd === 'full-screenshot') {
+      const outPath = '/tmp/fh-ui-shot-' + process.pid + '-' + Date.now() + '.png'
+      const extra = cmd === 'full-screenshot' ? ['--full'] : []
+      await runAb('screenshot', outPath, ...extra)
+      return { path: outPath }
+    }
+    if (cmd === 'snapshot') {
+      const res = await runAb('snapshot', '-i')
+      return { snapshot: String(res?.snapshot || '') }
+    }
+    throw new Error('Unsupported agent-browser command: ' + args.join(' '))
+  }
   const result = await promisify(execFile)(cli, [...args, ...(page ? ['--page', page] : []), '--json'], {
     maxBuffer: 8e6,
     timeout: 30000
@@ -66,7 +129,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.13/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.14/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -99,10 +162,30 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.13', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.14', { recursive: true })
   const url = await ready
-  page = (await command('tab', 'create', '--url', url + '/')).browserPageId
-  assert(page)
+  if (driver === 'orca') {
+    page = (await command('tab', 'create', '--url', url + '/')).browserPageId
+    assert(page)
+    await wait('Feishu Hub')
+    try {
+      await command('screenshot')
+    } catch (probeErr: any) {
+      const msg = String(probeErr?.stdout || probeErr?.message || '')
+      if (/did not draw a frame/i.test(msg)) {
+        await command('tab', 'close').catch(() => {})
+        page = ''
+        driver = 'agent-browser'
+        console.log('INFO Orca tab offscreen (no compositor frame); falling back to headless agent-browser')
+      } else {
+        throw probeErr
+      }
+    }
+  }
+  if (driver === 'agent-browser') {
+    await runAb('open', url + '/')
+    abOpen = true
+  }
   await wait('Feishu Hub')
   await wait('通用路由与上下文')
 
@@ -130,11 +213,22 @@ try {
   await theme('light')
   await shot('04-main-1080-light', 'Feishu Hub')
 
-  // Expand bottom troubleshoot section
+  // Expand bottom troubleshoot section & verify read-only IPC bridge status row
   await size(582, 860)
   await theme('dark')
   await click('#troubleshoot summary')
-  await shot('05-troubleshoot-582-dark', '重置话题会话绑定')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#ipc-bridge-status")?.textContent?.includes("本地会话外发桥接：已就绪（Unix Socket）") && !!document.querySelector("#ipc-bridge-status .ipc-path")'
+    ),
+    true,
+    'Troubleshoot section must show read-only IPC bridge ready status and socket path'
+  )
+  await assertNotClipped('#ipc-bridge-status')
+  await shot('05-troubleshoot-582-dark', '本地会话外发桥接：已就绪（Unix Socket）')
+  await theme('light')
+  await shot('05b-troubleshoot-582-light', '重置话题会话绑定')
+  await theme('dark')
   await click('#troubleshoot summary')
 
   // Switch between robots & inline quick-toggle connection
@@ -201,6 +295,15 @@ try {
     '私聊会话模式 dropdown must default to reuse and expose exact 2 options'
   )
   await assertNotClipped('#dmSessionMode')
+  // Verify 群回复方式 dropdown defaults to thread, exposes exact 2 options, and 按群单独覆盖（可选） starts collapsed
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#groupReplyMode")?.value === "thread" && Array.from(document.querySelectorAll("#groupReplyMode option")).map(o => o.textContent.trim()).join("|") === "独立话题回复（默认）|直接引用回复（不开话题框）" && document.querySelector("#group-reply-overrides")?.open === false'
+    ),
+    true,
+    '群回复方式 dropdown must default to thread, expose exact 2 options, and keep per-group override fold collapsed by default'
+  )
+  await assertNotClipped('#groupReplyMode')
   // Verify 群内待确认卡片 has all 3 options
   assert.equal(
     await evaluate(
@@ -229,6 +332,19 @@ try {
   await assertNotClipped('.setting-sub .check-grid')
   await select('#dmSessionMode', 'topic')
   await assertNotClipped('#dmSessionMode')
+  // Test switching 群回复方式 -> quote and expanding 按群单独覆盖（可选） to set a per-group override
+  await select('#groupReplyMode', 'quote')
+  await assertNotClipped('#groupReplyMode')
+  await click('#group-reply-overrides summary')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#group-reply-overrides")?.open === true && document.querySelectorAll("[data-group-reply-override]").length >= 3 && Array.from(document.querySelectorAll("[data-group-reply-override=\\"ops-alert\\"] option")).map(o => o.textContent.trim()).join("|") === "跟随默认|独立话题|直接引用"'
+    ),
+    true,
+    'Per-group reply override fold must expand and offer 跟随默认 / 独立话题 / 直接引用'
+  )
+  await select('[data-group-reply-override="ops-alert"]', 'thread')
+  await assertNotClipped('#group-reply-overrides')
   await select('#groupConfirmMode', 'owner_dm')
   await size(582, 860)
   await theme('dark')
@@ -461,9 +577,11 @@ try {
   await command('reload')
   await wait('复用固定会话')
   await wait('私聊话题隔离')
+  await wait('群引用回复')
+  await wait('含按群回复覆盖')
   await wait('私发主人确认')
   await wait('免@监听 1 条')
-  console.log('PASS Bot 编辑页 3 种回复样式预览 + 允许人员范围/群内待确认卡片三选一 + 群消息监听复选框勾选保存与重载')
+  console.log('PASS Bot 编辑页 3 种回复样式预览 + 群回复方式与按群覆盖 + 允许人员范围/群内待确认卡片三选一 + 群消息监听复选框勾选保存与重载')
 
   // 3. Add Robot & Permission Checkboxes + Auth Link & QR Code
   await size(582, 860)
@@ -532,7 +650,7 @@ try {
   await shot('21-empty-582-dark', '添加飞书机器人')
   await theme('light')
   await shot('22-empty-582-light', '添加飞书机器人')
-  console.log('PASS 全部 29 张亮暗色多尺寸视觉验收截图完成')
+  console.log('PASS 全部 30 张亮暗色多尺寸视觉验收截图完成')
 } catch (err) {
   if (page) {
     console.error(
@@ -543,6 +661,7 @@ try {
   }
   throw err
 } finally {
-  if (page) await command('tab', 'close').catch(() => {})
+  if (page && driver === 'orca') await command('tab', 'close').catch(() => {})
+  if (abOpen) await runAb('close').catch(() => {})
   await stopUI()
 }
