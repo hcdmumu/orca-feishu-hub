@@ -11,7 +11,7 @@ import type {
   ReadHistoryResult
 } from './context-ipc'
 
-export const PLUGIN_VERSION = '2.6.0-rc.20'
+export const PLUGIN_VERSION = '2.6.0-rc.21'
 export const MAX_IPC_REQUEST_BYTES = 256 * 1024
 export const IPC_TIMEOUT_MS = 30_000
 

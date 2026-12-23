@@ -317,7 +317,14 @@ export type Job = {
   request?: string
   reply?: string
   progress?: string
-  stream?: { card: string; seq: number; hash?: string; closed?: boolean; failed?: boolean }
+  stream?: {
+    card: string
+    seq: number
+    hash?: string
+    closed?: boolean
+    failed?: boolean
+    prefix?: string
+  }
   pages?: number
   before?: { room?: number; thread?: number }
   noted?: boolean
@@ -359,6 +366,10 @@ export type Job = {
     threadId?: string
     ahead: number
     state: 'waiting' | 'transferred' | 'running' | 'replied' | 'closed'
+    patchedState?: 'waiting' | 'transferred' | 'running' | 'replied'
+    patchAttempts?: number
+    nextPatchAt?: number
+    questionPreview?: string
   }
 }
 export type Ticket = {

@@ -43,8 +43,8 @@ function makeAutoWatchRule(overrides: Partial<AutoWatchRule> = {}): AutoWatchRul
   }
 }
 
-test('1. rc.20 版本与配置面板/旧数据平滑迁移契约 + autoWatch 绝对隔离（不混入群共享或功能级固定会话）', async () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.20')
+test('1. rc.20/rc.21 版本与配置面板/旧数据平滑迁移契约 + autoWatch 绝对隔离（不混入群共享或功能级固定会话）', async () => {
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.21')
 
   // Panel source contract: removed old 「新话题」 section & setPolicy, added 「会话与回复方式」 & #bindFixedSession
   const panelSrc = readFileSync('src/panel.ts', 'utf8')
@@ -643,9 +643,9 @@ test('5. 排队 >= 2 话题提示卡与收口 ② 闭环：触发阈值、点击
     assert.equal(qSend.replyInThread, true, '排队提示卡必须以 reply_in_thread=true 发在用户原消息上')
     assert.ok(qSend.thread)
     const qCardJson = JSON.stringify(qSend.body)
-    assert(qCardJson.includes('前方还有 2 条排队中'))
-    assert(qCardJson.includes('转独立话题立即处理'))
-    assert(qCardJson.includes('@云帆助手 /thread 问题'))
+    assert(qCardJson.includes('前方还有 2 条排队中，点开可转独立会话立即处理（或发 /thread 并行不排队）'))
+    assert(qCardJson.includes('转独立会话立即处理'))
+    assert(qCardJson.includes('提示：下次可直接发 @云帆助手 /thread 问题，并行处理不排队'))
 
     // Unauthorized outsider clicks button -> warning toast, ZERO mutation!
     const qTicket = f.cards().find((c) => c.type === 'queue' && c.job === j3)!
@@ -681,7 +681,7 @@ test('5. 排队 >= 2 话题提示卡与收口 ② 闭环：触发阈值、点击
     const runningPatch = f.io.edits.find((e) => e.id === qSend.id)!
     assert.ok(runningPatch)
     assert(JSON.stringify(runningPatch.body).includes('已轮到处理中，完成后将回复到主群'))
-    assert(!JSON.stringify(runningPatch.body).includes('转独立话题立即处理'), '轮到处理时必须去掉转出按钮')
+    assert(!JSON.stringify(runningPatch.body).includes('转独立会话立即处理'), '轮到处理时必须去掉转出按钮')
 
     // Late click while Job 3 is ALREADY running -> MUST NOT duplicate or transfer!
     const lateClick: Click = {
@@ -694,19 +694,28 @@ test('5. 排队 >= 2 话题提示卡与收口 ② 闭环：触发阈值、点击
     assert(typeof lateRes === 'object' && lateRes.toast?.includes('已开始处理'))
     assert.equal(f.bot.calls.length, 3, '晚点点击绝不重复发起 Bot 调用')
 
-    // Job 3 finishes -> final answer goes to MAIN GROUP (direct quote, replyInThread=false)
+    // Job 3 finishes -> final answer goes to MAIN GROUP via sendMessage (since om_q3 already opened a queue thread)
     // AND thread queue card is patched in place to 「✓ 已在主群回复」!
     answers.set(j3, '第3条主群终答')
     await f.ticks(1)
     assert.equal(f.state().jobs[j3].stage, 'done')
     assert.equal(f.state().jobs[j3].queueCard?.state, 'replied')
-    const mainReply3 = f.io.sends.find((x) => x.m.id === 'om_q3' && x.body === '第3条主群终答')!
-    assert.ok(mainReply3, '收口 ② 终答必须发回主群直接引用原消息')
-    assert.equal(mainReply3.replyInThread, false)
+    const mainReply3 = f.io.chatSends.find(
+      (x) => x.chatId === 'room-q' && typeof x.body === 'string' && x.body.includes('第3条主群终答')
+    )!
+    assert.ok(mainReply3, '收口 ② 终答必须通过 sendMessage 发回主群消息流，避免被飞书强制塞进排队卡 Thread')
+    assert.equal(mainReply3.mentions?.[0]?.openId, 'colleague')
+    assert(String(mainReply3.body).includes('> 原问题：第3条提问'))
+    assert.equal(
+      f.io.sends.some((x) => x.m.id === 'om_q3' && typeof x.body === 'string' && x.body.includes('第3条主群终答')),
+      false,
+      '绝不得对已开话题的排队根消息调 reply，避免终答掉进 Thread'
+    )
 
     const finalPatch = f.io.edits.filter((e) => e.id === qSend.id).at(-1)!
     assert(JSON.stringify(finalPatch.body).includes('✓ 已在主群回复'))
-    assert(!JSON.stringify(finalPatch.body).includes('转独立话题立即处理'))
+    assert.equal(finalPatch.body.config.summary.content, '✓ 已在主群回复')
+    assert(!JSON.stringify(finalPatch.body).includes('转独立会话立即处理'))
 
     // Accidental follow-up inside that 「✓ 已在主群回复」 thread -> safely routed to shared slot!
     const sharedChatId = f.state().topics[f.state().jobs[j1].topic].chat!
@@ -728,7 +737,7 @@ test('5. 排队 >= 2 话题提示卡与收口 ② 闭环：触发阈值、点击
     assert.equal(f.bot.calls.at(-1)?.chat, sharedChatId, '意外追问应安全路由到原主线共享会话')
   }
 
-  // 5b. Click 「转独立话题立即处理」 in 流式卡片 mode (with 绑定固定会话 ON!) -> atomic detach + in-place card transform + parallel execution!
+  // 5b. Click 「转独立会话立即处理」 in 流式卡片 mode (with 绑定固定会话 ON!) -> atomic detach + in-place card transform + parallel execution!
   {
     const s = config()
     s.identity.name = '云帆助手'
@@ -758,7 +767,7 @@ test('5. 排队 >= 2 话题提示卡与收口 ② 闭环：触发阈值、点击
     assert.ok(qTicket.card, '开启绑定固定会话时排队 >= 2 也必须触发排队提示卡')
     const qThreadId = f.state().jobs[j3].queueCard!.threadId!
 
-    // Requester clicks 「转独立话题立即处理」
+    // Requester clicks 「转独立会话立即处理」
     const res = await f.engine.submitDetailed({
       app: 'demo',
       tenant: 'tenant',
@@ -807,7 +816,7 @@ test('5. 排队 >= 2 话题提示卡与收口 ② 闭环：触发阈值、点击
     assert.equal(f.bot.calls.at(-1)?.chat, indepChat)
   }
 
-  // 5c. Click 「转独立话题立即处理」 in 简洁文本 mode -> patches card to ✓ 已转入独立话题并行处理, sends plain text answer in thread!
+  // 5c. Click 「转独立会话立即处理」 in 简洁文本 mode -> patches card to ✓ 已转入独立会话并行处理, sends plain text answer in thread!
   {
     const s = config()
     s.rules.features[0].mode = '简洁文本'
@@ -825,7 +834,7 @@ test('5. 排队 >= 2 话题提示卡与收口 ② 闭环：触发阈值、点击
     assert.ok(qTicket.card)
     const qSend = f.io.sends.find((x) => x.id === qTicket.card)!
     assert.equal(qSend.replyInThread, true)
-    assert(JSON.stringify(qSend.body).includes('下次可直接发 /thread 问题'))
+    assert(JSON.stringify(qSend.body).includes('提示：下次可直接发 /thread 问题，并行处理不排队'))
 
     await f.engine.submitDetailed({
       app: 'demo',
@@ -841,7 +850,7 @@ test('5. 排队 >= 2 话题提示卡与收口 ② 闭环：触发阈值、点击
       form: {}
     })
     assert(
-      f.io.edits.some((e) => e.id === qTicket.card && JSON.stringify(e.body).includes('✓ 已转入独立话题并行处理'))
+      f.io.edits.some((e) => e.id === qTicket.card && JSON.stringify(e.body).includes('✓ 已转入独立会话并行处理'))
     )
     answers.set(j3, '私聊转出独立话题的纯文本答复')
     await f.ticks(3)

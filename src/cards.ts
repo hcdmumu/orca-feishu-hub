@@ -94,6 +94,8 @@ const action = (
 export function summaryFromMarkdown(text: string, maxLen = 72): string {
   const cleaned = String(text || '')
     .replace(/\r\n?/g, '\n')
+    .replace(/<at\s+[^>]*>([^<]*)<\/at>/gi, '$1')
+    .replace(/<\/?font(?:\s+[^>]*)?>/gi, '')
     .replace(/```[^\n]*\n?/g, ' ')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
@@ -376,10 +378,11 @@ export function overflowPreviewCard(
   j: Job,
   status: string,
   answer: string,
-  fileName = 'reply.md'
+  fileName = 'reply.md',
+  opts?: { prefix?: string }
 ): Card {
   const previewMd = buildOverflowPreviewMarkdown(answer, fileName)
-  const card = statusCard(f, t, j, status, previewMd)
+  const card = statusCard(f, t, j, status, previewMd, opts)
   card.config.summary.content = summaryFromMarkdown(answer, 72) || `完整报告见附件 ${fileName}`
   return card
 }
@@ -387,19 +390,21 @@ export function overflowPreviewCard(
 export function queueNoticeCard(c: Ticket, dm: boolean): Card {
   const ahead = Math.max(1, c.ahead ?? 2)
   const botName = (c.botName || '机器人').trim()
-  const tip = dm ? '下次可直接发 /thread 问题' : `下次可直接发 @${botName} /thread 问题`
+  const tip = dm
+    ? '提示：下次可直接发 /thread 问题，并行处理不排队'
+    : `提示：下次可直接发 @${botName} /thread 问题，并行处理不排队`
   return frame(
     '排队等待中',
     [
-      md(`前方还有 ${ahead} 条排队中，可继续等待或立即转出并行处理。`),
-      action('转独立话题立即处理', c.token, undefined, 'primary', {
+      md(`前方还有 ${ahead} 条排队中，可继续等待或立即转独立会话并行处理。`),
+      action('转独立会话立即处理', c.token, undefined, 'primary', {
         action: 'transfer_thread',
         ...(c.nonce ? { nonce: c.nonce } : {})
       }),
       md(`<font color='grey'>${tip}</font>`)
     ],
     'blue',
-    `前方还有 ${ahead} 条排队中`
+    `前方还有 ${ahead} 条排队中，点开可转独立会话立即处理（或发 /thread 并行不排队）`
   )
 }
 
@@ -408,11 +413,19 @@ export function queueStatusCard(text: string, tone: 'blue' | 'green' | 'grey' = 
   return frame(title, [md(text)], tone, text)
 }
 
-export function statusCard(f: Feature, _t: Topic, j: Job, status: string, answer?: string) {
+export function statusCard(
+  f: Feature,
+  _t: Topic,
+  j: Job,
+  status: string,
+  answer?: string,
+  opts?: { prefix?: string }
+) {
   const title = [f.name, status].filter(Boolean).join(' · ')
   const elapsed = Math.max(0, Math.floor((Date.now() - j.start) / 1000))
   const summaryText = answer ? summaryFromMarkdown(answer, 72) : status
   const tone = status === '暂时无法处理' ? 'red' : answer ? 'green' : 'blue'
+  const bodyText = (opts?.prefix || '') + (answer || status)
   if (effectiveReplyMode(f) === '分步折叠') {
     const facts = [
       '耗时 ' + elapsed + ' 秒 · 补充资料 ' + (j.sourceCount ?? 0) + ' 条' + (j.partial ? ' · ' + j.partial : ''),
@@ -420,10 +433,10 @@ export function statusCard(f: Feature, _t: Topic, j: Job, status: string, answer
     ].join('\n')
     return frame(
       title,
-      [md(answer || status), collapsiblePanel('**查看处理记录**', [md(facts)], false)],
+      [md(bodyText), collapsiblePanel('**查看处理记录**', [md(facts)], false)],
       tone,
       summaryText
     )
   }
-  return frame(title, [md(answer || status)], tone, summaryText)
+  return frame(title, [md(bodyText)], tone, summaryText)
 }

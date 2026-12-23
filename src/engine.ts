@@ -56,7 +56,7 @@ import {
   type Msg,
   type Named
 } from './model'
-import { Store } from './store'
+import { Serial, Store } from './store'
 import { ATTACHMENT_TTL_MS, buildBridgeRules, clean, context, fileType } from './context'
 import {
   extractTaskSummary,
@@ -73,7 +73,14 @@ import {
   type BotPort,
   type ChatEntry
 } from './orca'
-import { FeishuApiError, type Attachment, type ClickOutcome, type Delivery, type Transport } from './feishu'
+import {
+  FeishuApiError,
+  type Attachment,
+  type ClickOutcome,
+  type Delivery,
+  type OutboundMention,
+  type Transport
+} from './feishu'
 import {
   buildOverflowPreviewMarkdown,
   cardByteLength,
@@ -337,6 +344,19 @@ export function resolveGroupReplyInThread(
 ): boolean {
   return effectiveGroupReplyMode(f, room) !== 'quote'
 }
+function buildQuestionPreview(m: Incoming): string | undefined {
+  const raw = String(m.text || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!raw) return m.files.length ? '[附件/图片]' : undefined
+  const out = sanitizeOutbound(raw)
+  if (!out.ok) return undefined
+  const chars = Array.from(out.text)
+  const clipped = chars.length > 60 ? chars.slice(0, 59).join('').trimEnd() + '…' : out.text
+  return clipped || undefined
+}
+
 const cards = (s: State, j: Job) => Object.values(s.cards).filter((c) => c.job === j.id)
 function claim(
   s: State,
@@ -517,7 +537,13 @@ function claim(
     qt.nonce = uid()
     qt.ahead = ahead
     qt.botName = s.identity.name || f.name
-    j.queueCard = { token: qToken, ahead, state: 'waiting' }
+    const questionPreview = buildQuestionPreview(m)
+    j.queueCard = {
+      token: qToken,
+      ahead,
+      state: 'waiting',
+      ...(questionPreview ? { questionPreview } : {})
+    }
     return { id, queueTicket: qToken }
   }
   return { id }
@@ -643,6 +669,7 @@ const finish = (j: Job, now = Date.now()) => {
   delete j.activityAt
   delete j.saidHash
   delete j.groupDelivered
+  if (j.queueCard?.questionPreview) delete j.queueCard.questionPreview
 }
 const mask = (id: string) => hash(id).slice(0, 6)
 const ANSWER_SUMMARY_MAX_CHARS = 400
@@ -689,6 +716,7 @@ export class Engine {
   private polledMessageIds = new Map<string, number>()
   private denyNoticeUntil = new Map<string, number>()
   private ambientBuffer = new AmbientBuffer()
+  private queueCardPatchLocks = new Map<string, Serial>()
   constructor(
     readonly db: Store,
     readonly bot: BotPort,
@@ -761,6 +789,7 @@ export class Engine {
     this.autoWatchPollRooms.clear()
     this.polledMessageIds.clear()
     this.ambientBuffer.clear()
+    this.queueCardPatchLocks.clear()
   }
   private resolveTopicFeature(t: Topic | undefined): Feature | undefined {
     if (!t) return undefined
@@ -867,11 +896,62 @@ export class Engine {
     }
     return true
   }
+  private shouldSendMainGroupDirect(
+    m: Incoming,
+    t?: Topic,
+    f?: Feature,
+    job?: Job
+  ): boolean {
+    if (m.dm) return false
+    if (typeof this.io.sendMessage !== 'function') return false
+    if (this.effectiveReplyInThread(m, t, f)) return false
+    const hasQueueThread = (j?: Job) => {
+      const qc = j?.queueCard
+      if (!qc || qc.state === 'transferred' || qc.state === 'closed') return false
+      // Once a queue card is sent (or in-flight) with reply_in_thread=true on m.id, Feishu
+      // promotes m.id into a thread root and ignores reply_in_thread=false on /reply.
+      // Only skip sendMessage if cardId was already saved without threadId (legacy 230072 group).
+      return !qc.cardId || Boolean(qc.threadId)
+    }
+    if (job?.queueCard) return hasQueueThread(job)
+    if (m.id) {
+      return Object.values(this.s.jobs).some(
+        (x) => x.input.id === m.id && x.input.room === m.room && hasQueueThread(x)
+      )
+    }
+    return false
+  }
+  private async buildMainGroupQuoteHeader(
+    m: Incoming,
+    job?: Job
+  ): Promise<{ mentions: OutboundMention[]; cardPrefix: string; textPrefix: string }> {
+    const validOpenId = Boolean(m.actor && /^[\w-]+$/.test(m.actor))
+    const senderName = validOpenId ? await this.resolveSenderName(m).catch(() => '') : ''
+    const cleanName =
+      senderName && senderName !== '飞书成员' && senderName !== '本人' ? senderName : ''
+    const mentions: OutboundMention[] = validOpenId
+      ? [{ openId: m.actor, ...(cleanName ? { name: cleanName } : {}) }]
+      : []
+    const preview = job?.queueCard?.questionPreview || buildQuestionPreview(m)
+    const quoteLine = preview ? `> 原问题：${preview}` : ''
+    const cardHeaderParts = [validOpenId ? `<at id="${m.actor}"></at>` : '', quoteLine].filter(
+      Boolean
+    )
+    const cardPrefix = cardHeaderParts.length ? cardHeaderParts.join('\n') + '\n\n' : ''
+    const textPrefix = quoteLine ? quoteLine + '\n\n' : ''
+    return { mentions, cardPrefix, textPrefix }
+  }
   private async sendOutbound(
     m: Incoming,
     body: Card | string | Attachment,
     key: string,
-    ctx?: { topic?: Topic; feature?: Feature; choices?: readonly string[] }
+    ctx?: {
+      topic?: Topic
+      feature?: Feature
+      choices?: readonly string[]
+      job?: Job
+      mentions?: OutboundMention[]
+    }
   ): Promise<Delivery> {
     if (
       this.shouldSendDmDirect(m, ctx?.topic, ctx?.feature, ctx?.choices) &&
@@ -880,6 +960,14 @@ export class Engine {
       return this.io.sendMessage(m.room, body, key)
     }
     const feat = ctx?.feature || this.resolveHintFeature(m, ctx?.choices)
+    if (this.shouldSendMainGroupDirect(m, ctx?.topic, feat, ctx?.job)) {
+      return this.io.sendMessage!(
+        m.room,
+        body,
+        key,
+        ctx?.mentions?.length ? { mentions: ctx.mentions } : undefined
+      )
+    }
     const replyInThread = this.effectiveReplyInThread(m, ctx?.topic, feat)
     return this.io.reply(m, body, key, { replyInThread })
   }
@@ -1029,6 +1117,7 @@ export class Engine {
     }
     const f = t ? this.resolveTopicFeature(t) : this.resolveHintFeature(m, c.choices)
     const directDm = this.shouldSendDmDirect(m, t, f, c.choices)
+    const directMainGroup = !directDm && this.shouldSendMainGroupDirect(m, t, f, j)
     const replyInThread = this.effectiveReplyInThread(m, t, f)
     const cardTitle = directDm
       ? '等待确认'
@@ -1038,7 +1127,7 @@ export class Engine {
     const card = ticketCard(c, cardTitle, labels, { replyInThread })
     let d: Delivery
     try {
-      d = await this.sendOutbound(m, card, token, { topic: t, feature: f, choices: c.choices })
+      d = await this.sendOutbound(m, card, token, { topic: t, feature: f, choices: c.choices, job: j })
     } catch (e) {
       if (c.type === 'ask') {
         const msg = 'Needs you 交互卡片发送失败：' + reason(e)
@@ -1052,9 +1141,105 @@ export class Engine {
     }
     await this.db.edit((s) => {
       s.cards[token].card = d.id
-      if (!directDm && replyInThread && d.thread) s.jobs[j.id].input.thread ||= d.thread
+      if (!directDm && !directMainGroup && replyInThread && d.thread) s.jobs[j.id].input.thread ||= d.thread
       alias(s, s.jobs[j.id], d)
     })
+  }
+  private resolveQueueCardTarget(
+    j: Job
+  ): { targetState: 'running' | 'replied' | 'transferred'; card: Card } | undefined {
+    const qc = j.queueCard
+    if (!qc || qc.state === 'closed') return undefined
+    const cardId = qc.cardId || this.s.cards[qc.token]?.card
+    if (qc.state === 'transferred') {
+      if (j.progress && cardId && j.progress === cardId) return undefined
+      return {
+        targetState: 'transferred',
+        card: queueStatusCard('✓ 已转入独立会话并行处理', 'green')
+      }
+    }
+    if (j.stage === 'done' || qc.state === 'replied') {
+      return {
+        targetState: 'replied',
+        card: queueStatusCard(j.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复', 'green')
+      }
+    }
+    if (j.stage !== 'queued' || qc.state === 'running') {
+      return {
+        targetState: 'running',
+        card: queueStatusCard(
+          j.input.dm ? '已轮到处理中，完成后将回复到主对话…' : '已轮到处理中，完成后将回复到主群…',
+          'blue'
+        )
+      }
+    }
+    return undefined
+  }
+  private async syncQueueCard(jobId: string) {
+    if (this.closing) return
+    let lock = this.queueCardPatchLocks.get(jobId)
+    if (!lock) {
+      lock = new Serial()
+      this.queueCardPatchLocks.set(jobId, lock)
+    }
+    try {
+      await lock.run(async () => {
+        if (this.closing) return
+        const j = this.s.jobs[jobId]
+        const qc = j?.queueCard
+        if (!j || !qc) return
+        const cardId = qc.cardId || this.s.cards[qc.token]?.card
+        if (!cardId) return
+        const resolved = this.resolveQueueCardTarget(j)
+        if (!resolved || qc.patchedState === resolved.targetState) return
+        try {
+          await this.io.patch(cardId, resolved.card)
+          await this.db
+            .edit((s) => {
+              const cur = s.jobs[jobId]?.queueCard
+              if (!cur) return
+              cur.patchedState = resolved.targetState
+              cur.patchAttempts = 0
+              delete cur.nextPatchAt
+              if (
+                resolved.targetState === 'replied' &&
+                (cur.state === 'waiting' || cur.state === 'running')
+              ) {
+                cur.state = 'replied'
+              }
+              if (s.cards[cur.token] && s.cards[cur.token].state === 'open') {
+                s.cards[cur.token].state = 'closed'
+              }
+            })
+            .catch(() => {})
+        } catch {
+          const now = this.clock()
+          await this.db
+            .edit((s) => {
+              const cur = s.jobs[jobId]?.queueCard
+              if (!cur) return
+              const attempts = (cur.patchAttempts || 0) + 1
+              cur.patchAttempts = attempts
+              cur.nextPatchAt = now + Math.min(30000, 2000 * 2 ** Math.min(attempts - 1, 4))
+              if (attempts === 1 || attempts === 8) {
+                log(s, '排队提示卡状态更新待重试')
+              }
+            })
+            .catch(() => {})
+        }
+      })
+    } finally {
+      const latest = this.s.jobs[jobId]
+      const qc = latest?.queueCard
+      const done =
+        !latest ||
+        ((latest.stage === 'done' || latest.stage === 'review') &&
+          (!qc ||
+            qc.state === 'closed' ||
+            qc.patchedState === 'replied' ||
+            qc.patchedState === 'transferred'))
+      if (done) this.queueCardPatchLocks.delete(jobId)
+    }
   }
   private async sendQueueCard(token: string) {
     const c = this.s.cards[token]
@@ -1086,19 +1271,23 @@ export class Engine {
         .catch(() => {})
       return
     }
-    const postState: 'waiting' | 'running' | 'replied' | 'transferred' = await this.db.edit((s) => {
-      let nextState: 'waiting' | 'running' | 'replied' | 'transferred' = 'waiting'
+    await this.db.edit((s) => {
       const cardRec = s.cards[token]
       const jobRec = s.jobs[j.id]
       if (cardRec) cardRec.card = d.id
       if (jobRec?.queueCard) {
         jobRec.queueCard.cardId = d.id
         if (d.thread) jobRec.queueCard.threadId = d.thread
-        nextState = jobRec.queueCard.state as any
+        jobRec.queueCard.patchedState ||= 'waiting'
+        if (jobRec.stage === 'done' && jobRec.queueCard.state !== 'transferred') {
+          jobRec.queueCard.state = 'replied'
+          if (cardRec && cardRec.state === 'open') cardRec.state = 'closed'
+        } else if (jobRec.stage !== 'queued' && jobRec.queueCard.state === 'waiting') {
+          jobRec.queueCard.state = 'running'
+          if (cardRec && cardRec.state === 'open') cardRec.state = 'closed'
+        }
       }
-      if (jobRec && jobRec.stage === 'done') nextState = 'replied'
-      else if (jobRec && jobRec.stage !== 'queued' && nextState === 'waiting') nextState = 'running'
-      if (nextState !== 'transferred') {
+      if (jobRec?.queueCard?.state !== 'transferred') {
         s.queueFallbackThreads ||= {}
         const fb = {
           topicKey: j.topic,
@@ -1114,43 +1303,27 @@ export class Engine {
           for (const k of keys.slice(0, keys.length - 300)) delete s.queueFallbackThreads[k]
         }
       }
-      return nextState
     })
-    if (postState === 'replied') {
-      await this.io
-        .patch(d.id, queueStatusCard(j.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复', 'green'))
-        .catch(() => {})
-    } else if (postState === 'running') {
-      await this.io
-        .patch(
-          d.id,
-          queueStatusCard(
-            j.input.dm ? '已轮到处理中，完成后将回复到主对话…' : '已轮到处理中，完成后将回复到主群…',
-            'blue'
-          )
-        )
-        .catch(() => {})
-    }
+    await this.syncQueueCard(j.id)
   }
-  private async finalizeQueueCard(jobId: string, text: string) {
+  private async finalizeQueueCard(jobId: string) {
     const j = this.s.jobs[jobId]
     const qc = j?.queueCard
-    if (!qc || (qc.state !== 'running' && qc.state !== 'waiting')) return
-    const cardId = qc.cardId || this.s.cards[qc.token]?.card
+    if (!qc || qc.state === 'transferred' || qc.state === 'closed') return
     await this.db
       .edit((s) => {
         const cur = s.jobs[jobId]
-        if (cur?.queueCard && (cur.queueCard.state === 'running' || cur.queueCard.state === 'waiting')) {
+        if (cur?.queueCard && cur.queueCard.state !== 'transferred' && cur.queueCard.state !== 'closed') {
           cur.queueCard.state = 'replied'
+          cur.queueCard.patchAttempts = 0
+          delete cur.queueCard.nextPatchAt
         }
         if (s.cards[qc.token] && s.cards[qc.token].state === 'open') {
           s.cards[qc.token].state = 'closed'
         }
       })
       .catch(() => {})
-    if (cardId && !this.closing) {
-      await this.io.patch(cardId, queueStatusCard(text, 'green')).catch(() => {})
-    }
+    await this.syncQueueCard(jobId)
   }
   async receive(m: Incoming) {
     const now = this.clock()
@@ -2036,7 +2209,7 @@ export class Engine {
           const alreadyTransferred = j.queueCard?.state === 'transferred'
           const alreadyDone = j.stage === 'done'
           const text = alreadyTransferred
-            ? '✓ 已转入独立话题并行处理'
+            ? '✓ 已转入独立会话并行处理'
             : alreadyDone
               ? j.input.dm
                 ? '✓ 已在主对话回复'
@@ -2094,6 +2267,7 @@ export class Engine {
         j.queueCard!.state = 'transferred'
         if (effectiveReplyMode(f) !== '简洁文本' && cardId) {
           j.progress = cardId
+          j.queueCard!.patchedState = 'transferred'
         }
         k.state = 'accepted'
         k.actor = x.actor
@@ -2109,13 +2283,14 @@ export class Engine {
       })
       if (outcome.action === 'transferred') {
         if (outcome.cardId) {
-          const patchCard =
-            outcome.replyMode === '简洁文本'
-              ? queueStatusCard('✓ 已转入独立话题并行处理', 'green')
-              : statusCard(outcome.feature, outcome.topic, outcome.job, '正在思考…')
-          await this.io.patch(outcome.cardId, patchCard).catch(() => {})
+          if (outcome.replyMode === '简洁文本') {
+            await this.syncQueueCard(outcome.job.id)
+          } else {
+            const patchCard = statusCard(outcome.feature, outcome.topic, outcome.job, '正在思考…')
+            await this.io.patch(outcome.cardId, patchCard).catch(() => {})
+          }
         }
-        return { ok: true, type: 'info', toast: '已转入独立话题并行处理' }
+        return { ok: true, type: 'info', toast: '已转入独立会话并行处理' }
       }
       if (outcome.action === 'late') {
         if (outcome.cardId && !outcome.skipPatch) {
@@ -2270,8 +2445,21 @@ export class Engine {
       topics = new Set<string>(),
       chats = new Set<string>(),
       slots = new Set<string>(),
-      batch: Promise<void>[] = []
+      batch: Promise<void>[] = [],
+      queueSyncs: Promise<void>[] = []
     for (const j of Object.values(this.s.jobs)) {
+      const qc = j.queueCard
+      if (qc && qc.state !== 'closed' && (qc.patchAttempts || 0) < 8) {
+        const cardId = qc.cardId || this.s.cards[qc.token]?.card
+        const resolved = cardId ? this.resolveQueueCardTarget(j) : undefined
+        if (
+          resolved &&
+          qc.patchedState !== resolved.targetState &&
+          (!qc.nextPatchAt || qc.nextPatchAt <= now)
+        ) {
+          queueSyncs.push(this.syncQueueCard(j.id))
+        }
+      }
       if (j.stage === 'done' || j.stage === 'review') continue
       const topicObj = this.s.topics[j.topic]
       const chat = topicObj?.chat
@@ -2298,7 +2486,7 @@ export class Engine {
       batch.push(this.step(j.id).finally(() => this.running.delete(j.id)))
       if (batch.length >= 8) break
     }
-    await Promise.all(batch)
+    await Promise.all([...batch, ...queueSyncs])
   }
   async maintain() {
     const now = this.clock()
@@ -2499,9 +2687,6 @@ export class Engine {
       if (j.stage === 'queued' || j.stage === 'recovering') {
         if (j.stage === 'queued') {
           const activateQueueCard = j.queueCard?.state === 'waiting'
-          const qCardId = activateQueueCard
-            ? j.queueCard!.cardId || this.s.cards[j.queueCard!.token]?.card
-            : undefined
           const needsTopicActivate =
             t.lastInputId !== j.input.id ||
             t.person !== j.input.actor ||
@@ -2531,18 +2716,8 @@ export class Engine {
             j = this.s.jobs[id]
             t = this.s.topics[j.topic]
           }
-          if (activateQueueCard && qCardId && !this.closing) {
-            await this.io
-              .patch(
-                qCardId,
-                queueStatusCard(
-                  j.input.dm
-                    ? '已轮到处理中，完成后将回复到主对话…'
-                    : '已轮到处理中，完成后将回复到主群…',
-                  'blue'
-                )
-              )
-              .catch(() => {})
+          if (activateQueueCard && !this.closing) {
+            await this.syncQueueCard(id)
           }
         }
         let prompt = j.replay?.text
@@ -3057,8 +3232,8 @@ export class Engine {
           .catch(() => {})
       }
       if (!retry && stage !== 'outbox') {
+        const cur = this.s.jobs[id] || j
         try {
-          const cur = this.s.jobs[id] || j
           const curTopic = this.s.topics[cur.topic] || t
           const f = this.assert(cur)
           const rawReason = e instanceof Issue ? e.message : '本机处理异常，请稍后重试'
@@ -3073,25 +3248,42 @@ export class Engine {
                   (c.state === 'locked' || c.state === 'accepted')
               )
           )
+          const directMainGroup =
+            !dmErrorOnly &&
+            !this.shouldSendDmDirect(cur.input, curTopic, f) &&
+            this.shouldSendMainGroupDirect(cur.input, curTopic, f, cur)
+          const errHeader = directMainGroup
+            ? await this.buildMainGroupQuoteHeader(cur.input, cur)
+            : undefined
+          const errCardPrefix = errHeader?.cardPrefix || ''
+          const errTextBody = (errHeader?.textPrefix || '') + errMsg
+          const errCardOpts = errCardPrefix ? { prefix: errCardPrefix } : undefined
           if (dmErrorOnly) {
             await this.deliverOwnerDmError({ f, t: curTopic, job: cur, errMsg })
           } else if (cur.progress && cur.stream && !cur.stream.failed && !cur.stream.closed) {
             const ok = await this.streamText(cur, errMsg, true)
             if (!ok) {
-              const d = await this.sendOutbound(cur.input, errMsg, sendingKey(cur, 'err'), {
+              const d = await this.sendOutbound(cur.input, errTextBody, sendingKey(cur, 'err'), {
                 topic: curTopic,
-                feature: f
+                feature: f,
+                job: cur,
+                mentions: errHeader?.mentions
               })
               await this.db.edit((s) => alias(s, cur, d))
             }
           } else if (cur.progress) {
             try {
-              await this.io.patch(cur.progress, statusCard(f, curTopic, cur, '暂时无法处理', errMsg))
+              await this.io.patch(
+                cur.progress,
+                statusCard(f, curTopic, cur, '暂时无法处理', errMsg, errCardOpts)
+              )
             } catch (patchErr) {
               if (patchErr instanceof Issue && patchErr.message.startsWith('飞书接口未通过')) {
-                const d = await this.sendOutbound(cur.input, errMsg, sendingKey(cur, 'err'), {
+                const d = await this.sendOutbound(cur.input, errTextBody, sendingKey(cur, 'err'), {
                   topic: curTopic,
-                  feature: f
+                  feature: f,
+                  job: cur,
+                  mentions: errHeader?.mentions
                 })
                 await this.db.edit((s) => alias(s, cur, d))
               }
@@ -3100,20 +3292,22 @@ export class Engine {
             const d = await this.sendOutbound(
               cur.input,
               effectiveReplyMode(f) === '简洁文本'
-                ? errMsg
-                : statusCard(f, curTopic, cur, '暂时无法处理', errMsg),
+                ? errTextBody
+                : statusCard(f, curTopic, cur, '暂时无法处理', errMsg, errCardOpts),
               sendingKey(cur, 'err'),
-              { topic: curTopic, feature: f }
+              {
+                topic: curTopic,
+                feature: f,
+                job: cur,
+                ...(effectiveReplyMode(f) === '简洁文本' ? { mentions: errHeader?.mentions } : {})
+              }
             )
             await this.db.edit((s) => alias(s, cur, d))
           }
-          if (cur.queueCard && (cur.queueCard.state === 'running' || cur.queueCard.state === 'waiting')) {
-            await this.finalizeQueueCard(
-              cur.id,
-              cur.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复'
-            )
-          }
         } catch {}
+        if (cur.queueCard && (cur.queueCard.state === 'running' || cur.queueCard.state === 'waiting')) {
+          await this.finalizeQueueCard(cur.id).catch(() => {})
+        }
       }
     }
   }
@@ -3252,7 +3446,17 @@ export class Engine {
       checkGuard,
       onStep
     } = params
-    const fullCard = statusCard(f, t, cardJob, cardStatus, answer)
+    const directMainGroup =
+      !this.shouldSendDmDirect(input, t, f) &&
+      this.shouldSendMainGroupDirect(input, t, f, cardJob)
+    const header = directMainGroup
+      ? await this.buildMainGroupQuoteHeader(input, cardJob)
+      : undefined
+    const cardPrefix = header?.cardPrefix || ''
+    const cardOpts = cardPrefix ? { prefix: cardPrefix } : undefined
+    const textPrefix = header?.textPrefix || ''
+    const textMentions = header?.mentions
+    const fullCard = statusCard(f, t, cardJob, cardStatus, answer, cardOpts)
     const cardBytes = cardByteLength(fullCard)
 
     // 1. Over 24 KB card payload -> upload full Markdown as reply.md + concise summary preview card + file message.
@@ -3267,8 +3471,17 @@ export class Engine {
         }
       }
       if (uploaded) {
-        const previewCard = overflowPreviewCard(f, t, cardJob, cardStatus, answer, 'reply.md')
+        const previewCard = overflowPreviewCard(
+          f,
+          t,
+          cardJob,
+          cardStatus,
+          answer,
+          'reply.md',
+          cardOpts
+        )
         const previewMd = buildOverflowPreviewMarkdown(answer, 'reply.md')
+        const previewText = textPrefix + previewMd
         if (!checkGuard()) return
         let previewDelivery: Delivery | undefined
         try {
@@ -3283,29 +3496,50 @@ export class Engine {
           } else if (allowProgressPatch && cardJob.progress) {
             await this.io.patch(cardJob.progress, previewCard)
           } else if (effectiveReplyMode(f) === '简洁文本') {
-            previewDelivery = await this.sendOutbound(input, previewMd, keyFor('overflow_preview'), {
-              topic: t,
-              feature: f
-            })
+            previewDelivery = await this.sendOutbound(
+              input,
+              previewText,
+              keyFor('overflow_preview'),
+              {
+                topic: t,
+                feature: f,
+                job: cardJob,
+                mentions: textMentions
+              }
+            )
           } else {
-            previewDelivery = await this.sendOutbound(input, previewCard, keyFor('overflow_preview'), {
-              topic: t,
-              feature: f
-            })
+            previewDelivery = await this.sendOutbound(
+              input,
+              previewCard,
+              keyFor('overflow_preview'),
+              {
+                topic: t,
+                feature: f,
+                job: cardJob
+              }
+            )
           }
         } catch (e) {
           if (!(e instanceof Issue) || !e.message.startsWith('飞书接口未通过')) throw e
           if (!checkGuard()) return
-          previewDelivery = await this.sendOutbound(input, previewMd, keyFor('overflow_preview'), {
-            topic: t,
-            feature: f
-          })
+          previewDelivery = await this.sendOutbound(
+            input,
+            previewText,
+            keyFor('overflow_preview'),
+            {
+              topic: t,
+              feature: f,
+              job: cardJob,
+              mentions: textMentions
+            }
+          )
         }
         await onStep(previewDelivery, 0, 2)
         if (!checkGuard()) return
         const fileDelivery = await this.sendOutbound(input, uploaded, keyFor('overflow_file'), {
           topic: t,
-          feature: f
+          feature: f,
+          job: cardJob
         })
         await onStep(fileDelivery, 1, 2)
         return
@@ -3331,7 +3565,12 @@ export class Engine {
         return
       }
       if (effectiveReplyMode(f) === '简洁文本') {
-        delivery = await this.sendOutbound(input, answer, keyFor('0'), { topic: t, feature: f })
+        delivery = await this.sendOutbound(input, textPrefix + answer, keyFor('0'), {
+          topic: t,
+          feature: f,
+          job: cardJob,
+          mentions: textMentions
+        })
         await onStep(delivery, 0, 1)
         return
       }
@@ -3339,7 +3578,11 @@ export class Engine {
         if (allowProgressPatch && cardJob.progress) {
           await this.io.patch(cardJob.progress, fullCard)
         } else {
-          delivery = await this.sendOutbound(input, fullCard, keyFor('0'), { topic: t, feature: f })
+          delivery = await this.sendOutbound(input, fullCard, keyFor('0'), {
+            topic: t,
+            feature: f,
+            job: cardJob
+          })
         }
         await onStep(delivery, 0, 1)
         return
@@ -3355,6 +3598,9 @@ export class Engine {
       if (!checkGuard()) return
       const text = parts[i]
       const key = keyFor(String(i))
+      const chunkTextPayload = i === 0 ? textPrefix + text : text
+      const chunkMentions = i === 0 ? textMentions : undefined
+      const chunkCardOpts = i === 0 ? cardOpts : undefined
       let delivery: Delivery | undefined
       try {
         if (
@@ -3368,14 +3614,28 @@ export class Engine {
         ) {
           // Confirmed stream carries chunk 0.
         } else if (effectiveReplyMode(f) === '简洁文本' || i > 0 || cardRejected) {
-          delivery = await this.sendOutbound(input, text, key, { topic: t, feature: f })
-        } else if (allowProgressPatch && cardJob.progress) {
-          await this.io.patch(cardJob.progress, statusCard(f, t, cardJob, cardStatus, text))
-        } else {
-          delivery = await this.sendOutbound(input, statusCard(f, t, cardJob, cardStatus, text), key, {
+          delivery = await this.sendOutbound(input, chunkTextPayload, key, {
             topic: t,
-            feature: f
+            feature: f,
+            job: cardJob,
+            mentions: chunkMentions
           })
+        } else if (allowProgressPatch && cardJob.progress) {
+          await this.io.patch(
+            cardJob.progress,
+            statusCard(f, t, cardJob, cardStatus, text, chunkCardOpts)
+          )
+        } else {
+          delivery = await this.sendOutbound(
+            input,
+            statusCard(f, t, cardJob, cardStatus, text, chunkCardOpts),
+            key,
+            {
+              topic: t,
+              feature: f,
+              job: cardJob
+            }
+          )
         }
       } catch (e) {
         if (
@@ -3387,7 +3647,12 @@ export class Engine {
           throw e
         if (!checkGuard()) return
         cardRejected = true
-        delivery = await this.sendOutbound(input, text, key, { topic: t, feature: f })
+        delivery = await this.sendOutbound(input, chunkTextPayload, key, {
+          topic: t,
+          feature: f,
+          job: cardJob,
+          mentions: chunkMentions
+        })
       }
       await onStep(delivery, i, parts.length)
     }
@@ -3536,15 +3801,16 @@ export class Engine {
       '流式正文含受限内部标记（' + (out.blocked || '未通过校验') + '），仅可在本机核对'
     )
     const cleanText = out.text
+    const renderedText = (stream.prefix || '') + cleanText
     try {
-      if (stream.hash !== hash(cleanText)) {
+      if (stream.hash !== hash(renderedText)) {
         this.assert(j)
         const seq = stream.seq + 1
-        await api.update(stream.card, seq, cleanText)
+        await api.update(stream.card, seq, renderedText)
         await this.db.edit((s) => {
           const x = s.jobs[j.id].stream!
           x.seq = seq
-          x.hash = hash(cleanText)
+          x.hash = hash(renderedText)
           s.checks.stream = Date.now()
         })
       }
@@ -3571,7 +3837,18 @@ export class Engine {
   private async progress(j: Job, t: Topic, status: string) {
     const f = this.assert(j)
     if (j.ownerDmOnly || effectiveReplyMode(f) === '简洁文本' || isLowNoiseAllowed(this.s, t)) return
-    const card = statusCard(f, t, j, status)
+    const directDm = this.shouldSendDmDirect(j.input, t, f)
+    const directMainGroup = !directDm && this.shouldSendMainGroupDirect(j.input, t, f, j)
+    const header = directMainGroup ? await this.buildMainGroupQuoteHeader(j.input, j) : undefined
+    const cardPrefix = header?.cardPrefix || ''
+    const card = statusCard(
+      f,
+      t,
+      j,
+      status,
+      undefined,
+      cardPrefix ? { prefix: cardPrefix } : undefined
+    )
     try {
       const kit = this.io.cardkit
       if (
@@ -3584,9 +3861,13 @@ export class Engine {
           let id = j.stream?.card
           if (!id) {
             try {
-              id = await kit.create(f.name, status)
+              id = await kit.create(f.name, cardPrefix + status)
               await this.db.edit((s) => {
-                s.jobs[j.id].stream = { card: id!, seq: 0 }
+                s.jobs[j.id].stream = {
+                  card: id!,
+                  seq: 0,
+                  ...(cardPrefix ? { prefix: cardPrefix } : {})
+                }
               })
             } catch {
               await this.issue('', new Issue('CardKit 暂不可用，使用普通卡片'), true, {
@@ -3598,13 +3879,12 @@ export class Engine {
           if (id) {
             this.assert(j)
             try {
-              const directDm = this.shouldSendDmDirect(j.input, t, f)
               const replyInThread = this.effectiveReplyInThread(j.input, t, f)
               const d = await kit.attach(
                 j.input,
                 id,
                 sendingKey(j, status),
-                directDm ? { direct: true } : { replyInThread }
+                directDm || directMainGroup ? { direct: true } : { replyInThread }
               )
               await this.db.edit((s) => {
                 alias(s, j, d)
@@ -3626,7 +3906,8 @@ export class Engine {
       else {
         const d = await this.sendOutbound(j.input, card, sendingKey(j, status), {
           topic: t,
-          feature: f
+          feature: f,
+          job: j
         })
         await this.db.edit((s) => {
           alias(s, j, d)
@@ -3842,7 +4123,7 @@ export class Engine {
           if (job.stage !== 'done') finish(job, now)
         }
       })
-      await this.finalizeQueueCard(j.id, j.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复')
+      await this.finalizeQueueCard(j.id)
       return
     }
 
@@ -3876,7 +4157,7 @@ export class Engine {
         finish(s.jobs[j.id], now)
         log(s, '低扰表情反馈：' + reactionEmoji)
       })
-      await this.finalizeQueueCard(j.id, j.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复')
+      await this.finalizeQueueCard(j.id)
       return
     }
 
@@ -3928,7 +4209,7 @@ export class Engine {
         })
       }
     })
-    await this.finalizeQueueCard(j.id, j.input.dm ? '✓ 已在主对话回复' : '✓ 已在主群回复')
+    await this.finalizeQueueCard(j.id)
   }
   async share(id: string, name: string, data: string) {
     const job = this.s.jobs[id]
@@ -3961,7 +4242,8 @@ export class Engine {
       const t = this.s.topics[job.topic]
       const d = await this.sendOutbound(job.input, post, sendingKey(job, 'attachment'), {
         topic: t,
-        feature: f
+        feature: f,
+        job
       })
       await this.db.edit((s) => {
         alias(s, job, d)
@@ -4228,6 +4510,16 @@ export class Engine {
         })
       }
     })
+    const pendingQueued = Object.values(this.s.jobs).filter(
+      (x) =>
+        x.topic === topicKey &&
+        x.input.id === input.id &&
+        x.queueCard &&
+        (x.queueCard.state === 'waiting' || x.queueCard.state === 'running')
+    )
+    for (const pj of pendingQueued) {
+      await this.finalizeQueueCard(pj.id).catch(() => {})
+    }
   }
   private async pushAsyncNeedsYou(
     topicKey: string,
@@ -4712,6 +5004,9 @@ export class Engine {
       }
       log(s, action === 'discard' ? '已手动结束核对' : '已申请仅补投原结果')
     })
+    if (action === 'discard') {
+      await this.finalizeQueueCard(id).catch(() => {})
+    }
   }
 }
 function eventKey(m: Incoming) {
