@@ -60,13 +60,13 @@ const DM_REPLY_MODES: readonly {
     id: 'topic',
     label: '独立话题回复',
     desc: '每条新私聊拉起独立飞书话题并新开独立会话，话题内追问续在同一会话',
-    fixedDesc: '每条新私聊拉起独立话题框（已绑定固定会话，/new 不切换，仍支持 /thread 开独立话题）'
+    fixedDesc: '每条新私聊拉起独立话题框（已绑定固定会话，/new 不切换，仍支持 /solo 开独立会话）'
   },
   {
     id: 'reuse',
     label: '直接引用回复',
-    desc: '不开话题框，自动连续复用 1 条私聊专属会话；发 /new 切换，发 /thread 开独立话题',
-    fixedDesc: '不开话题框直接回复（已绑定固定会话，/new 不切换，仍支持 /thread 开独立话题）'
+    desc: '不开话题框，自动连续复用 1 条私聊专属会话；发 /new 切换，发 /solo 开独立会话',
+    fixedDesc: '不开话题框直接回复（已绑定固定会话，/new 不切换，仍支持 /solo 开独立会话）'
   }
 ] as const
 
@@ -83,13 +83,13 @@ const GROUP_REPLY_MODES: readonly {
     id: 'thread',
     label: '独立话题回复',
     desc: '群内每次新 @ 机器人拉起独立飞书话题并新开独立会话，话题内追问免 @',
-    fixedDesc: '群内每次新 @ 机器人拉起独立话题框，话题内追问免 @（已绑定固定会话，/new 不切换，仍支持 /thread 开独立话题）'
+    fixedDesc: '群内每次新 @ 机器人拉起独立话题框，话题内追问免 @（已绑定固定会话，/new 不切换，仍支持 /solo 开独立会话）'
   },
   {
     id: 'quote',
     label: '直接引用回复',
-    desc: '主群直接引用回复，按群自动维护 1 条专属会话；发 /new 重置，发 /thread 开独立话题',
-    fixedDesc: '主群直接引用回复，不开话题框（已绑定固定会话，/new 不切换，仍支持 /thread 开独立话题）'
+    desc: '主群直接引用回复，按群自动维护 1 条专属会话；发 /new 重置，发 /solo 开独立会话',
+    fixedDesc: '主群直接引用回复，不开话题框（已绑定固定会话，/new 不切换，仍支持 /solo 开独立会话）'
   }
 ] as const
 
@@ -1094,7 +1094,7 @@ function editorView(f: Feature) {
               <span class="row-ico">${ICONS.link}</span>
               <div class="setting-copy">
                 <strong>绑定固定会话</strong>
-                <small>开启后私聊与群聊常规对话均写入同一已有 Orca 会话，仍支持 /thread 单次新开独立话题</small>
+                <small>开启后私聊与群聊常规对话均写入同一已有 Orca 会话，仍支持 /solo 单次新开独立会话</small>
               </div>
             </div>
             <div class="setting-ctrl">

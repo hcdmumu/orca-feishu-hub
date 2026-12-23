@@ -10,8 +10,8 @@ const asId = (v: unknown): string => {
   return v as string
 }
 
-test('1. rc.21 版本与排队卡片主群折叠预览/Thread 正文/按钮/底部提示及完成状态摘要文案断言', () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.21')
+test('1. rc.22 版本与排队卡片主群折叠预览/Thread 正文/按钮/底部提示及完成状态摘要文案断言', () => {
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.22')
 
   const groupCard = queueNoticeCard(
     {
@@ -30,7 +30,7 @@ test('1. rc.21 版本与排队卡片主群折叠预览/Thread 正文/按钮/底�
   assert.equal(groupCard.header.template, 'blue')
   assert.equal(
     groupCard.config.summary.content,
-    '前方还有 2 条排队中，点开可转独立会话立即处理（或发 /thread 并行不排队）'
+    '前方还有 2 条排队中，点开可转独立会话立即处理（或发 /solo 并行不排队）'
   )
   const groupEls = groupCard.body.elements as any[]
   assert.equal(
@@ -40,7 +40,7 @@ test('1. rc.21 版本与排队卡片主群折叠预览/Thread 正文/按钮/底�
   assert.equal(groupEls[1].text.content, '转独立会话立即处理')
   assert.equal(
     groupEls[2].content,
-    `<font color='grey'>提示：下次可直接发 @叶小码-数基 /thread 问题，并行处理不排队</font>`
+    `<font color='grey'>提示：下次可直接发 @叶小码-数基 /solo 问题，并行处理不排队</font>`
   )
 
   const dmCard = queueNoticeCard(
@@ -57,12 +57,12 @@ test('1. rc.21 版本与排队卡片主群折叠预览/Thread 正文/按钮/底�
   )
   assert.equal(
     dmCard.config.summary.content,
-    '前方还有 3 条排队中，点开可转独立会话立即处理（或发 /thread 并行不排队）'
+    '前方还有 3 条排队中，点开可转独立会话立即处理（或发 /solo 并行不排队）'
   )
   const dmEls = dmCard.body.elements as any[]
   assert.equal(
     dmEls[2].content,
-    `<font color='grey'>提示：下次可直接发 /thread 问题，并行处理不排队</font>`
+    `<font color='grey'>提示：下次可直接发 /solo 问题，并行处理不排队</font>`
   )
 
   const repliedCard = queueStatusCard('✓ 已在主群回复', 'green')

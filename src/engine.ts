@@ -259,19 +259,19 @@ function isTopicBusy(s: State, topicKey: string, excludeJobId?: string): boolean
 function parseSlashCommand(
   s: State,
   m: Incoming
-): { cmd: 'new' | 'thread'; rest: string; explicitKey?: string } | undefined {
+): { cmd: 'new' | 'solo'; rest: string; explicitKey?: string } | undefined {
   const trimmed = m.text.trim()
   if (!trimmed.startsWith('/')) return undefined
   const hasNewAlias = s.rules.features.some((f) => normalize(f.alias) === 'new')
-  const hasThreadAlias = s.rules.features.some((f) => normalize(f.alias) === 'thread')
+  const hasSoloAlias = s.rules.features.some((f) => normalize(f.alias) === 'solo')
 
   if (!hasNewAlias) {
     const newMatch = trimmed.match(/^\/new(?:\s+([\s\S]*))?$/i)
     if (newMatch) return { cmd: 'new', rest: (newMatch[1] || '').trim() }
   }
-  if (!hasThreadAlias) {
-    const thMatch = trimmed.match(/^\/thread(?:\s+([\s\S]*))?$/i)
-    if (thMatch) return { cmd: 'thread', rest: (thMatch[1] || '').trim() }
+  if (!hasSoloAlias) {
+    const soloMatch = trimmed.match(/^\/solo(?:\s+([\s\S]*))?$/i)
+    if (soloMatch) return { cmd: 'solo', rest: (soloMatch[1] || '').trim() }
   }
 
   const aliasPrefix = trimmed.match(/^\/([^\s]+)\s+([\s\S]+)$/u)
@@ -284,9 +284,9 @@ function parseSlashCommand(
         const nm = tail.match(/^\/new(?:\s+([\s\S]*))?$/i)
         if (nm) return { cmd: 'new', rest: (nm[1] || '').trim(), explicitKey: feat.key }
       }
-      if (!hasThreadAlias) {
-        const tm = tail.match(/^\/thread(?:\s+([\s\S]*))?$/i)
-        if (tm) return { cmd: 'thread', rest: (tm[1] || '').trim(), explicitKey: feat.key }
+      if (!hasSoloAlias) {
+        const sm = tail.match(/^\/solo(?:\s+([\s\S]*))?$/i)
+        if (sm) return { cmd: 'solo', rest: (sm[1] || '').trim(), explicitKey: feat.key }
       }
     }
   }
@@ -459,7 +459,7 @@ function claim(
       policyVersion: s.revision,
       cursor: 0,
       seen: [],
-      label: (forcedThread ? '独立话题 ' : '话题 ') + (Object.keys(s.topics).length + 1)
+      label: (forcedThread ? '独立会话 ' : '话题 ') + (Object.keys(s.topics).length + 1)
     }
     if (p.kind === 'branch' || p.kind === 'bind') {
       const featureBind = p.kind === 'bind' && f.policy.kind === 'bind' && f.policy.chat === p.chat
@@ -1441,7 +1441,7 @@ export class Engine {
         }
 
         const slash = parseSlashCommand(s, m)
-        if (slash?.cmd === 'thread') {
+        if (slash?.cmd === 'solo') {
           const allowedList = s.rules.features.filter((f) => allowed(s, m, f))
           const override = !m.dm ? s.rules.overrides.find((o) => o.group === m.room) : undefined
           const targetKey =
@@ -1455,8 +1455,8 @@ export class Engine {
             return {
               hint: true,
               stop: m.dm
-                ? '请在 /thread 后输入具体问题，例如：/thread 帮我分析这段日志'
-                : `请在 /thread 后输入具体问题，例如：@${botDisplayName} /thread 帮我分析这段日志`
+                ? '请在 /solo 后输入具体问题，例如：/solo 帮我分析这段日志'
+                : `请在 /solo 后输入具体问题，例如：@${botDisplayName} /solo 帮我分析这段日志`
             }
           }
           const nextMsg: Incoming = { ...m, text: slash.rest }
@@ -1503,11 +1503,11 @@ export class Engine {
           if (!m.dm && m.actor !== s.identity.owner) {
             return {
               hint: true,
-              stop: `仅主人可重置本群会话，如需独立对话请发 @${botDisplayName} /thread 问题`
+              stop: `仅主人可重置本群会话，如需开独立会话请发 @${botDisplayName} /solo 问题`
             }
           }
 
-          // 3. Inside an independent thread (DM topic, Group thread, /thread, autoWatch): reset that thread's Orca session
+          // 3. Inside an independent thread (DM topic, Group thread, /solo, autoWatch): reset that thread's Orca session
           const isIndependentThread = Boolean(
             existingBound &&
               !existingBound.dmReuse &&
@@ -1524,7 +1524,7 @@ export class Engine {
                 hint: true,
                 stop: m.dm
                   ? '当前会话还有任务处理中，请稍候完成后再发 /new 切换新会话。'
-                  : `当前话题还有任务处理中，请稍后再试；如需立即独立对话请发 @${botDisplayName} /thread 问题`
+                  : `当前话题还有任务处理中，请稍后再试；如需立即开独立会话请发 @${botDisplayName} /solo 问题`
               }
             }
             resetTopicContextForNew(s, existing)
@@ -1560,7 +1560,7 @@ export class Engine {
             if (activeKey && isTopicBusy(s, activeKey)) {
               return {
                 hint: true,
-                stop: `当前本群会话还有任务处理中，请稍后再试；如需立即独立对话请发 @${botDisplayName} /thread 问题`
+                stop: `当前本群会话还有任务处理中，请稍后再试；如需立即开独立会话请发 @${botDisplayName} /solo 问题`
               }
             }
             bumpSlotGeneration(s, slot)
@@ -2247,7 +2247,7 @@ export class Engine {
           policyVersion: s.revision,
           cursor: 0,
           seen: [],
-          label: '独立话题 ' + (Object.keys(s.topics).length + 1),
+          label: '独立会话 ' + (Object.keys(s.topics).length + 1),
           lastInputId: j.input.id,
           lastActiveAt: now,
           jobTags: [marker(j.id)]

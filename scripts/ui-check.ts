@@ -129,7 +129,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.21/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.22/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -162,7 +162,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.21', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.22', { recursive: true })
   const url = await ready
   if (driver === 'orca') {
     page = (await command('tab', 'create', '--url', url + '/')).browserPageId
@@ -288,13 +288,13 @@ try {
     true,
     'Member picker must be hidden unless 仅限指定人员 is selected'
   )
-  // Verify 私聊回复方式 dropdown defaults to reuse (直接引用回复) and exposes exact 2 options
+  // Verify 私聊回复方式 dropdown defaults to reuse (直接引用回复) and exposes exact 2 options + /solo copy
   assert.equal(
     await evaluate(
-      'document.querySelector("#dmSessionMode")?.value === "reuse" && Array.from(document.querySelectorAll("#dmSessionMode option")).map(o => o.textContent.trim()).join("|") === "独立话题回复|直接引用回复"'
+      'document.querySelector("#dmSessionMode")?.value === "reuse" && Array.from(document.querySelectorAll("#dmSessionMode option")).map(o => o.textContent.trim()).join("|") === "独立话题回复|直接引用回复" && document.querySelector("#dm-reply-desc")?.textContent?.trim() === "不开话题框，自动连续复用 1 条私聊专属会话；发 /new 切换，发 /solo 开独立会话" && !document.body.innerText.includes("/thread")'
     ),
     true,
-    '私聊回复方式 dropdown must default to reuse and expose 独立话题回复|直接引用回复'
+    '私聊回复方式 dropdown must default to reuse, expose 独立话题回复|直接引用回复, and render /solo copy'
   )
   await assertNotClipped('#dmSessionMode')
   // Verify 群聊回复方式 dropdown defaults to thread (独立话题回复), exposes exact 2 options, and 按群单独设置 starts collapsed
@@ -330,9 +330,11 @@ try {
   await select('#groupReplyMode', 'quote')
   await wait('已保存：群聊回复方式已切换为直接引用回复')
   assert.equal(
-    await evaluate('document.querySelector("#bar")?.hidden === true && document.querySelector("#groupReplyMode")?.value === "quote"'),
+    await evaluate(
+      'document.querySelector("#bar")?.hidden === true && document.querySelector("#groupReplyMode")?.value === "quote" && document.querySelector("#group-reply-desc")?.textContent?.trim() === "主群直接引用回复，按群自动维护 1 条专属会话；发 /new 重置，发 /solo 开独立会话"'
+    ),
     true,
-    'Clean-draft #groupReplyMode switch must auto-save and clear dirty state'
+    'Clean-draft #groupReplyMode switch must auto-save, clear dirty state, and render /solo copy'
   )
   await command('reload')
   await wait('群直接引用')
@@ -482,10 +484,10 @@ try {
   await command('wait', '--selector', '#bindChat:has(option[value=chat-home])')
   assert.equal(
     await evaluate(
-      'document.querySelector("#dm-reply-desc")?.textContent?.includes("已绑定固定会话") && document.querySelector("#group-reply-desc")?.textContent?.includes("仍支持 /thread") && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（当前主会话）")) && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（历史会话 · 12-12 18:10）"))'
+      'document.querySelector("#dm-reply-desc")?.textContent?.includes("已绑定固定会话") && document.querySelector("#dm-reply-desc")?.textContent?.includes("仍支持 /solo 开独立会话") && document.querySelector("#group-reply-desc")?.textContent?.includes("仍支持 /solo 开独立会话") && !document.body.innerText.includes("/thread") && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（当前主会话）")) && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（历史会话 · 12-12 18:10）"))'
     ),
     true,
-    'Enabling 绑定固定会话 must show linked fixed-session hint on DM/Group rows and load Home sessions'
+    'Enabling 绑定固定会话 must show linked fixed-session /solo hint on DM/Group rows and load Home sessions'
   )
   // Clicking save without selecting a target chat must show validation error
   await act('save')

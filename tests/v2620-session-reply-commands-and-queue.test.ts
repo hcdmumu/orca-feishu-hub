@@ -43,8 +43,8 @@ function makeAutoWatchRule(overrides: Partial<AutoWatchRule> = {}): AutoWatchRul
   }
 }
 
-test('1. rc.20/rc.21 版本与配置面板/旧数据平滑迁移契约 + autoWatch 绝对隔离（不混入群共享或功能级固定会话）', async () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.21')
+test('1. rc.20~rc.22 版本与配置面板/旧数据平滑迁移契约 + autoWatch 绝对隔离（不混入群共享或功能级固定会话）', async () => {
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.22')
 
   // Panel source contract: removed old 「新话题」 section & setPolicy, added 「会话与回复方式」 & #bindFixedSession
   const panelSrc = readFileSync('src/panel.ts', 'utf8')
@@ -370,11 +370,11 @@ test('3. /new 命令全矩阵：私聊、群主人（只重置当前群）、群
     const chatA1 = f.state().topics[f.state().groupSessions![slotA]].chat!
     const chatB1 = f.state().topics[f.state().groupSessions![slotB]].chat!
 
-    // Non-owner sends @Bot /new in Group A -> politely rejected with /thread hint, slotA unchanged
+    // Non-owner sends @Bot /new in Group A -> politely rejected with /solo hint, slotA unchanged
     await f.engine.receive(incoming({ id: 'om_nonowner_new', room: 'room-a', actor: 'colleague', text: '/new', at: true }))
     assert.equal(f.bot.calls.length, 2, '非主人 /new 不得调用 Bot')
     assert(String(f.io.sends.at(-1)?.body).includes('仅主人可重置本群会话'))
-    assert(String(f.io.sends.at(-1)?.body).includes('/thread'))
+    assert(String(f.io.sends.at(-1)?.body).includes('/solo'))
     assert.equal(f.state().topics[f.state().groupSessions![slotA]].chat, chatA1)
 
     // Owner sends @Bot /new in Group A while Group A is BUSY -> politely rejected, does not interrupt
@@ -468,7 +468,7 @@ test('3. /new 命令全矩阵：私聊、群主人（只重置当前群）、群
   }
 })
 
-test('4. /thread 命令全矩阵：私聊/群聊、裸 /thread 用法提示、绑定固定会话下破例并行且不修改配置、话题内免 @ 追问', async () => {
+test('4. /solo 命令全矩阵：私聊/群聊、裸 /solo 用法提示、绑定固定会话下破例并行且不修改配置、话题内免 @ 追问', async () => {
   const s = config()
   s.identity.name = '小码助手'
   s.rules.features[0].mode = '简洁文本'
@@ -477,16 +477,16 @@ test('4. /thread 命令全矩阵：私聊/群聊、裸 /thread 用法提示、�
   s.rules.features[0].policy = { kind: 'bind', chat: 'base', consent: true }
   const f = fixture(s)
 
-  // Bare /thread without body -> usage hint
-  await f.engine.receive(incoming({ id: 'om_th_empty_g', room: 'room-t', text: '/thread', at: true }))
+  // Bare /solo without body -> usage hint
+  await f.engine.receive(incoming({ id: 'om_th_empty_g', room: 'room-t', text: '/solo', at: true }))
   assert.equal(f.bot.calls.length, 0)
-  assert(String(f.io.sends.at(-1)?.body).includes('@小码助手 /thread'))
+  assert(String(f.io.sends.at(-1)?.body).includes('@小码助手 /solo'))
 
-  await f.engine.receive(incoming({ id: 'om_th_empty_dm', room: 'dm-t', dm: true, text: '/thread', at: false }))
+  await f.engine.receive(incoming({ id: 'om_th_empty_dm', room: 'dm-t', dm: true, text: '/solo', at: false }))
   assert.equal(f.bot.calls.length, 0)
-  assert(String(f.io.chatSends.at(-1)?.body).includes('/thread'))
+  assert(String(f.io.chatSends.at(-1)?.body).includes('/solo'))
 
-  // Hold fixed-session job running to prove /thread runs CONCURRENTLY without waiting!
+  // Hold fixed-session job running to prove /solo runs CONCURRENTLY without waiting!
   const answers = new Map<string, string>()
   f.bot.poll = async (_t, j) => (answers.has(j.id) ? { answer: answers.get(j.id)! } : {})
 
@@ -499,20 +499,20 @@ test('4. /thread 命令全矩阵：私聊/群聊、裸 /thread 用法提示、�
   assert.equal(f.state().jobs[fixedJobId].stage, 'running')
   assert.equal(f.bot.calls[0].chat, 'base')
 
-  // Group @Bot /thread <问题> while fixed session is busy -> runs IMMEDIATELY in parallel with reply_in_thread=true & brand-new Chat!
+  // Group @Bot /solo <问题> while fixed session is busy -> runs IMMEDIATELY in parallel with reply_in_thread=true & brand-new Chat!
   const threadJobId = asId(
     await f.engine.receive(
-      incoming({ id: 'om_th_breakout', room: 'room-t', text: '/thread 紧急排查告警', at: true })
+      incoming({ id: 'om_th_breakout', room: 'room-t', text: '/solo 紧急排查告警', at: true })
     )
   )
-  answers.set(threadJobId, '独立话题并发答复！')
+  answers.set(threadJobId, '独立会话并发答复！')
   await f.ticks(3)
 
   assert.equal(f.state().jobs[fixedJobId].stage, 'running', '固定会话原任务仍在运行不被打断')
-  assert.equal(f.state().jobs[threadJobId].stage, 'done', '/thread 必须不排共享队列、立即并发完成')
+  assert.equal(f.state().jobs[threadJobId].stage, 'done', '/solo 必须不排共享队列、立即并发完成')
   assert.equal(f.bot.calls.length, 2)
-  assert.equal(f.bot.calls[1].chat, undefined, '/thread 必须新开独立 Orca 会话')
-  assert(!f.bot.calls[1].text.includes('/thread 紧急'))
+  assert.equal(f.bot.calls[1].chat, undefined, '/solo 必须新开独立 Orca 会话')
+  assert(!f.bot.calls[1].text.includes('/solo 紧急'))
 
   const threadSend = f.io.sends.find((x) => x.m.id === 'om_th_breakout')!
   assert.equal(threadSend.replyInThread, true)
@@ -522,7 +522,7 @@ test('4. /thread 命令全矩阵：私聊/群聊、裸 /thread 用法提示、�
   const threadChatId = f.state().topics[f.state().jobs[threadJobId].topic].chat!
   assert.notEqual(threadChatId, 'base')
 
-  // Follow-up inside that /thread box WITHOUT @Bot -> continues threadChatId!
+  // Follow-up inside that /solo box WITHOUT @Bot -> continues threadChatId!
   const thFollowId = asId(
     await f.engine.receive(
       incoming({
@@ -530,29 +530,29 @@ test('4. /thread 命令全矩阵：私聊/群聊、裸 /thread 用法提示、�
         room: 'room-t',
         thread: threadSend.thread,
         root: 'om_th_breakout',
-        text: '追问独立话题',
+        text: '追问独立会话',
         at: false
       })
     )
   )
-  answers.set(thFollowId, '独立话题续聊答复！')
+  answers.set(thFollowId, '独立会话续聊答复！')
   await f.ticks(3)
   assert.equal(f.bot.calls.at(-1)?.chat, threadChatId, '话题内免 @ 追问必须续接该独立会话')
 
-  // DM /thread <问题> while fixed session is busy -> also breaks out with reply_in_thread=true!
+  // DM /solo <问题> while fixed session is busy -> also breaks out with reply_in_thread=true!
   const dmThreadId = asId(
     await f.engine.receive(
-      incoming({ id: 'om_dm_th', room: 'dm-t', dm: true, text: '/thread 私聊独立排查', at: false })
+      incoming({ id: 'om_dm_th', room: 'dm-t', dm: true, text: '/solo 私聊独立排查', at: false })
     )
   )
-  answers.set(dmThreadId, '私聊独立话题答复！')
+  answers.set(dmThreadId, '私聊独立会话答复！')
   await f.ticks(3)
   assert.equal(f.state().jobs[dmThreadId].stage, 'done')
   const dmThreadSend = f.io.sends.find((x) => x.m.id === 'om_dm_th')!
-  assert.equal(dmThreadSend.replyInThread, true, '私聊 /thread 必须走 reply_in_thread=true 话题框')
+  assert.equal(dmThreadSend.replyInThread, true, '私聊 /solo 必须走 reply_in_thread=true 话题框')
   assert.ok(dmThreadSend.thread)
 
-  // Follow-up inside DM /thread box -> stays in independent DM thread session!
+  // Follow-up inside DM /solo box -> stays in independent DM thread session!
   const dmThChat = f.state().topics[f.state().jobs[dmThreadId].topic].chat!
   const dmFollowId = asId(
     await f.engine.receive(
@@ -562,16 +562,16 @@ test('4. /thread 命令全矩阵：私聊/群聊、裸 /thread 用法提示、�
         dm: true,
         thread: dmThreadSend.thread,
         root: 'om_dm_th',
-        text: '继续追问私聊话题',
+        text: '继续追问私聊独立会话',
         at: false
       })
     )
   )
   answers.set(dmFollowId, '私聊话题第2轮')
   await f.ticks(3)
-  assert.equal(f.bot.calls.at(-1)?.chat, dmThChat, '私聊 /thread 内追问绝不跳回固定会话或复用槽')
+  assert.equal(f.bot.calls.at(-1)?.chat, dmThChat, '私聊 /solo 内追问绝不跳回固定会话或复用槽')
 
-  // Regression guard (caught in live E2E): DM /thread follow-up MUST NOT hijack s.dmSessions reuse slot!
+  // Regression guard (caught in live E2E): DM /solo follow-up MUST NOT hijack s.dmSessions reuse slot!
   {
     const s2 = config()
     s2.rules.features[0].mode = '简洁文本'
@@ -583,8 +583,8 @@ test('4. /thread 命令全矩阵：私聊/群聊、裸 /thread 用法提示、�
     const mainChat = f2.bot.calls[0].chat || Object.values(f2.state().topics)[0].chat!
     assert.equal(f2.io.chatSends.length, 1, '主线私聊直发主消息流')
 
-    // /thread + in-thread follow-up
-    await f2.engine.receive(incoming({ id: 'om_reg_th1', room: 'dm-reg', dm: true, text: '/thread 独立1', at: false }))
+    // /solo + in-thread follow-up
+    await f2.engine.receive(incoming({ id: 'om_reg_th1', room: 'dm-reg', dm: true, text: '/solo 独立1', at: false }))
     await f2.ticks(3)
     const thSend = f2.io.sends.find((x) => x.m.id === 'om_reg_th1')!
     assert.equal(thSend.replyInThread, true)
@@ -604,7 +604,7 @@ test('4. /thread 命令全矩阵：私聊/群聊、裸 /thread 用法提示、�
     // Subsequent ordinary top-level DM MUST still reuse mainChat AND send directly in DM main flow (not thread!)
     await f2.engine.receive(incoming({ id: 'om_reg_dm2', room: 'dm-reg', dm: true, text: '主线2', at: false }))
     await f2.ticks(3)
-    assert.equal(f2.bot.calls.at(-1)?.chat, mainChat, '私聊 /thread 追问绝不得覆写主线 dmSessions 复用槽')
+    assert.equal(f2.bot.calls.at(-1)?.chat, mainChat, '私聊 /solo 追问绝不得覆写主线 dmSessions 复用槽')
     assert.equal(f2.io.chatSends.length, 2, '后续普通私聊必须继续直发主消息流，不得掉进话题框')
   }
 })
@@ -643,9 +643,9 @@ test('5. 排队 >= 2 话题提示卡与收口 ② 闭环：触发阈值、点击
     assert.equal(qSend.replyInThread, true, '排队提示卡必须以 reply_in_thread=true 发在用户原消息上')
     assert.ok(qSend.thread)
     const qCardJson = JSON.stringify(qSend.body)
-    assert(qCardJson.includes('前方还有 2 条排队中，点开可转独立会话立即处理（或发 /thread 并行不排队）'))
+    assert(qCardJson.includes('前方还有 2 条排队中，点开可转独立会话立即处理（或发 /solo 并行不排队）'))
     assert(qCardJson.includes('转独立会话立即处理'))
-    assert(qCardJson.includes('提示：下次可直接发 @云帆助手 /thread 问题，并行处理不排队'))
+    assert(qCardJson.includes('提示：下次可直接发 @云帆助手 /solo 问题，并行处理不排队'))
 
     // Unauthorized outsider clicks button -> warning toast, ZERO mutation!
     const qTicket = f.cards().find((c) => c.type === 'queue' && c.job === j3)!
@@ -834,7 +834,7 @@ test('5. 排队 >= 2 话题提示卡与收口 ② 闭环：触发阈值、点击
     assert.ok(qTicket.card)
     const qSend = f.io.sends.find((x) => x.id === qTicket.card)!
     assert.equal(qSend.replyInThread, true)
-    assert(JSON.stringify(qSend.body).includes('提示：下次可直接发 /thread 问题，并行处理不排队'))
+    assert(JSON.stringify(qSend.body).includes('提示：下次可直接发 /solo 问题，并行处理不排队'))
 
     await f.engine.submitDetailed({
       app: 'demo',

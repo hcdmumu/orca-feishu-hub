@@ -391,8 +391,8 @@ export function queueNoticeCard(c: Ticket, dm: boolean): Card {
   const ahead = Math.max(1, c.ahead ?? 2)
   const botName = (c.botName || '机器人').trim()
   const tip = dm
-    ? '提示：下次可直接发 /thread 问题，并行处理不排队'
-    : `提示：下次可直接发 @${botName} /thread 问题，并行处理不排队`
+    ? '提示：下次可直接发 /solo 问题，并行处理不排队'
+    : `提示：下次可直接发 @${botName} /solo 问题，并行处理不排队`
   return frame(
     '排队等待中',
     [
@@ -404,7 +404,7 @@ export function queueNoticeCard(c: Ticket, dm: boolean): Card {
       md(`<font color='grey'>${tip}</font>`)
     ],
     'blue',
-    `前方还有 ${ahead} 条排队中，点开可转独立会话立即处理（或发 /thread 并行不排队）`
+    `前方还有 ${ahead} 条排队中，点开可转独立会话立即处理（或发 /solo 并行不排队）`
   )
 }
 

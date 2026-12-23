@@ -1126,7 +1126,7 @@ export function route(
           ? '续用群专属会话'
           : '续用原话题'
       : opts?.forceIndependentThread
-        ? '独立话题指令'
+        ? '独立会话指令'
         : selected
           ? '发起人选择'
           : alias
