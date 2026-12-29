@@ -2,7 +2,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { NativeBots } from './orca'
+import { isChatGoneError, NativeBots } from './orca'
 import { Engine, formatAutoWatchLog } from './engine'
 import { Store, Serial, credentialKey, selectionKey } from './store'
 import { Accounts, emptyApp, reserved } from './accounts'
@@ -35,7 +35,9 @@ import {
   type ReadHistoryResult
 } from './context-ipc'
 import {
+  bumpSlotGeneration,
   diagnostic,
+  effectiveFeaturePolicy,
   log,
   hash,
   Issue,
@@ -1141,6 +1143,38 @@ class Robot {
     const unavailable = this.owner.accounts.unavailable(this.key)
     for (const id of reserved(r)) requireThat(!unavailable.has(id), '此会话已用于其他飞书机器人')
     const bots = await this.bots.bots()
+    const activeTopicKeys = new Set(
+      Object.values(this.s.jobs)
+        .filter((j) => j.stage !== 'done' && j.stage !== 'review')
+        .map((j) => j.topic)
+        .filter(Boolean)
+    )
+    const verifiedChats = new Set<string>()
+    const verifyBindChat = async (botId: string, chat: string, goneMessage: string) => {
+      const cacheKey = botId + ':' + chat
+      if (verifiedChats.has(cacheKey)) return
+      try {
+        await this.bots.verify(botId, chat)
+      } catch (err) {
+        if (isChatGoneError(err)) throw new Issue(goneMessage)
+        throw err
+      }
+      verifiedChats.add(cacheKey)
+    }
+    const assertBindChatNotOccupied = (f: Feature, chat: string) => {
+      requireThat(
+        !Object.entries(this.s.topics).some(
+          ([tk, t]) =>
+            t.targetKind !== 'session' &&
+            (t.source === chat ||
+              (t.chat === chat &&
+                (t.bot !== f.bot ||
+                  t.key !== f.key ||
+                  (t.strategy !== 'bind' && activeTopicKeys.has(tk)))))
+        ),
+        '此会话已由其他 Bot 或进行中的独立话题使用'
+      )
+    }
     for (const f of r.features) {
       const old = this.s.rules.features.find((v) => v.key === f.key)
       requireThat(
@@ -1160,18 +1194,38 @@ class Robot {
         !f.enabled || bots.some((b) => b.id === f.bot),
         '请在本机启用「' + f.name + '」或暂停此绑定'
       )
+      if (f.enabled && f.dmPolicy?.kind === 'bind') {
+        const chat = f.dmPolicy.chat
+        await verifyBindChat(
+          f.bot,
+          chat,
+          '「' + f.name + '」私聊绑定的固定会话已关闭或不属于当前 Bot，请重新选择或改为自动管理'
+        )
+        assertBindChatNotOccupied(f, chat)
+      }
       if (f.enabled && f.policy.kind === 'bind') {
         const chat = f.policy.chat
-        await this.bots.verify(f.bot, chat)
-        requireThat(
-          !Object.values(this.s.topics).some(
-            (t) =>
-              t.targetKind !== 'session' &&
-              (t.source === chat ||
-                (t.chat === chat && (t.bot !== f.bot || t.key !== f.key || t.strategy !== 'bind')))
-          ),
-          '此会话已由其他 Bot 或话题使用'
+        await verifyBindChat(
+          f.bot,
+          chat,
+          '「' + f.name + '」群聊默认绑定的固定会话已关闭或不属于当前 Bot，请重新选择或改为自动管理'
         )
+        assertBindChatNotOccupied(f, chat)
+      }
+      if (f.enabled && f.groupPolicyOverrides) {
+        for (const [roomId, gp] of Object.entries(f.groupPolicyOverrides)) {
+          if (gp.kind !== 'bind') continue
+          const groupName =
+            this.groups.find((g) => g.id === roomId)?.name ||
+            this.s.directory?.groups.find((g) => g.id === roomId)?.name ||
+            '指定群聊'
+          await verifyBindChat(
+            f.bot,
+            gp.chat,
+            '群「' + groupName + '」绑定的固定会话已关闭或不属于当前 Bot，请重新选择或改为跟随默认'
+          )
+          assertBindChatNotOccupied(f, gp.chat)
+        }
       }
     }
     for (const o of r.overrides)
@@ -1219,10 +1273,80 @@ class Robot {
       }
     await this.db.edit((s) => {
       s.rules = r
+      const activeInSave = new Set(
+        Object.values(s.jobs)
+          .filter((j) => j.stage !== 'done' && j.stage !== 'review')
+          .map((j) => j.topic)
+          .filter(Boolean)
+      )
+      const boundChatsByFeature = new Map<string, Set<string>>()
+      for (const f of r.features) {
+        const set = new Set<string>()
+        if (f.policy.kind === 'bind') set.add(f.policy.chat)
+        if (f.dmPolicy?.kind === 'bind') set.add(f.dmPolicy.chat)
+        for (const gp of Object.values(f.groupPolicyOverrides || {})) {
+          if (gp.kind === 'bind') set.add(gp.chat)
+        }
+        boundChatsByFeature.set(f.key, set)
+      }
+      if (s.dmSessions) {
+        for (const [slot, topicKey] of Object.entries(s.dmSessions)) {
+          if (activeInSave.has(topicKey)) continue
+          const t = s.topics[topicKey]
+          if (!t || t.targetKind === 'session') continue
+          const feat = r.features.find((f) => f.key === t.key && f.bot === t.bot)
+          if (!feat) continue
+          const eff = effectiveFeaturePolicy(s, feat, undefined, true).policy
+          if (eff.kind === 'bind') {
+            delete s.dmSessions[slot]
+            bumpSlotGeneration(s, slot)
+          }
+        }
+      }
+      if (s.groupSessions) {
+        for (const [slot, topicKey] of Object.entries(s.groupSessions)) {
+          if (activeInSave.has(topicKey)) continue
+          const t = s.topics[topicKey]
+          if (!t || t.targetKind === 'session') continue
+          const feat = r.features.find((f) => f.key === t.key && f.bot === t.bot)
+          if (!feat) continue
+          const eff = effectiveFeaturePolicy(s, feat, t.room, false).policy
+          if (eff.kind === 'bind') {
+            delete s.groupSessions[slot]
+            bumpSlotGeneration(s, slot)
+          }
+        }
+      }
+      for (const [topicKey, t] of Object.entries(s.topics)) {
+        if (
+          t.targetKind === 'session' ||
+          !t.chat ||
+          !t.watchActive ||
+          t.forcedThread ||
+          t.autoWatchRuleId ||
+          activeInSave.has(topicKey)
+        ) {
+          continue
+        }
+        const feat = r.features.find((f) => f.key === t.key && f.bot === t.bot)
+        if (!feat) {
+          t.watchActive = false
+          continue
+        }
+        if (t.strategy === 'bind') {
+          const eff = effectiveFeaturePolicy(s, feat, t.room, t.dm).policy
+          if (eff.kind !== 'bind' || eff.chat !== t.chat) {
+            t.watchActive = false
+          }
+        } else if (boundChatsByFeature.get(feat.key)?.has(t.chat)) {
+          t.watchActive = false
+        }
+      }
       const groupIds = new Set([
         ...r.groups,
         ...r.features.flatMap((f) => f.groups),
         ...r.features.flatMap((f) => Object.keys(f.groupReplyModeOverrides || {})),
+        ...r.features.flatMap((f) => Object.keys(f.groupPolicyOverrides || {})),
         ...r.features.flatMap((f) => (f.autoWatch || []).flatMap((w) => w.chatIds)),
         ...r.overrides.map((o) => o.group)
       ])
@@ -1349,6 +1473,7 @@ class Robot {
         ...s.rules.groups,
         ...s.rules.features.flatMap((f) => f.groups),
         ...s.rules.features.flatMap((f) => Object.keys(f.groupReplyModeOverrides || {})),
+        ...s.rules.features.flatMap((f) => Object.keys(f.groupPolicyOverrides || {})),
         ...s.rules.features.flatMap((f) => (f.autoWatch || []).flatMap((w) => w.chatIds)),
         ...s.rules.overrides.map((o) => o.group)
       ])

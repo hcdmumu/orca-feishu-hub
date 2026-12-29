@@ -31,6 +31,7 @@ export function config() {
     groupAt: true,
     groupReplyMode: 'thread',
     groupReplyModeOverrides: {},
+    groupPolicyOverrides: {},
     groups: [],
     members: [],
     memberAccessMode: 'owner_only',

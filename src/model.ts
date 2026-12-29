@@ -109,6 +109,12 @@ const policy = z.discriminatedUnion('kind', [
     consent: z.literal(true)
   })
 ])
+const groupPolicy = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('new') }),
+  z.object({ kind: z.literal('bind'), chat: id, consent: z.literal(true) })
+])
+export type GroupPolicy = z.infer<typeof groupPolicy>
+export type DmPolicy = GroupPolicy
 const feature = z.object({
   key: id,
   bot: id,
@@ -118,9 +124,11 @@ const feature = z.object({
   public: z.boolean(),
   dm: z.boolean().default(true),
   dmSessionMode: z.enum(dmSessionModes).default('reuse'),
+  dmPolicy: groupPolicy.optional(),
   groupAt: z.boolean().default(true),
   groupReplyMode: z.enum(groupReplyModes).default('thread'),
   groupReplyModeOverrides: z.record(z.string(), z.enum(groupReplyModes)).default({}),
+  groupPolicyOverrides: z.record(id, groupPolicy).default({}),
   members: ids,
   groups: ids,
   memberAccessMode: z.enum(memberAccessModes).default('owner_and_group_members'),
@@ -468,9 +476,14 @@ function migratePoliciesInRules(obj: Record<string, any>): Record<string, any> {
     ? obj.features.map((f: any) => {
         if (!f || typeof f !== 'object') return f
         const nextPolicy = migrateLegacyPolicy(f.policy)
-        if (nextPolicy === f.policy) return f
+        const nextDmPolicy = f.dmPolicy !== undefined ? migrateLegacyPolicy(f.dmPolicy) : f.dmPolicy
+        if (nextPolicy === f.policy && nextDmPolicy === f.dmPolicy) return f
         changed = true
-        return { ...f, policy: nextPolicy }
+        return {
+          ...f,
+          policy: nextPolicy,
+          ...(nextDmPolicy !== undefined ? { dmPolicy: nextDmPolicy } : {})
+        }
       })
     : obj.features
   const overrides = Array.isArray(obj.overrides)
@@ -519,6 +532,43 @@ export function effectiveGroupReplyMode(
   }
   return f?.groupReplyMode === 'quote' ? 'quote' : 'thread'
 }
+export function toFixedPolicy(p: Policy | GroupPolicy | undefined): GroupPolicy {
+  return p?.kind === 'bind' ? { kind: 'bind', chat: p.chat, consent: true } : { kind: 'new' }
+}
+export function effectiveDmPolicy(f: Pick<Feature, 'policy' | 'dmPolicy'>): GroupPolicy {
+  return f.dmPolicy !== undefined ? f.dmPolicy : toFixedPolicy(f.policy)
+}
+export function setDmPolicy(f: Pick<Feature, 'policy' | 'dmPolicy'>, next: GroupPolicy) {
+  f.dmPolicy = next
+}
+export function setGroupDefaultPolicy(f: Pick<Feature, 'policy' | 'dmPolicy'>, next: GroupPolicy) {
+  if (f.dmPolicy === undefined) {
+    f.dmPolicy = toFixedPolicy(f.policy)
+  }
+  f.policy = next
+}
+export function effectiveFeaturePolicy(
+  s: Pick<State, 'rules'>,
+  f: Pick<Feature, 'key' | 'policy' | 'dmPolicy' | 'groupPolicyOverrides'>,
+  room?: string,
+  dm?: boolean
+): { policy: Policy; source: 'dm' | 'group' | 'legacy_override' | 'global' } {
+  if (dm === true || (!room && dm !== false)) {
+    return { policy: f.dmPolicy ?? f.policy, source: 'dm' }
+  }
+  if (room) {
+    if (f.groupPolicyOverrides && Object.hasOwn(f.groupPolicyOverrides, room)) {
+      return { policy: f.groupPolicyOverrides[room], source: 'group' }
+    }
+    const legacy = s.rules.overrides
+      .find((o) => o.group === room)
+      ?.policies.find((p) => p.key === f.key)?.policy
+    if (legacy) {
+      return { policy: legacy, source: 'legacy_override' }
+    }
+  }
+  return { policy: f.policy, source: 'global' }
+}
 export function virtualSessionFeature(s: State): Feature {
   return {
     key: '',
@@ -532,6 +582,7 @@ export function virtualSessionFeature(s: State): Feature {
     groupAt: true,
     groupReplyMode: 'quote',
     groupReplyModeOverrides: {},
+    groupPolicyOverrides: {},
     members: [],
     groups: [],
     memberAccessMode: 'owner_only',
@@ -690,6 +741,15 @@ export function migrateLegacyState(state: State): State {
       ) {
         f.policy = { kind: 'new' }
       }
+      if (
+        f &&
+        typeof f === 'object' &&
+        f.dmPolicy &&
+        typeof f.dmPolicy === 'object' &&
+        ['fork', 'seed', 'branch'].includes(f.dmPolicy.kind)
+      ) {
+        f.dmPolicy = { kind: 'new' }
+      }
     }
   }
   state.rules = validate(state.rules)
@@ -720,17 +780,31 @@ export function validate(raw: unknown) {
   requireThat(unique(keys) && unique(v.features.map((f) => normalize(f.alias))), '绑定或别名不能重复')
   requireThat(!v.fallback || keys.includes(v.fallback), '默认 Bot 不存在')
   requireThat(unique(v.overrides.map((x) => x.group)), '同一群不能配置两个默认值')
-  const used = new Set<string>(),
+  const bindOwner = new Map<string, string>(),
+    branchChats = new Set<string>(),
     sources = new Set<string>(),
     watchRuleIds = new Set<string>()
+  const claimBindChat = (chat: string, featureKey: string, conflictMsg: string) => {
+    requireThat(!branchChats.has(chat), conflictMsg)
+    const owner = bindOwner.get(chat)
+    requireThat(!owner || owner === featureKey, conflictMsg)
+    bindOwner.set(chat, featureKey)
+  }
   for (const f of v.features) {
     requireThat(
       f.policy.kind === 'new' || f.policy.kind === 'bind',
       '新话题方式仅支持新建独立会话或复用固定会话'
     )
     if (f.policy.kind === 'bind') {
-      requireThat(!used.has(f.policy.chat), '同一会话不能重复用于多个 Bot 或规则')
-      used.add(f.policy.chat)
+      claimBindChat(f.policy.chat, f.key, '同一会话不能重复用于多个 Bot 或规则')
+    }
+    if (f.dmPolicy?.kind === 'bind') {
+      claimBindChat(f.dmPolicy.chat, f.key, '同一会话不能重复用于多个 Bot 或规则')
+    }
+    for (const gp of Object.values(f.groupPolicyOverrides || {})) {
+      if (gp.kind === 'bind') {
+        claimBindChat(gp.chat, f.key, '同一会话不能重复用于多个 Bot 或规则')
+      }
     }
     for (const rule of f.autoWatch) {
       requireThat(!watchRuleIds.has(rule.id), '群消息监听规则 ID 不能重复')
@@ -745,14 +819,19 @@ export function validate(raw: unknown) {
     requireThat(unique(o.policies.map((x) => x.key)), '同一个群内每个 Bot 只能有一种会话方式')
     for (const { key, policy: p } of o.policies) {
       requireThat(keys.includes(key), '群规则缺少对应的 Bot')
-      if (p.kind === 'branch') sources.add(p.source)
-      for (const chat of p.kind === 'branch' ? p.branches : p.kind === 'bind' ? [p.chat] : []) {
-        requireThat(!used.has(chat), '同一会话不能重复用于其他群规则或分支')
-        used.add(chat)
+      if (p.kind === 'branch') {
+        sources.add(p.source)
+        for (const chat of p.branches) {
+          requireThat(!branchChats.has(chat) && !bindOwner.has(chat), '同一会话不能重复用于其他群规则或分支')
+          branchChats.add(chat)
+        }
+      } else if (p.kind === 'bind') {
+        claimBindChat(p.chat, key, '同一会话不能重复用于其他群规则或分支')
       }
     }
   }
-  for (const source of sources) requireThat(!used.has(source), '不允许向分支源会话投递')
+  for (const source of sources)
+    requireThat(!branchChats.has(source) && !bindOwner.has(source), '不允许向分支源会话投递')
   return v
 }
 export const normalize = (x: string) => x.normalize('NFKC').toLowerCase()
@@ -806,8 +885,34 @@ export function findTopic(s: State, m: Incoming) {
     .filter(Boolean)
     .map((x) => s.refs[ref(m, x!)])
     .filter(Boolean)
-  requireThat(new Set(hits).size <= 1, '回复链存在冲突，请引用唯一的原话题')
-  return hits[0] || ''
+  const uniq = [...new Set(hits)]
+  if (uniq.length > 1) {
+    // In non-thread quote chains (main group or DM without m.thread), Feishu preserves the original
+    // ancestor root_id across rebinds, unbinds, /new rotations, or /alias switches. When m.parent
+    // directly resolves to a non-thread topic that was split off from the older root topic, follow
+    // the directly quoted m.parent instead of falsely flagging a thread conflict.
+    const parentHit = !m.thread && m.parent ? s.refs[ref(m, m.parent)] : undefined
+    const rootHit = !m.thread && m.root ? s.refs[ref(m, m.root)] : undefined
+    const parentTopic = parentHit ? s.topics[parentHit] : undefined
+    const rootTopic = rootHit ? s.topics[rootHit] : undefined
+    if (
+      parentHit &&
+      rootHit &&
+      parentHit !== rootHit &&
+      uniq.every((k) => k === parentHit || k === rootHit) &&
+      parentTopic &&
+      rootTopic &&
+      !parentTopic.thread &&
+      !rootTopic.thread &&
+      !parentTopic.forcedThread &&
+      !rootTopic.forcedThread &&
+      (m.dm || (parentTopic.replyInThread === false && rootTopic.replyInThread === false))
+    ) {
+      return parentHit
+    }
+    requireThat(false, '回复链存在冲突，请引用唯一的原话题')
+  }
+  return uniq[0] || ''
 }
 export function permitted(s: State, t: Topic, c: Channel) {
   if (!c.actor || !s.identity.owner || !s.identity.tenant) return false
@@ -987,37 +1092,70 @@ export function route(
   if (!allowed(s, m)) return { stop: '消息来源或发送人未获授权' }
   const list = s.rules.features.filter((f) => allowed(s, m, f))
   const exact = alias ? list.find((f) => normalize(f.alias) === normalize(alias)) : undefined
+  let detachedBoundKey = ''
   if (m.dm && bound && !forceBypassTopic) {
     const boundFeat = s.rules.features.find((f) => f.key === bound!.key)
-    const isReuse =
-      !bound.forcedThread &&
-      bound.replyInThread !== true &&
-      (bound.dmReuse || (effectiveDmSessionMode(boundFeat) === 'reuse' && bound.strategy !== 'bind'))
-    if (isReuse) {
-      // If user explicitly invokes another Bot via /alias in DM reuse mode, switch cleanly to that Bot.
+    const isNonThreadDm = !bound.forcedThread && bound.replyInThread !== true && !m.thread
+    if (isNonThreadDm && boundFeat) {
+      const curDmPolicy = effectiveFeaturePolicy(s, boundFeat, m.room, true).policy
+      const dmPolicyMismatch =
+        (curDmPolicy.kind === 'bind' && (bound.strategy !== 'bind' || bound.chat !== curDmPolicy.chat)) ||
+        (curDmPolicy.kind !== 'bind' && bound.strategy === 'bind')
       if (alias && exact && exact.key !== bound.key) {
         topic = ''
         bound = undefined
+      } else if (dmPolicyMismatch) {
+        detachedBoundKey = bound.key
+        topic = ''
+        bound = undefined
       } else {
-        // If /new rotated this DM reuse slot away from an older quoted topic, do not jump back to the stale topic.
-        const activeKey = s.dmSessions?.[dmReuseSlot(bound.key, m.room, m.actor)]
-        if (activeKey !== topic) {
-          topic = ''
-          bound = undefined
+        const isReuse =
+          bound.dmReuse || (effectiveDmSessionMode(boundFeat) === 'reuse' && bound.strategy !== 'bind')
+        if (isReuse) {
+          // If /new rotated this DM reuse slot away from an older quoted topic, do not jump back to the stale topic.
+          const activeKey = s.dmSessions?.[dmReuseSlot(bound.key, m.room, m.actor)]
+          if (activeKey !== topic) {
+            topic = ''
+            bound = undefined
+          }
         }
       }
     }
   }
-  if (!m.dm && bound && bound.groupShared && !bound.forcedThread && !m.thread && !forceBypassTopic) {
+  if (
+    !m.dm &&
+    bound &&
+    !bound.forcedThread &&
+    !bound.autoWatchRuleId &&
+    !m.thread &&
+    bound.replyInThread === false &&
+    !forceBypassTopic
+  ) {
     if (alias && exact && exact.key !== bound.key) {
       topic = ''
       bound = undefined
     } else {
-      const slot = groupSharedSlot(s.identity.app, bound.key, bound.bot, m.room)
-      const activeKey = s.groupSessions?.[slot]
-      if (activeKey !== topic) {
+      const boundFeat = s.rules.features.find((f) => f.key === bound!.key)
+      const curGroupPolicy = boundFeat
+        ? effectiveFeaturePolicy(s, boundFeat, m.room, false).policy
+        : undefined
+      const groupPolicyMismatch = Boolean(
+        curGroupPolicy &&
+          ((curGroupPolicy.kind === 'bind' &&
+            (bound.strategy !== 'bind' || bound.chat !== curGroupPolicy.chat)) ||
+            (curGroupPolicy.kind !== 'bind' && bound.strategy === 'bind'))
+      )
+      if (groupPolicyMismatch) {
+        detachedBoundKey = bound.key
         topic = ''
         bound = undefined
+      } else if (bound.groupShared) {
+        const slot = groupSharedSlot(s.identity.app, bound.key, bound.bot, m.room)
+        const activeKey = s.groupSessions?.[slot]
+        if (activeKey !== topic) {
+          topic = ''
+          bound = undefined
+        }
       }
     }
   }
@@ -1040,6 +1178,7 @@ export function route(
     bound?.key ||
     selected ||
     exact?.key ||
+    detachedBoundKey ||
     queueFallback?.featureKey ||
     override?.defaultKey ||
     s.rules.fallback
@@ -1080,8 +1219,9 @@ export function route(
   if (!bound && !opts?.forceIndependentThread && !queueFallback && m.parent && m.dm && dmMode === 'topic') {
     return { stop: '无法确认原话题，请引用原问题或回复卡，或另发新消息', hint: true }
   }
-  const rawPolicy = override?.policies.find((p) => p.key === f.key)?.policy || f.policy
-  const policy: Policy = opts?.forceIndependentThread ? { kind: 'new' } : rawPolicy
+  const resolvedPolicy = effectiveFeaturePolicy(s, f, m.room, m.dm)
+  const policy: Policy = opts?.forceIndependentThread ? { kind: 'new' } : resolvedPolicy.policy
+  const policySource = opts?.forceIndependentThread ? 'global' : resolvedPolicy.source
 
   if (
     m.dm &&
@@ -1119,6 +1259,7 @@ export function route(
     feature: f,
     topic,
     policy,
+    policySource,
     why: bound
       ? m.dm && bound.dmReuse
         ? '续用私聊会话'

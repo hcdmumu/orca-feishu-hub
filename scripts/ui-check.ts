@@ -100,7 +100,10 @@ const size = (width: number, height: number) =>
 const wait = (v: string) => command('wait', '--text', v)
 const field = (id: string, v: string) => command('fill', '--selector', id, '--value', v)
 const act = (a: string) => click('[data-act="' + a + '"]')
-const theme = (value: string) => evaluate('document.documentElement.className=' + JSON.stringify(value))
+const theme = async (value: string) => {
+  await evaluate('document.documentElement.className=' + JSON.stringify(value))
+  await new Promise((r) => setTimeout(r, 220))
+}
 
 const clean = async () => {
   const text = await evaluate('document.body.innerText')
@@ -129,7 +132,7 @@ const shot = async (name: string, expected: string, allowCanvas = false) => {
       ? 'screenshot'
       : 'full-screenshot'
   )
-  await copyFile(image.path, 'evidence/2.6.0-rc.22/' + name + '.png')
+  await copyFile(image.path, 'evidence/2.6.0-rc.24/' + name + '.png')
   console.log('PASS', name, expected, await evaluate('innerWidth'))
 }
 
@@ -162,7 +165,7 @@ const assertNotClipped = async (selector: string) => {
 }
 
 try {
-  await mkdir('evidence/2.6.0-rc.22', { recursive: true })
+  await mkdir('evidence/2.6.0-rc.24', { recursive: true })
   const url = await ready
   if (driver === 'orca') {
     page = (await command('tab', 'create', '--url', url + '/')).browserPageId
@@ -266,17 +269,18 @@ try {
   await wait('已取消添加「任务清单」')
   console.log('PASS 新建 Bot 默认回复样式为简洁文本（推荐）')
 
-  // 2. Orca Bot Editor: existing persisted 流式卡片 preserved + all 3 reply styles + live preview + 「会话与回复方式」 section (old 「新话题」 section removed) + independent 访问与安全 card
+  // 2. Orca Bot Editor: 3-tier 「会话与回复方式」 (私聊 / 群聊默认 / 按群单独覆盖), NO old #bindFixedSession toggle, auto-prefetch chats
   await click('[data-act="edit"][data-value="portrait"]')
   await wait('回复样式')
   await wait('会话与回复方式')
   await wait('访问与安全')
+  await command('wait', '--selector', '#dmPolicyChat:has(option[value=chat-home])')
   assert.equal(
     await evaluate(
-      'document.querySelector("[data-act=setMode][data-value=流式卡片]")?.getAttribute("aria-pressed") === "true" && document.querySelector("#mode-desc").textContent.includes("流式刷新") && !Array.from(document.querySelectorAll(".group-title")).some(el => el.textContent.trim() === "新话题") && !document.querySelector("[data-act=setPolicy]") && Array.from(document.querySelectorAll(".group-title")).every(el => !el.textContent.includes("·"))'
+      'document.querySelector("[data-act=setMode][data-value=流式卡片]")?.getAttribute("aria-pressed") === "true" && document.querySelector("#mode-desc").textContent.includes("流式刷新") && !Array.from(document.querySelectorAll(".group-title")).some(el => el.textContent.trim() === "新话题") && !document.querySelector("[data-act=setPolicy]") && !document.querySelector("#bindFixedSession") && !document.querySelector("#bindChat") && Array.from(document.querySelectorAll(".group-title")).every(el => !el.textContent.includes("·"))'
     ),
     true,
-    'Old 新话题 section & setPolicy must be removed and no group title may contain ·'
+    'Old 新话题 section, setPolicy, and #bindFixedSession toggle must be removed, and chats must auto-prefetch on editor entry'
   )
   await size(582, 860)
   await theme('dark')
@@ -288,32 +292,26 @@ try {
     true,
     'Member picker must be hidden unless 仅限指定人员 is selected'
   )
-  // Verify 私聊回复方式 dropdown defaults to reuse (直接引用回复) and exposes exact 2 options + /solo copy
+  // Verify Row 1 (私聊): 2-column selects (回复方式 + 目标会话), auto-prefetched Home sessions, exact full-width desc
   assert.equal(
     await evaluate(
-      'document.querySelector("#dmSessionMode")?.value === "reuse" && Array.from(document.querySelectorAll("#dmSessionMode option")).map(o => o.textContent.trim()).join("|") === "独立话题回复|直接引用回复" && document.querySelector("#dm-reply-desc")?.textContent?.trim() === "不开话题框，自动连续复用 1 条私聊专属会话；发 /new 切换，发 /solo 开独立会话" && !document.body.innerText.includes("/thread")'
+      'document.querySelector("#dmSessionMode")?.value === "reuse" && Array.from(document.querySelectorAll("#dmSessionMode option")).map(o => o.textContent.trim()).join("|") === "直接引用回复|独立话题回复" && document.querySelector("#dmPolicyChat")?.value === "" && Array.from(document.querySelectorAll("#dmPolicyChat option")).some(o => o.textContent.includes("固定：Home（当前主会话）")) && document.querySelector("#dm-reply-desc")?.textContent?.trim() === "不开话题框，自动连续复用 1 条私聊专属会话；发 /new 切换，发 /solo 开独立会话" && !document.body.innerText.includes("/thread")'
     ),
     true,
-    '私聊回复方式 dropdown must default to reuse, expose 独立话题回复|直接引用回复, and render /solo copy'
+    'Row 1 (私聊) must expose 直接引用回复|独立话题回复, auto-prefetched target sessions, and exact /solo desc'
   )
   await assertNotClipped('#dmSessionMode')
-  // Verify 群聊回复方式 dropdown defaults to thread (独立话题回复), exposes exact 2 options, and 按群单独设置 starts collapsed
+  await assertNotClipped('#dmPolicyChat')
+  // Verify Row 2 (群聊默认) & Row 3 (按群单独覆盖 collapsed by default when empty)
   assert.equal(
     await evaluate(
-      'document.querySelector("#groupReplyMode")?.value === "thread" && Array.from(document.querySelectorAll("#groupReplyMode option")).map(o => o.textContent.trim()).join("|") === "独立话题回复|直接引用回复" && document.querySelector("#group-reply-overrides")?.open === false'
+      'document.querySelector("#groupReplyMode")?.value === "thread" && Array.from(document.querySelectorAll("#groupReplyMode option")).map(o => o.textContent.trim()).join("|") === "独立话题回复|直接引用回复" && document.querySelector("#groupPolicyChat")?.value === "" && document.querySelector("#group-reply-desc")?.textContent?.trim() === "群内每次新 @ 机器人拉起独立飞书话题并新开独立会话，话题内追问免 @" && document.querySelector("#group-overrides")?.dataset.open === "false" && document.querySelector("#group-overrides-count")?.textContent?.trim() === "未设置" && !!document.querySelector("#add-group-override-btn")'
     ),
     true,
-    '群聊回复方式 dropdown must default to thread, expose 独立话题回复|直接引用回复, and keep 按群单独设置 collapsed by default'
+    'Row 2 (群聊默认) and Row 3 (按群单独覆盖 collapsed with 未设置 & +添加群) must render cleanly'
   )
   await assertNotClipped('#groupReplyMode')
-  // Verify 绑定固定会话 switch defaults to OFF and hides target session selector
-  assert.equal(
-    await evaluate(
-      'document.querySelector("#bindFixedSession")?.checked === false && !document.querySelector("#bindChat")'
-    ),
-    true,
-    '绑定固定会话 switch must default to OFF and hide #bindChat'
-  )
+  await assertNotClipped('#groupPolicyChat')
   // Verify 群内待确认卡片 has all 3 options
   assert.equal(
     await evaluate(
@@ -326,57 +324,211 @@ try {
   await theme('light')
   await shot('07-editor-stream-582-light', '群内待确认卡片')
 
-  // Verify switching 群聊回复方式 on a clean persisted Bot (WITH pre-existing targetKind=session outbound topic!) auto-saves immediately and survives reload
+  // Verify unified auto-save across ALL 3 tiers (DM reply/chat + Group Default reply/chat + Per-Group overrides + 恢复默认)
+  await theme('dark')
+  // 1) DM target session -> chat-home (auto-saves immediately, Group Default stays auto-manage!)
+  await select('#dmPolicyChat', 'chat-home')
+  await wait('已自动保存：私聊目标会话已更新')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#bar")?.hidden === true && document.querySelector("#dmPolicyChat")?.value === "chat-home" && document.querySelector("#groupPolicyChat")?.value === "" && document.querySelector("#dm-reply-desc")?.textContent?.trim() === "不开话题框，固定写入「Home（当前主会话）」；/new 不切换，仍支持 /solo 开独立会话"'
+    ),
+    true,
+    'DM target session must auto-save without affecting group default'
+  )
+  // 2) Group default reply -> quote & group default target -> chat-home (auto-saves + shows shared badges on both DM & Group Default!)
   await select('#groupReplyMode', 'quote')
-  await wait('已保存：群聊回复方式已切换为直接引用回复')
+  await wait('已自动保存：群聊默认回复方式已切换为直接引用回复')
   assert.equal(
     await evaluate(
       'document.querySelector("#bar")?.hidden === true && document.querySelector("#groupReplyMode")?.value === "quote" && document.querySelector("#group-reply-desc")?.textContent?.trim() === "主群直接引用回复，按群自动维护 1 条专属会话；发 /new 重置，发 /solo 开独立会话"'
     ),
+    true
+  )
+  await select('#groupPolicyChat', 'chat-home')
+  await wait('已自动保存：群聊默认目标会话已更新')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#bar")?.hidden === true && document.querySelector("[data-shared-hint=\\"dm\\"]")?.textContent?.trim() === "共享此会话" && document.querySelector("[data-shared-hint=\\"group-default\\"]")?.textContent?.trim() === "未覆盖群共享此会话" && document.querySelector("#group-reply-desc")?.textContent?.trim() === "主群直接引用回复，未单独覆盖的群均固定写入「Home（当前主会话）」；/new 不切换，仍支持 /solo 开独立会话"'
+    ),
     true,
-    'Clean-draft #groupReplyMode switch must auto-save, clear dirty state, and render /solo copy'
+    'Sharing chat-home between DM and Group Default must auto-save and display shared badges on both rows'
   )
   await command('reload')
+  await wait('私聊固定会话')
+  await wait('群默认固定会话')
   await wait('群直接引用')
   await click('[data-act="edit"][data-value="portrait"]')
   await wait('会话与回复方式')
-  assert.equal(
-    await evaluate('document.querySelector("#groupReplyMode")?.value === "quote"'),
-    true,
-    'Auto-saved groupReplyMode=quote must persist across reload'
-  )
-  // Verify clean-draft #dmSessionMode auto-saves and persists across reload without bot-swap false positive
-  await select('#dmSessionMode', 'topic')
-  await wait('已保存：私聊回复方式已切换为独立话题回复')
-  assert.equal(
-    await evaluate('document.querySelector("#bar")?.hidden === true && document.querySelector("#dmSessionMode")?.value === "topic"'),
-    true,
-    'Clean-draft #dmSessionMode switch must auto-save cleanly'
-  )
-  await select('#dmSessionMode', 'reuse')
-  await wait('已保存：私聊回复方式已切换为直接引用回复')
-
-  // Verify transient auto-save error does NOT leave 保存修改 button disabled, and manual 保存修改 recovers cleanly
-  await evaluate(
-    'window.orca.plugin.request("topics", { action: "simulateSaveErrorOnce", data: { message: "模拟保存临时失败，请点击保存重试" } })'
-  )
-  await select('#groupReplyMode', 'thread')
-  await wait('模拟保存临时失败，请点击保存重试')
+  await command('wait', '--selector', '#dmPolicyChat:has(option[value=chat-home])')
   assert.equal(
     await evaluate(
-      '(() => { const bar = document.querySelector("#bar"); const btn = document.querySelector("#bar [data-act=save]"); return !!bar && bar.hidden === false && !!btn && btn.disabled === false && btn.textContent.trim() === "保存修改"; })()'
+      'document.querySelector("#dmPolicyChat")?.value === "chat-home" && document.querySelector("#groupPolicyChat")?.value === "chat-home" && document.querySelector("#groupReplyMode")?.value === "quote"'
     ),
     true,
-    'After auto-save error, sticky #bar must stay visible and 保存修改 button must remain enabled (not stuck disabled)'
+    'Auto-saved DM & Group Default fixed sessions must persist across reload'
   )
-  await act('save')
-  await wait('已保存「云帆助手」')
+
+  // 3) Verify clean-draft #dmSessionMode auto-saves with fixed-session topic copy, then clear DM target -> Group Default unaffected
+  await select('#dmSessionMode', 'topic')
+  await wait('已自动保存：私聊回复方式已切换为独立话题回复')
   assert.equal(
-    await evaluate('document.querySelector("#bar")?.hidden === true && document.querySelector("#groupReplyMode")?.value === "thread"'),
-    true,
-    'Manual 保存修改 after auto-save error must succeed and clear dirty bar'
+    await evaluate(
+      'document.querySelector("#bar")?.hidden === true && document.querySelector("#dm-reply-desc")?.textContent?.trim() === "每条新私聊拉起独立话题框，固定写入「Home（当前主会话）」；/new 不切换，仍支持 /solo 开独立会话"'
+    ),
+    true
   )
-  console.log('PASS 群聊/私聊回复方式在含本地会话外发 topic 下自动保存持久化 + 异常后保存按钮绝不卡死 disabled')
+  await select('#dmPolicyChat', '')
+  await wait('已自动保存：私聊已切回自动管理')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#dmPolicyChat")?.value === "" && document.querySelector("#groupPolicyChat")?.value === "chat-home" && !document.querySelector("[data-shared-hint=\\"dm\\"]") && document.querySelector("#dm-reply-desc")?.textContent?.trim() === "每条新私聊拉起独立飞书话题并新开独立会话，话题内追问续在同一会话"'
+    ),
+    true,
+    'Unbinding DM must not alter Group Default'
+  )
+  await select('#dmSessionMode', 'reuse')
+  await wait('已自动保存：私聊回复方式已切换为直接引用回复')
+
+  // 4) Verify auto-save failure rolls back memory draft cleanly (zero fake-success state!) and next selection succeeds
+  await evaluate(
+    'window.orca.plugin.request("topics", { action: "simulateSaveErrorOnce", data: { message: "模拟保存临时失败，已回滚" } })'
+  )
+  await select('#groupReplyMode', 'thread')
+  await wait('模拟保存临时失败，已回滚')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#bar")?.hidden === true && document.querySelector("#groupReplyMode")?.value === "quote" && document.querySelector("#session-save-status")?.classList.contains("err")'
+    ),
+    true,
+    'Auto-save failure must roll back draft to last saved value (quote) and surface inline error without leaving fake success'
+  )
+  await select('#groupReplyMode', 'thread')
+  await wait('已自动保存：群聊默认回复方式已切换为独立话题回复')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#bar")?.hidden === true && document.querySelector("#groupReplyMode")?.value === "thread" && document.querySelector("#group-reply-desc")?.textContent?.trim() === "群内每次新 @ 机器人拉起独立话题框（话题内免 @），未单独覆盖的群均固定写入「Home（当前主会话）」；/new 不切换，仍支持 /solo 开独立会话"'
+    ),
+    true
+  )
+
+  // 5) Test Per-Group compact collapsible overrides: + 添加群, auto-expand, unified auto-save, shared badges, row collapse/expand, outer collapse/expand, 恢复默认
+  await click('#add-group-override-btn')
+  await command('wait', '--selector', '#group-override-picker')
+  await click('[data-act="addGroupOverride"][data-value="project"]')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("[data-group-override-row=\\"project\\"]")?.dataset.expanded === "true" && document.querySelector("#group-overrides-count")?.textContent?.trim() === "已设 1 群"'
+    ),
+    true,
+    'Adding a group must auto-expand its inline editor and update count badge'
+  )
+  await select('[data-group-session-override="project"]', 'bind:chat-weekly')
+  await wait('已自动保存：按群目标会话已更新')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#bar")?.hidden === true && document.querySelector("[data-group-override-row=\\"project\\"]")?.dataset.expanded === "true" && document.querySelector("[data-group-override-desc=\\"project\\"]")?.textContent?.includes("Q4 指标复盘主会话")'
+    ),
+    true,
+    'Per-group target session must auto-save and preserve row expansion state across re-render'
+  )
+  // Add 2nd group (design) sharing the same chat-weekly -> both show 共享 badge!
+  await click('#add-group-override-btn')
+  await command('wait', '--selector', '[data-act="addGroupOverride"][data-value="design"]')
+  await click('[data-act="addGroupOverride"][data-value="design"]')
+  await select('[data-group-session-override="design"]', 'bind:chat-weekly')
+  await wait('已自动保存：按群目标会话已更新')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("[data-shared-hint=\\"project\\"]")?.textContent?.trim() === "共享" && document.querySelector("[data-shared-hint=\\"design\\"]")?.textContent?.trim() === "共享"'
+    ),
+    true,
+    'Two groups sharing chat-weekly must display 共享 badge on both rows'
+  )
+  // Add 3rd group (ops-alert) -> test explicit opt-out 自动管理（不绑定固定会话） + reply override quote
+  await click('#add-group-override-btn')
+  await command('wait', '--selector', '[data-act="addGroupOverride"][data-value="ops-alert"]')
+  await click('[data-act="addGroupOverride"][data-value="ops-alert"]')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("[data-group-session-override=\\"ops-alert\\"] option[value=\\"__new__\\"]")?.textContent?.trim() === "自动管理（不绑定固定会话）" && document.querySelector("[data-group-session-override=\\"ops-alert\\"] option[value=\\"\\"]")?.textContent?.includes("跟随默认（Home")'
+    ),
+    true,
+    'With Group Default bound, per-group session select must offer 跟随默认（Home…） and 自动管理（不绑定固定会话）'
+  )
+  await select('[data-group-session-override="ops-alert"]', '__new__')
+  await wait('已自动保存：按群目标会话已更新')
+  await select('[data-group-reply-override="ops-alert"]', 'quote')
+  await wait('已自动保存：按群回复方式已更新')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("[data-group-override-desc=\\"ops-alert\\"]")?.textContent?.trim() === "主群直接引用回复，本群自动维护 1 条专属会话；发 /new 重置，发 /solo 开独立会话"'
+    ),
+    true
+  )
+  // Add 4th group (super-agent-test), set reply override, then click 恢复默认 -> auto-saves & removes row!
+  await click('#add-group-override-btn')
+  await command('wait', '--selector', '[data-act="addGroupOverride"][data-value="super-agent-test"]')
+  await click('[data-act="addGroupOverride"][data-value="super-agent-test"]')
+  await select('[data-group-reply-override="super-agent-test"]', 'quote')
+  await wait('已自动保存：按群回复方式已更新')
+  assert.equal(
+    await evaluate('document.querySelector("#group-overrides-count")?.textContent?.trim() === "已设 4 群"'),
+    true
+  )
+  await click('[data-act="removeGroupOverride"][data-value="super-agent-test"]')
+  await wait('已自动保存：该群已恢复跟随默认')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#bar")?.hidden === true && !document.querySelector("[data-group-override-row=\\"super-agent-test\\"]") && document.querySelector("#group-overrides-count")?.textContent?.trim() === "已设 3 群"'
+    ),
+    true,
+    'Clicking 恢复默认 must auto-save and remove the group row'
+  )
+  // Collapse single row (design) while keeping project & ops-alert open; verify compact summary + outer fold collapse/expand
+  await click('[data-act="toggleGroupOverrideRow"][data-value="design"]')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("[data-group-override-row=\\"design\\"]")?.dataset.expanded === "false" && document.querySelector("[data-group-override-row=\\"project\\"]")?.dataset.expanded === "true"'
+    ),
+    true
+  )
+  await click('[data-act="toggleGroupOverridesList"]')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#group-overrides")?.dataset.open === "false" && !document.querySelector("#group-overrides-list")'
+    ),
+    true,
+    'Clicking outer header must collapse the entire per-group override list'
+  )
+  await click('[data-act="toggleGroupOverridesList"]')
+  assert.equal(
+    await evaluate(
+      'document.querySelector("#group-overrides")?.dataset.open === "true" && document.querySelector("[data-group-override-row=\\"project\\"]")?.dataset.expanded === "true" && document.querySelector("[data-group-override-row=\\"design\\"]")?.dataset.expanded === "false"'
+    ),
+    true,
+    'Re-expanding outer list must preserve per-row expansion state'
+  )
+
+  // Bind DM to chat-daily as well so all 3 tiers are exercised cleanly, and capture multi-width dark/light shots!
+  await select('#dmPolicyChat', 'chat-daily')
+  await wait('已自动保存：私聊目标会话已更新')
+  await select('#dmSessionMode', 'topic')
+  await wait('已自动保存：私聊回复方式已切换为独立话题回复')
+  await size(582, 860)
+  await theme('dark')
+  await assertNotClipped('#group-overrides')
+  await shot('10-editor-3tier-582-dark', '按群单独覆盖')
+  await theme('light')
+  await shot('11-editor-3tier-582-light', '按群单独覆盖')
+  await size(480, 860)
+  await theme('dark')
+  await assertNotClipped('#session-reply-section')
+  await shot('11b-editor-3tier-480-dark', '未覆盖群共享此会话')
+  await size(760, 900)
+  await theme('light')
+  await shot('12-editor-3tier-760-light', '未覆盖群共享此会话')
+  console.log('PASS 三层会话与回复方式统一即改即存、失败回滚、按群双层折叠列表与多尺寸亮暗验收完成')
 
   // Verify UUID-bound Bot on secondary robot (青禾助手 / 任务清单 with targetKind=session topic) also auto-saves #groupReplyMode cleanly
   await act('back')
@@ -385,7 +537,7 @@ try {
   await click('[data-act="edit"][data-value="checklist"]')
   await wait('会话与回复方式')
   await select('#groupReplyMode', 'quote')
-  await wait('已保存：群聊回复方式已切换为直接引用回复')
+  await wait('已自动保存：群聊默认回复方式已切换为直接引用回复')
   await command('reload')
   await click('[data-robot-card]:nth-child(2) .robot-tab-main')
   await wait('群直接引用')
@@ -397,7 +549,7 @@ try {
     'UUID-bound Bot auto-saved groupReplyMode=quote must persist across reload'
   )
   await select('#groupReplyMode', 'thread')
-  await wait('已保存：群聊回复方式已切换为独立话题回复')
+  await wait('已自动保存：群聊默认回复方式已切换为独立话题回复')
   await act('back')
   await click('[data-robot-card]:nth-child(1) .robot-tab-main')
   await wait('数据分析师')
@@ -424,21 +576,6 @@ try {
   await wait('同事小林')
   await assertNotClipped('#member-feedback')
   await assertNotClipped('.setting-sub .check-grid')
-  await select('#dmSessionMode', 'topic')
-  await assertNotClipped('#dmSessionMode')
-  // Test switching 群聊回复方式 -> quote and expanding 按群单独设置 to set a per-group override
-  await select('#groupReplyMode', 'quote')
-  await assertNotClipped('#groupReplyMode')
-  await click('#group-reply-overrides summary')
-  assert.equal(
-    await evaluate(
-      'document.querySelector("#group-reply-overrides")?.open === true && document.querySelectorAll("[data-group-reply-override]").length >= 3 && Array.from(document.querySelectorAll("[data-group-reply-override=\\"ops-alert\\"] option")).map(o => o.textContent.trim()).join("|") === "跟随全局|独立话题回复|直接引用回复"'
-    ),
-    true,
-    'Per-group reply override fold must expand and offer 跟随全局 / 独立话题回复 / 直接引用回复'
-  )
-  await select('[data-group-reply-override="ops-alert"]', 'thread')
-  await assertNotClipped('#group-reply-overrides')
   await select('#groupConfirmMode', 'owner_dm')
   await size(582, 860)
   await theme('dark')
@@ -472,33 +609,13 @@ try {
   await theme('dark')
   await shot('08c-editor-access-selected-1080-dark', '允许人员范围')
 
-  // Switch reply style -> 简洁文本
+  // Switch reply style -> 简洁文本 and 分步折叠
   await size(582, 860)
   await theme('dark')
   await click('[data-act="setMode"][data-value="简洁文本"]')
   await shot('09-editor-text-582-dark', '轻量 Markdown 气泡')
-
-  // Switch reply style -> 分步折叠 AND toggle 绑定固定会话 ON -> validate empty target blocks save -> select Home（当前主会话）
   await click('[data-act="setMode"][data-value="分步折叠"]')
-  await click('#bindFixedSession')
-  await command('wait', '--selector', '#bindChat:has(option[value=chat-home])')
-  assert.equal(
-    await evaluate(
-      'document.querySelector("#dm-reply-desc")?.textContent?.includes("已绑定固定会话") && document.querySelector("#dm-reply-desc")?.textContent?.includes("仍支持 /solo 开独立会话") && document.querySelector("#group-reply-desc")?.textContent?.includes("仍支持 /solo 开独立会话") && !document.body.innerText.includes("/thread") && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（当前主会话）")) && Array.from(document.querySelectorAll("#bindChat option")).some(o => o.textContent.includes("Home（历史会话 · 12-12 18:10）"))'
-    ),
-    true,
-    'Enabling 绑定固定会话 must show linked fixed-session /solo hint on DM/Group rows and load Home sessions'
-  )
-  // Clicking save without selecting a target chat must show validation error
-  await act('save')
-  await wait('选择目标会话')
-  await select('#bindChat', 'chat-home')
-  await shot('10-editor-fold-bind-582-dark', 'Home（当前主会话）')
-  await theme('light')
-  await shot('11-editor-fold-bind-582-light', 'Home（当前主会话）')
-  await size(1080, 900)
-  await theme('light')
-  await shot('12-editor-fold-bind-1080-light', '绑定固定会话')
+  await select('#groupReplyMode', 'quote')
 
   // Verify 群消息监听（免@监听）section (v2.6.0-rc.13 direct watch target picker without senderMode dropdown):
   // - 5 primary fields visible at top level: 规则名称 / 监听群聊 / 选择监听对象 / 包含关键词 / 正则 / 场景附加提示词
@@ -642,6 +759,7 @@ try {
   await size(390, 820)
   await theme('dark')
   await assertNotClipped('#dmSessionMode')
+  await assertNotClipped('#group-overrides')
   await assertNotClipped('details.watch-advanced')
   await shot('12e-editor-watch-390-dark', '群消息监听（免@监听）')
 
@@ -665,13 +783,18 @@ try {
   await act('save')
   await wait('已保存「云帆助手」')
   await command('reload')
-  await wait('绑定固定会话')
+  await wait('私聊固定会话')
+  await wait('群默认固定会话')
+  await wait('按群固定会话 2 群')
   await wait('私聊独立话题')
   await wait('群直接引用')
-  await wait('含按群设置')
+  await wait('含按群覆盖')
   await wait('私发主人确认')
   await wait('免@监听 1 条')
-  console.log('PASS Bot 编辑页 3 种回复样式预览 + 会话与回复方式收口 + 绑定固定会话开关 + 允许人员范围/群内待确认卡片三选一 + 群消息监听保存与重载')
+  await size(582, 860)
+  await theme('dark')
+  await shot('12g-main-after-3tier-582-dark', '私聊固定会话')
+  console.log('PASS Bot 编辑页 3 种回复样式预览 + 3 层会话与回复方式 + 紧凑双层折叠按群覆盖 + 群消息监听保存与重载')
 
   // 3. Add Robot & Permission Checkboxes + Auth Link & QR Code
   await size(582, 860)

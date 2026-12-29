@@ -10,8 +10,8 @@ const asId = (v: unknown): string => {
   return v as string
 }
 
-test('1. rc.22 版本与排队卡片主群折叠预览/Thread 正文/按钮/底部提示及完成状态摘要文案断言', () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.22')
+test('1. rc.24 版本与排队卡片主群折叠预览/Thread 正文/按钮/底部提示及完成状态摘要文案断言', () => {
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.24')
 
   const groupCard = queueNoticeCard(
     {

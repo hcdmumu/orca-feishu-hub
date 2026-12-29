@@ -11,8 +11,8 @@ const asId = (v: unknown): string => {
   return v as string
 }
 
-test('1. rc.22 版本、面板「会话与回复方式」文案、排队卡文案与全仓零 /thread 残留契约', () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.22')
+test('1. rc.24 版本、面板「会话与回复方式」文案、排队卡文案与全仓零 /thread 残留契约', () => {
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.24')
 
   const panelSrc = readFileSync('src/panel.ts', 'utf8')
   assert(
@@ -26,12 +26,6 @@ test('1. rc.22 版本、面板「会话与回复方式」文案、排队卡文�
       '主群直接引用回复，按群自动维护 1 条专属会话；发 /new 重置，发 /solo 开独立会话'
     ),
     '群聊直接引用回复描述必须统一为 /solo 与独立会话'
-  )
-  assert(
-    panelSrc.includes(
-      '开启后私聊与群聊常规对话均写入同一已有 Orca 会话，仍支持 /solo 单次新开独立会话'
-    ),
-    '绑定固定会话描述必须统一为 /solo 与独立会话'
   )
   assert(panelSrc.includes('仍支持 /solo 开独立会话'))
   assert(!panelSrc.includes('开独立话题'), 'panel.ts 不得残留「开独立话题」文案')

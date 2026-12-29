@@ -14,6 +14,10 @@ export function reserved(rules: Rules, topics: State['topics'] = {}) {
   }
   for (const f of rules.features) {
     if (f.policy.kind === 'bind') ids.add(f.policy.chat)
+    if (f.dmPolicy?.kind === 'bind') ids.add(f.dmPolicy.chat)
+    for (const gp of Object.values(f.groupPolicyOverrides || {})) {
+      if (gp.kind === 'bind') ids.add(gp.chat)
+    }
   }
   for (const o of rules.overrides)
     for (const { policy: p } of o.policies) {

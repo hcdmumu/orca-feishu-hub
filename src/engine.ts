@@ -20,6 +20,7 @@ import {
   diagnoseAccessDenial,
   dmReuseSlot,
   effectiveDmSessionMode,
+  effectiveFeaturePolicy,
   effectiveGroupConfirmMode,
   effectiveGroupReplyMode,
   effectiveReplyMode,
@@ -394,10 +395,13 @@ function claim(
     }
   }
   const f = r.feature!,
-    p = r.policy!,
-    root = m.root || m.id
+    p = r.policy!
   const existingTopic = r.topic ? s.topics[r.topic] : undefined
   const forcedThread = opts?.forceIndependentThread === true || existingTopic?.forcedThread === true
+  const existingRootOwner = Boolean(
+    m.root && (s.topics[ref(m, m.root)] || s.refs[ref(m, m.root)])
+  )
+  const root = !r.topic && (forcedThread || existingRootOwner) ? m.id : m.root || m.id
   const dmReuse =
     !forcedThread &&
     m.dm &&
@@ -462,29 +466,41 @@ function claim(
       label: (forcedThread ? '独立会话 ' : '话题 ') + (Object.keys(s.topics).length + 1)
     }
     if (p.kind === 'branch' || p.kind === 'bind') {
-      const featureBind = p.kind === 'bind' && f.policy.kind === 'bind' && f.policy.chat === p.chat
-      requireThat(featureBind || !m.dm, '专用会话只允许绑定到指定群')
-      const occupied = Object.values(s.topics)
+      const isDmBind = p.kind === 'bind' && r.policySource === 'dm'
+      const isManagedBind =
+        p.kind === 'bind' &&
+        (r.policySource === 'dm' || r.policySource === 'global' || r.policySource === 'group')
+      requireThat(isDmBind || !m.dm, '专用会话只允许绑定到指定群')
+      const occupiedEntries = Object.entries(s.topics).filter(([, t]) => t.targetKind !== 'session')
+      const activeTopicKeys = new Set(
+        Object.values(s.jobs)
+          .filter((x) => x.stage !== 'done' && x.stage !== 'review')
+          .map((x) => x.topic)
+          .filter(Boolean)
+      )
       const target =
         p.kind === 'branch'
-          ? p.branches.find((x) => !occupied.some((t) => t.chat === x || t.source === x))
+          ? p.branches.find((x) => !occupiedEntries.some(([, t]) => t.chat === x || t.source === x))
           : p.chat
       requireThat(target, '暂无可用分支，请在 Orca 桌面创建并补充分支')
       requireThat(
-        !occupied.some(
-          (t) =>
-            t.source === target ||
-            (t.chat === target &&
-              ((!featureBind && (t.dm || t.room !== m.room)) ||
-                t.bot !== f.bot ||
-                t.key !== f.key ||
-                t.strategy !== 'bind' ||
-                p.kind !== 'bind'))
-        ),
+        !occupiedEntries.some(([tk, t]) => {
+          if (t.source === target) return true
+          if (t.chat !== target) return false
+          if (p.kind !== 'bind') return true
+          if (t.bot !== f.bot || t.key !== f.key) return true
+          if (isManagedBind) {
+            return t.strategy !== 'bind' && activeTopicKeys.has(tk)
+          }
+          return t.dm || t.room !== m.room || t.strategy !== 'bind'
+        }),
         '会话已在其他信任范围内使用'
       )
       if (p.kind === 'branch') {
-        requireThat(target !== p.source && !occupied.some((t) => t.chat === p.source), '禁止写入分支源')
+        requireThat(
+          target !== p.source && !occupiedEntries.some(([, t]) => t.chat === p.source),
+          '禁止写入分支源'
+        )
         t.source = p.source
         t.anchor = p.anchor
       }
@@ -1474,48 +1490,24 @@ export class Engine {
             (allowedList.length === 1 ? allowedList[0].key : '')
           const targetFeat = targetKey ? allowedList.find((f) => f.key === targetKey) : undefined
           const botDisplayName = s.identity.name || targetFeat?.name || '机器人'
-          const targetPolicy = targetFeat
-            ? override?.policies.find((p) => p.key === targetFeat.key)?.policy || targetFeat.policy
-            : undefined
 
-          // 1. Fixed session enabled -> always block /new with clear guidance (never pretend to succeed)
-          if (targetPolicy?.kind === 'bind') {
-            return {
-              fixedBindNew: {
-                botId: targetFeat!.bot,
-                chatId: targetPolicy.chat,
-                featureName: targetFeat!.name
-              }
-            }
-          }
-          if (!targetFeat && allowedList.length > 0 && allowedList.every((f) => f.policy.kind === 'bind')) {
-            const firstBind = allowedList[0]
-            return {
-              fixedBindNew: {
-                botId: firstBind.bot,
-                chatId: (firstBind.policy as { kind: 'bind'; chat: string }).chat,
-                featureName: firstBind.name
-              }
-            }
-          }
-
-          // 2. Group chat: strictly owner-only
-          if (!m.dm && m.actor !== s.identity.owner) {
-            return {
-              hint: true,
-              stop: `仅主人可重置本群会话，如需开独立会话请发 @${botDisplayName} /solo 问题`
-            }
-          }
-
-          // 3. Inside an independent thread (DM topic, Group thread, /solo, autoWatch): reset that thread's Orca session
+          // 1. Inside a non-bind independent thread (/solo, autoWatch, DM/Group independent thread):
+          // allow resetting that thread's own Orca session without being blocked by group/global fixed bind.
           const isIndependentThread = Boolean(
             existingBound &&
               !existingBound.dmReuse &&
               !existingBound.groupShared &&
               existingBound.targetKind !== 'session' &&
+              existingBound.strategy !== 'bind' &&
               (m.thread || existingBound.replyInThread !== false)
           )
           if (isIndependentThread && existingBound) {
+            if (!m.dm && m.actor !== s.identity.owner) {
+              return {
+                hint: true,
+                stop: `仅主人可重置本群会话，如需开独立会话请发 @${botDisplayName} /solo 问题`
+              }
+            }
             if (!permitted(s, existingBound, m) || (m.dm && m.actor !== existingBound.person)) {
               return { hint: true, stop: '⚠️ 暂无权限重置当前话题会话。' }
             }
@@ -1536,6 +1528,56 @@ export class Engine {
             }
             const nextMsg: Incoming = { ...m, text: slash.rest }
             return claim(s, nextMsg, existingBound.key)
+          }
+
+          // 2. Fixed session enabled (DM, per-group, or group default) -> always block /new with clear guidance
+          const resolvedPolicy = targetFeat
+            ? effectiveFeaturePolicy(s, targetFeat, m.room, m.dm)
+            : undefined
+          if (resolvedPolicy?.policy.kind === 'bind') {
+            return {
+              fixedBindNew: {
+                botId: targetFeat!.bot,
+                chatId: resolvedPolicy.policy.chat,
+                featureName: targetFeat!.name,
+                scope:
+                  resolvedPolicy.source === 'dm'
+                    ? ('dm' as const)
+                    : resolvedPolicy.source === 'global'
+                      ? ('global' as const)
+                      : ('group' as const)
+              }
+            }
+          }
+          if (!targetFeat && allowedList.length > 0) {
+            const resolvedList = allowedList.map((f) => ({
+              f,
+              ...effectiveFeaturePolicy(s, f, m.room, m.dm)
+            }))
+            if (resolvedList.every((x) => x.policy.kind === 'bind')) {
+              const firstBind = resolvedList[0]
+              return {
+                fixedBindNew: {
+                  botId: firstBind.f.bot,
+                  chatId: (firstBind.policy as { kind: 'bind'; chat: string }).chat,
+                  featureName: firstBind.f.name,
+                  scope:
+                    firstBind.source === 'dm'
+                      ? ('dm' as const)
+                      : firstBind.source === 'global'
+                        ? ('global' as const)
+                        : ('group' as const)
+                }
+              }
+            }
+          }
+
+          // 3. Group chat: strictly owner-only
+          if (!m.dm && m.actor !== s.identity.owner) {
+            return {
+              hint: true,
+              stop: `仅主人可重置本群会话，如需开独立会话请发 @${botDisplayName} /solo 问题`
+            }
           }
 
           // 4. Group main-room shared slot (owner)
@@ -1638,15 +1680,21 @@ export class Engine {
     }
     if ('fixedBindNew' in result) {
       if (!result.fixedBindNew) return
-      const { botId, chatId } = result.fixedBindNew
+      const { botId, chatId, scope } = result.fixedBindNew
       let chatName = ''
       try {
         const list = await this.bot.chats(botId)
         chatName = list.find((c) => c.id === chatId)?.name || ''
       } catch {}
+      const prefix =
+        scope === 'dm'
+          ? '当前私聊已绑定固定会话'
+          : scope === 'group'
+            ? '当前群已绑定固定会话'
+            : '当前已绑定固定会话'
       const msg = chatName
-        ? `当前已绑定固定会话「${chatName}」，无法通过 /new 切换新会话，如需更换请在插件配置中调整。`
-        : '当前已绑定固定会话，无法通过 /new 切换新会话，如需更换请在插件配置中调整。'
+        ? `${prefix}「${chatName}」，无法通过 /new 切换新会话，如需更换请在插件配置中调整。`
+        : `${prefix}，无法通过 /new 切换新会话，如需更换请在插件配置中调整。`
       await this.sendOutbound(m, msg, uid()).catch(() =>
         this.issue('', new Issue('提示未能投递'), true, { input: m })
       )
@@ -2916,25 +2964,38 @@ export class Engine {
           const a = s.jobs[id],
             topic = s.topics[j.topic],
             feat = s.rules.features.find((f) => f.key === topic.key && f.bot === topic.bot),
-            featureBind =
-              topic.strategy === 'bind' && feat?.policy.kind === 'bind' && feat.policy.chat === rec.chat
+            effPolicy = feat
+              ? effectiveFeaturePolicy(s, feat, topic.room, topic.dm)
+              : undefined,
+            managedBind =
+              topic.strategy === 'bind' &&
+              effPolicy?.policy.kind === 'bind' &&
+              effPolicy.policy.chat === rec.chat &&
+              (effPolicy.source === 'dm' ||
+                effPolicy.source === 'global' ||
+                effPolicy.source === 'group'),
+            activeTopics = new Set(
+              Object.values(s.jobs)
+                .filter((x) => x.id !== id && x.stage !== 'done' && x.stage !== 'review')
+                .map((x) => x.topic)
+                .filter(Boolean)
+            )
           requireThat(
             rec.chat &&
               (!topic.chat || topic.chat === rec.chat) &&
-              !Object.values(s.topics).some(
-                (x) =>
-                  x.source === rec.chat ||
-                  (x !== topic &&
-                    x.chat === rec.chat &&
-                    !(
-                      (topic.targetKind === 'session' && x.targetKind === 'session') ||
-                      (topic.strategy === 'bind' &&
-                        x.strategy === 'bind' &&
-                        (featureBind || x.room === topic.room) &&
-                        x.key === topic.key &&
-                        x.bot === topic.bot)
-                    ))
-              ),
+              !Object.entries(s.topics).some(([xk, x]) => {
+                if (x.source === rec.chat) return true
+                if (x === topic || x.chat !== rec.chat) return false
+                if (topic.targetKind === 'session' && x.targetKind === 'session') return false
+                if (x.targetKind === 'session' && topic.targetKind !== 'session') return false
+                if (topic.strategy === 'bind' && x.key === topic.key && x.bot === topic.bot) {
+                  if (managedBind) {
+                    return x.strategy !== 'bind' && activeTopics.has(xk)
+                  }
+                  return (x.strategy !== 'bind' && activeTopics.has(xk)) || x.room !== topic.room
+                }
+                return true
+              }),
             '新会话归属冲突，停止投递'
           )
           topic.chat = rec.chat
@@ -4302,10 +4363,14 @@ export class Engine {
     chatEntries: ChatEntry[],
     chatInfo: { lastAsked?: string },
     tag?: string
-  ): { target?: { topicKey: string; t: Topic }; desktopInterrupted?: boolean; isAsyncWake: boolean } {
+  ): { target?: { topicKey: string; t: Topic }; desktopInterrupted?: boolean; isAsyncWake: boolean; ambiguous?: boolean } {
     if (entries.length === 1 && entries[0].t.strategy !== 'bind' && entries[0].t.targetKind !== 'session') {
       return { target: entries[0], isAsyncWake: true }
     }
+    const distinctTargets = new Set(
+      entries.map((e) => (e.t.dm ? 'dm:' + e.t.person : 'room:' + e.t.room))
+    )
+    const isMultiDestination = distinctTargets.size > 1
     let triggerIdx = -1
     for (let i = chatEntries.length - 2; i >= 0; i--) {
       if (chatEntries[i]?.kind === 'message' && chatEntries[i]?.role === 'user') {
@@ -4332,13 +4397,31 @@ export class Engine {
       break
     }
     if (originUser) {
-      if (!isFeishuPrompt(originUser.text || '', allTags)) {
+      const originText = originUser.text || ''
+      if (!isFeishuPrompt(originText, allTags)) {
         return { desktopInterrupted: true, isAsyncWake: false }
       }
-      const matched =
-        entries.find((e) => (e.t.jobTags || []).some((tg) => (originUser!.text || '').includes(tg))) ||
-        entries[0]
-      return { target: matched, isAsyncWake: true }
+      const matchedByTag = entries.find((e) =>
+        (e.t.jobTags || []).some((tg) => originText.includes(tg))
+      )
+      if (matchedByTag) {
+        return { target: matchedByTag, isAsyncWake: true }
+      }
+      const anchorRoom = originText.match(/\[飞书锚点\][^\n]*\bchat_id=([^\s]+)/)?.[1]
+      if (anchorRoom) {
+        const roomMatches = entries.filter((e) => e.t.room === anchorRoom)
+        if (roomMatches.length > 0) {
+          return { target: roomMatches[0], isAsyncWake: true }
+        }
+        return { isAsyncWake: true, ambiguous: true }
+      }
+      if (isMultiDestination) {
+        return { isAsyncWake: true, ambiguous: true }
+      }
+      return { target: entries[0], isAsyncWake: true }
+    }
+    if (isMultiDestination) {
+      return { isAsyncWake: true, ambiguous: true }
     }
     if (
       entries[0].t.desktopInterruptedAt &&
@@ -4814,7 +4897,10 @@ export class Engine {
                 } else {
                   await this.recordObserved(
                     entries.map((e) => e.topicKey),
-                    chatInfo
+                    chatInfo,
+                    resolved.ambiguous
+                      ? { logNote: '共享固定会话异步回复无法唯一确认来源群，已保守跳过防串群' }
+                      : undefined
                   )
                 }
               }
@@ -4843,6 +4929,8 @@ export class Engine {
                   itemTs < earliestTopicTime - 60000
                 )
                   continue
+                const isMultiDestination =
+                  new Set(entries.map((e) => (e.t.dm ? 'dm:' + e.t.person : 'room:' + e.t.room))).size > 1
                 let qTarget: { topicKey: string; t: Topic } | undefined
                 if (entries.length === 1 && entries[0].t.strategy !== 'bind') {
                   qTarget = entries[0]
@@ -4854,15 +4942,19 @@ export class Engine {
                       tags.some((tg) => e.t.jobTags?.includes(tg))
                     )
                   } else if (!resolvedDesktopInterrupted) {
-                    const candidate = resolvedReplyTarget || entries[0]
-                    const notInterrupted =
-                      !candidate.t.desktopInterruptedAt ||
-                      candidate.t.desktopInterruptedAt < (candidate.t.lastDeliveredAt || 0)
-                    const wakeOk =
-                      resolvedAsyncWake ||
-                      !!resolvedReplyTarget ||
-                      isAsyncWakePrompt(chatInfo.lastAsked || '')
-                    if (notInterrupted && wakeOk) qTarget = candidate
+                    const candidate = isMultiDestination
+                      ? resolvedReplyTarget
+                      : resolvedReplyTarget || entries[0]
+                    if (candidate) {
+                      const notInterrupted =
+                        !candidate.t.desktopInterruptedAt ||
+                        candidate.t.desktopInterruptedAt < (candidate.t.lastDeliveredAt || 0)
+                      const wakeOk =
+                        resolvedAsyncWake ||
+                        !!resolvedReplyTarget ||
+                        isAsyncWakePrompt(chatInfo.lastAsked || '')
+                      if (notInterrupted && wakeOk) qTarget = candidate
+                    }
                   }
                 }
                 if (!qTarget) continue

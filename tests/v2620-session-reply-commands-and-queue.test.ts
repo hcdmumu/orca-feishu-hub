@@ -43,17 +43,18 @@ function makeAutoWatchRule(overrides: Partial<AutoWatchRule> = {}): AutoWatchRul
   }
 }
 
-test('1. rc.20~rc.22 版本与配置面板/旧数据平滑迁移契约 + autoWatch 绝对隔离（不混入群共享或功能级固定会话）', async () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.22')
+test('1. rc.20~rc.24 版本与配置面板/旧数据平滑迁移契约 + autoWatch 绝对隔离（不混入群共享或功能级固定会话）', async () => {
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.24')
 
-  // Panel source contract: removed old 「新话题」 section & setPolicy, added 「会话与回复方式」 & #bindFixedSession
+  // Panel source contract: removed old 「新话题」 section, setPolicy, and #bindFixedSession toggle; unified 3-tier 「会话与回复方式」
   const panelSrc = readFileSync('src/panel.ts', 'utf8')
   assert(panelSrc.includes('会话与回复方式'))
-  assert(panelSrc.includes('私聊回复方式'))
-  assert(panelSrc.includes('群聊回复方式'))
-  assert(panelSrc.includes('按群单独设置'))
-  assert(panelSrc.includes('绑定固定会话'))
-  assert(panelSrc.includes('id="bindFixedSession"'))
+  assert(panelSrc.includes('私聊'))
+  assert(panelSrc.includes('群聊默认'))
+  assert(panelSrc.includes('按群单独覆盖'))
+  assert(panelSrc.includes('id="dmPolicyChat"'))
+  assert(panelSrc.includes('id="groupPolicyChat"'))
+  assert(!panelSrc.includes('id="bindFixedSession"'), 'Old #bindFixedSession toggle must be removed in rc.24')
   assert(!panelSrc.includes('data-act="setPolicy"'), 'Old setPolicy segmented control must be removed')
   assert(!panelSrc.includes('>新话题</span>'), 'Old 新话题 section title must be removed')
 
@@ -459,11 +460,11 @@ test('3. /new 命令全矩阵：私聊、群主人（只重置当前群）、群
     assert(replyG.includes('项目范围讨论'), replyG)
     assert(replyG.includes('无法通过 /new 切换新会话'), replyG)
 
-    // DM /new <问题> -> ALSO blocked, never calls Bot!
+    // DM /new <问题> -> ALSO blocked with DM-specific fixed session prompt, never calls Bot!
     await f.engine.receive(incoming({ id: 'om_fix_new_dm', room: 'dm-fix', dm: true, actor: 'me', text: '/new 新问题', at: false }))
     assert.equal(f.bot.calls.length, 0)
     const replyDm = String(f.io.chatSends.at(-1)?.body)
-    assert(replyDm.includes('当前已绑定固定会话'), replyDm)
+    assert(replyDm.includes('当前私聊已绑定固定会话'), replyDm)
     assert(replyDm.includes('项目范围讨论'), replyDm)
   }
 })

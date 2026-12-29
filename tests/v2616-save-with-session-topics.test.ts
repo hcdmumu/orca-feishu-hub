@@ -94,6 +94,7 @@ function makeRealLikeState() {
       groupAt: true,
       groupReplyMode: 'thread',
       groupReplyModeOverrides: {},
+      groupPolicyOverrides: {},
       groups: ['oc_group_1'],
       members: [],
       memberAccessMode: 'owner_and_group_members',

@@ -180,6 +180,7 @@ test('当存在多个本机不可用且开启的 Bot 时，可直接逐个移除
     groupAt: true,
     groupReplyMode: 'thread',
     groupReplyModeOverrides: {},
+    groupPolicyOverrides: {},
     groups: [],
     members: [],
     memberAccessMode: 'owner_only',

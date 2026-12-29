@@ -3,6 +3,7 @@ import type {
   DmSessionMode,
   Feature,
   GroupConfirmMode,
+  GroupPolicy,
   GroupReplyMode,
   MemberAccessMode,
   Policy,
@@ -53,21 +54,9 @@ const resolveReplyMode = (f: Pick<Feature, 'mode'> | { mode?: unknown }): Featur
 const DM_REPLY_MODES: readonly {
   id: DmSessionMode
   label: string
-  desc: string
-  fixedDesc: string
 }[] = [
-  {
-    id: 'topic',
-    label: '独立话题回复',
-    desc: '每条新私聊拉起独立飞书话题并新开独立会话，话题内追问续在同一会话',
-    fixedDesc: '每条新私聊拉起独立话题框（已绑定固定会话，/new 不切换，仍支持 /solo 开独立会话）'
-  },
-  {
-    id: 'reuse',
-    label: '直接引用回复',
-    desc: '不开话题框，自动连续复用 1 条私聊专属会话；发 /new 切换，发 /solo 开独立会话',
-    fixedDesc: '不开话题框直接回复（已绑定固定会话，/new 不切换，仍支持 /solo 开独立会话）'
-  }
+  { id: 'reuse', label: '直接引用回复' },
+  { id: 'topic', label: '独立话题回复' }
 ] as const
 
 const resolveDmSessionMode = (f: Feature): DmSessionMode =>
@@ -76,25 +65,46 @@ const resolveDmSessionMode = (f: Feature): DmSessionMode =>
 const GROUP_REPLY_MODES: readonly {
   id: GroupReplyMode
   label: string
-  desc: string
-  fixedDesc: string
 }[] = [
-  {
-    id: 'thread',
-    label: '独立话题回复',
-    desc: '群内每次新 @ 机器人拉起独立飞书话题并新开独立会话，话题内追问免 @',
-    fixedDesc: '群内每次新 @ 机器人拉起独立话题框，话题内追问免 @（已绑定固定会话，/new 不切换，仍支持 /solo 开独立会话）'
-  },
-  {
-    id: 'quote',
-    label: '直接引用回复',
-    desc: '主群直接引用回复，按群自动维护 1 条专属会话；发 /new 重置，发 /solo 开独立会话',
-    fixedDesc: '主群直接引用回复，不开话题框（已绑定固定会话，/new 不切换，仍支持 /solo 开独立会话）'
-  }
+  { id: 'thread', label: '独立话题回复' },
+  { id: 'quote', label: '直接引用回复' }
 ] as const
+
+const REPLY_SHORT: Record<GroupReplyMode, string> = {
+  quote: '直接引用',
+  thread: '独立话题'
+}
 
 const resolveGroupReplyMode = (f: Feature): GroupReplyMode =>
   f.groupReplyMode === 'quote' ? 'quote' : 'thread'
+
+const toFixedPolicy = (p: Policy | GroupPolicy | undefined): GroupPolicy =>
+  p?.kind === 'bind' ? { kind: 'bind', chat: p.chat, consent: true } : { kind: 'new' }
+
+const resolveDmPolicy = (f: Feature): GroupPolicy =>
+  f.dmPolicy !== undefined ? f.dmPolicy : toFixedPolicy(f.policy)
+
+const applyGroupDefaultPolicy = (f: Feature, next: GroupPolicy) => {
+  if (f.dmPolicy === undefined) {
+    f.dmPolicy = toFixedPolicy(f.policy)
+  }
+  f.policy = next
+}
+
+const customizedGroupIdsOf = (f: Feature | undefined): string[] =>
+  f
+    ? [
+        ...new Set([
+          ...Object.keys(f.groupReplyModeOverrides || {}),
+          ...Object.keys(f.groupPolicyOverrides || {})
+        ])
+      ]
+    : []
+
+const clipLabel = (raw: string, max = 16) => {
+  const chars = Array.from(raw)
+  return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : raw
+}
 
 const MEMBER_ACCESS_MODES: readonly {
   id: MemberAccessMode
@@ -231,6 +241,7 @@ const ICONS = {
   plus: svg('<path d="M12 5v14M5 12h14"/>', 15),
   back: svg('<path d="m15 18-6-6 6-6"/>', 16),
   chevron: svg('<path d="m9 6 6 6-6 6"/>', 15),
+  chevDown: svg('<path d="m6 9 6 6 6-6"/>', 15),
   refresh: svg('<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>', 15),
   bot: svg(
     '<path d="M12 7V3H9M6 7h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2ZM9 12v2m6-2v2M2 12v3m20-3v3"/>',
@@ -304,6 +315,7 @@ let room = ''
 let botGroupScopeMode: 'all' | 'selected' = 'all'
 let chats: Named[] = []
 let chatsBot = ''
+let chatsLoading = false
 let wizard = false
 let setupTab: 'auth' | 'manual' = 'auth'
 let back = ''
@@ -322,6 +334,47 @@ let memberLoading = false
 let memberFeedback: MemberFeedback | null = null
 let watchMemberLoadingRule = ''
 let watchMemberFeedback: Record<string, MemberFeedback> = {}
+let groupOverridesListOpen = false
+let groupPickerOpen = false
+let groupsLoading = false
+let expandedGroupOverrideRows = new Set<string>()
+let pendingOverrideGroups: string[] = []
+let sessionSaveStatus: { tone: 'ok' | 'err' | 'saving' | 'pending'; text: string } | null = null
+let sessionSaveTimer: ReturnType<typeof setTimeout> | undefined
+
+function resetSessionUiState(f: Feature | undefined) {
+  const customized = customizedGroupIdsOf(f)
+  groupOverridesListOpen = customized.length > 0
+  groupPickerOpen = false
+  groupsLoading = false
+  expandedGroupOverrideRows = new Set()
+  pendingOverrideGroups = []
+  clearTimeout(sessionSaveTimer)
+  sessionSaveStatus = null
+}
+
+function flashSessionStatus(
+  tone: 'ok' | 'err' | 'saving' | 'pending',
+  text: string,
+  autoHideMs = 0
+) {
+  clearTimeout(sessionSaveTimer)
+  sessionSaveStatus = { tone, text }
+  if (autoHideMs > 0) {
+    sessionSaveTimer = setTimeout(() => {
+      if (sessionSaveStatus?.text === text && sessionSaveStatus?.tone === tone) {
+        sessionSaveStatus = null
+        const el = document.getElementById('session-save-status')
+        if (el) el.classList.remove('show')
+      }
+    }, autoHideMs)
+  }
+}
+
+function restoreFeature(key: string, prev: Feature) {
+  const idx = draft.features.findIndex((x) => x.key === key)
+  if (idx >= 0) draft.features[idx] = prev
+}
 
 const current = () => draft?.features.find((f) => f.key === selected)
 const apps = (): AppChoice[] => state?.apps || []
@@ -391,6 +444,10 @@ function canAutoSaveCleanDraft(feat: Feature | undefined): boolean {
   if (botGroupScopeMode === 'selected' && !feat.groups.length) return false
   for (const f of draft.features) {
     if (f.policy.kind === 'bind' && !f.policy.chat) return false
+    if (f.dmPolicy?.kind === 'bind' && !f.dmPolicy.chat) return false
+    for (const gp of Object.values(f.groupPolicyOverrides || {})) {
+      if (gp.kind === 'bind' && !gp.chat) return false
+    }
     for (const rule of f.autoWatch || []) {
       if (!rule.name.trim()) return false
       if (rule.enabled && !rule.chatIds.length) return false
@@ -403,15 +460,26 @@ function canAutoSaveCleanDraft(feat: Feature | undefined): boolean {
   return true
 }
 
-async function autoSaveModeChange(wasDirty: boolean, feat: Feature | undefined, toastText: string) {
-  if (wasDirty || busy || !canAutoSaveCleanDraft(feat)) {
+async function autoSaveSessionChange(
+  wasDirty: boolean,
+  feat: Feature | undefined,
+  rollback: () => void,
+  statusText: string,
+  toastText: string,
+  fromAct = false
+) {
+  if (wasDirty || (!fromAct && busy) || !canAutoSaveCleanDraft(feat)) {
     mark()
+    flashSessionStatus('pending', '待点击底部「保存修改」生效')
     render()
     return
   }
-  busy = true
+  if (!fromAct) {
+    busy = true
+    app.inert = true
+  }
   saving = true
-  mark()
+  flashSessionStatus('saving', '正在保存…')
   render()
   try {
     for (const f of draft.features) {
@@ -420,14 +488,24 @@ async function autoSaveModeChange(wasDirty: boolean, feat: Feature | undefined, 
       }
     }
     update(await bridge('save', { revision, rules: draft, expand: false }), true)
+    const savedCustomized = new Set(customizedGroupIdsOf(current()))
+    pendingOverrideGroups = pendingOverrideGroups.filter((gid) => !savedCustomized.has(gid))
+    flashSessionStatus('ok', statusText, 2200)
     notice(toastText)
   } catch (err) {
-    notice(err instanceof Error ? err.message : '自动保存失败，请点击底部「保存修改」')
+    rollback()
+    dirty = false
+    const msg = err instanceof Error ? err.message : '自动保存失败，请重试'
+    flashSessionStatus('err', '未保存：' + msg, 5000)
+    notice(msg)
   } finally {
     saving = false
-    busy = false
+    if (!fromAct) {
+      app.inert = false
+      busy = false
+    }
     render()
-    if (again) {
+    if (!fromAct && again) {
       again = false
       void refresh()
     }
@@ -463,8 +541,10 @@ function changeView(s: any) {
   memberFeedback = null
   watchMemberLoadingRule = ''
   watchMemberFeedback = {}
+  resetSessionUiState(active)
   chats = []
   chatsBot = ''
+  chatsLoading = false
   wizard = !s.app
   setupTab = 'auth'
   qr = undefined
@@ -491,7 +571,7 @@ async function switchTo(key?: string) {
   if (dirty && state.app) kept.set(state.scope, { draft, revision, selected })
   if (!key) back = state.scope
   changeView(s)
-  if (key && selected) await loadBotChats()
+  if (key && selected) await loadBotChats(true).catch(() => {})
   render(true)
 }
 
@@ -605,16 +685,26 @@ function botSummary(f: Feature) {
       ? '全部群'
       : `已选 ${f.groups.length} 群`
   const dmText = !f.dm ? '禁私聊' : resolveDmSessionMode(f) === 'topic' ? '私聊独立话题' : '私聊直接引用'
+  const dmPolicy = resolveDmPolicy(f)
+  const dmBind = dmPolicy.kind === 'bind'
+  const groupDefaultBind = f.policy.kind === 'bind'
   const groupReplyMode = resolveGroupReplyMode(f)
-  const groupOverrideCount = Object.keys(f.groupReplyModeOverrides || {}).length
+  const groupReplyOverrideCount = Object.keys(f.groupReplyModeOverrides || {}).length
+  const groupPolicyOverrides = f.groupPolicyOverrides || {}
+  const groupBindCount = Object.values(groupPolicyOverrides).filter((p) => p.kind === 'bind').length
+  const groupPolicyOverrideCount = Object.keys(groupPolicyOverrides).length
   const activeWatch = (f.autoWatch || []).filter((r) => r.enabled).length
   const parts: string[] = [resolveReplyMode(f)]
-  if (f.policy.kind === 'bind') parts.push('绑定固定会话')
+  if (dmBind) parts.push('私聊固定会话')
+  if (groupDefaultBind) parts.push('群默认固定会话')
+  if (groupBindCount > 0) parts.push(`按群固定会话 ${groupBindCount} 群`)
   parts.push(whoText)
   if (confirmShort) parts.push(confirmShort)
   parts.push(groupText)
   if (groupReplyMode === 'quote') parts.push('群直接引用')
-  if (groupOverrideCount > 0) parts.push('含按群设置')
+  if (groupReplyOverrideCount > 0 || (groupPolicyOverrideCount > 0 && groupBindCount === 0)) {
+    parts.push('含按群覆盖')
+  }
   parts.push(dmText)
   if (activeWatch) parts.push(`免@监听 ${activeWatch} 条`)
   return parts.join(' · ')
@@ -902,12 +992,82 @@ function replyPreview(mode: string, botLabel: string) {
     </div>`
 }
 
+function resolveChatLabel(chatId: string) {
+  return chats.find((c) => c.id === chatId)?.name || (chatsLoading ? '加载中…' : '已选会话')
+}
+
+function dmSessionDescHtml(mode: DmSessionMode, boundChat: string) {
+  if (boundChat) {
+    const name = e(clipLabel(resolveChatLabel(boundChat), 20))
+    return mode === 'topic'
+      ? `每条新私聊拉起独立话题框，固定写入「<b>${name}</b>」；/new 不切换，仍支持 /solo 开独立会话`
+      : `不开话题框，固定写入「<b>${name}</b>」；/new 不切换，仍支持 /solo 开独立会话`
+  }
+  return mode === 'topic'
+    ? '每条新私聊拉起独立飞书话题并新开独立会话，话题内追问续在同一会话'
+    : '不开话题框，自动连续复用 1 条私聊专属会话；发 /new 切换，发 /solo 开独立会话'
+}
+
+function groupDefaultDescHtml(mode: GroupReplyMode, boundChat: string) {
+  if (boundChat) {
+    const name = e(clipLabel(resolveChatLabel(boundChat), 20))
+    return mode === 'quote'
+      ? `主群直接引用回复，未单独覆盖的群均固定写入「<b>${name}</b>」；/new 不切换，仍支持 /solo 开独立会话`
+      : `群内每次新 @ 机器人拉起独立话题框（话题内免 @），未单独覆盖的群均固定写入「<b>${name}</b>」；/new 不切换，仍支持 /solo 开独立会话`
+  }
+  return mode === 'quote'
+    ? '主群直接引用回复，按群自动维护 1 条专属会话；发 /new 重置，发 /solo 开独立会话'
+    : '群内每次新 @ 机器人拉起独立飞书话题并新开独立会话，话题内追问免 @'
+}
+
+function groupOverrideDescHtml(
+  defaultReply: GroupReplyMode,
+  defaultChat: string,
+  ovReply: GroupReplyMode | '',
+  gp: GroupPolicy | undefined
+) {
+  const effReply: GroupReplyMode = ovReply || defaultReply
+  const effChat = gp?.kind === 'new' ? '' : gp?.kind === 'bind' ? gp.chat : defaultChat
+  if (effChat) {
+    const name = e(clipLabel(resolveChatLabel(effChat), 22))
+    return effReply === 'quote'
+      ? `主群直接引用回复，固定写入「<b>${name}</b>」；/new 不切换，仍支持 /solo 开独立会话`
+      : `群内新 @ 拉起话题框（话题内免 @），固定写入「<b>${name}</b>」；/new 不切换，仍支持 /solo 开独立会话`
+  }
+  return effReply === 'quote'
+    ? '主群直接引用回复，本群自动维护 1 条专属会话；发 /new 重置，发 /solo 开独立会话'
+    : '群内每次新 @ 机器人拉起独立飞书话题并新开独立会话，话题内追问免 @'
+}
+
+function groupOverrideSummaryHtml(
+  defaultReply: GroupReplyMode,
+  defaultChat: string,
+  ovReply: GroupReplyMode | '',
+  gp: GroupPolicy | undefined
+) {
+  const rTxt = ovReply
+    ? `<span class="accent-txt">${REPLY_SHORT[ovReply]}</span>`
+    : `<span>${REPLY_SHORT[defaultReply]}</span>`
+  let cTxt: string
+  if (gp?.kind === 'new') {
+    cTxt = `<span class="accent-txt">自动管理</span>`
+  } else if (gp?.kind === 'bind') {
+    cTxt = `<span class="accent-txt">固定「${e(clipLabel(resolveChatLabel(gp.chat), 13))}」</span>`
+  } else if (defaultChat) {
+    cTxt = `<span>共享「${e(clipLabel(resolveChatLabel(defaultChat), 11))}」</span>`
+  } else {
+    cTxt = `<span>自动管理</span>`
+  }
+  return `${rTxt}<span>·</span>${cTxt}`
+}
+
 function editorView(f: Feature) {
   const bot = bots.find((b) => b.id === f.bot)
   const replyMode = resolveReplyMode(f)
   const modeInfo = REPLY_MODES.find((m) => m.id === replyMode) || REPLY_MODES[0]
-  const isBindFixed = f.policy.kind === 'bind'
-  const boundChat = f.policy.kind === 'bind' ? f.policy.chat : ''
+  const dmPolicy = resolveDmPolicy(f)
+  const dmBoundChat = dmPolicy.kind === 'bind' ? dmPolicy.chat : ''
+  const groupDefaultBoundChat = f.policy.kind === 'bind' ? f.policy.chat : ''
 
   const allGroups: Named[] = [
     ...state.groups,
@@ -936,19 +1096,32 @@ function editorView(f: Feature) {
     GROUP_CONFIRM_MODES.find((m) => m.id === confirmMode) || GROUP_CONFIRM_MODES[0]
   const selectedRoom = resolveMemberRoom(f)
   const dmSessionMode = resolveDmSessionMode(f)
-  const dmSessionInfo =
-    DM_REPLY_MODES.find((m) => m.id === dmSessionMode) || DM_REPLY_MODES[1]
   const groupReplyMode = resolveGroupReplyMode(f)
-  const groupReplyInfo =
-    GROUP_REPLY_MODES.find((m) => m.id === groupReplyMode) || GROUP_REPLY_MODES[0]
-  const groupOverrides = f.groupReplyModeOverrides || {}
-  const overrideKeys = Object.keys(groupOverrides)
-  const overrideGroups: Named[] = [
-    ...state.groups,
-    ...overrideKeys
-      .filter((gid) => !state.groups.some((g: Named) => g.id === gid))
-      .map((gid, i) => ({ id: gid, name: '已配置群 · 名称待读取 ' + (i + 1) }))
+  const groupReplyOverrides = f.groupReplyModeOverrides || {}
+  const groupPolicyOverrides = f.groupPolicyOverrides || {}
+  const customizedGroupIds = customizedGroupIdsOf(f)
+  const listedGroupIds = [
+    ...new Set([...customizedGroupIds, ...pendingOverrideGroups])
   ]
+  const remainingOverrideGroups: Named[] = (state.groups || []).filter(
+    (g: Named) => !listedGroupIds.includes(g.id)
+  )
+  const resolveGroupName = (gid: string, idx: number) =>
+    (state.groups || []).find((g: Named) => g.id === gid)?.name ||
+    '已配置群 · 名称待读取 ' + (idx + 1)
+  const bindChatUsage = new Map<string, number>()
+  const bumpUsage = (id: string) => {
+    if (id) bindChatUsage.set(id, (bindChatUsage.get(id) || 0) + 1)
+  }
+  bumpUsage(dmBoundChat)
+  bumpUsage(groupDefaultBoundChat)
+  for (const gp of Object.values(groupPolicyOverrides)) {
+    if (gp.kind === 'bind' && gp.chat) bumpUsage(gp.chat)
+  }
+  const defaultChatFollowLabel = groupDefaultBoundChat
+    ? `跟随默认（${clipLabel(resolveChatLabel(groupDefaultBoundChat), 12)}）`
+    : '跟随默认（自动管理）'
+  const isDmShared = Boolean(dmBoundChat && (bindChatUsage.get(dmBoundChat) || 0) >= 2)
   const dmDesc =
     memberMode === 'selected'
       ? '允许已配对主人及指定人员在飞书私聊直接提问'
@@ -1030,91 +1203,194 @@ function editorView(f: Feature) {
     </section>
 
     <section class="group" id="session-reply-section">
-      <div class="group-head"><span class="group-title">会话与回复方式</span></div>
-      <div class="card">
-        <div class="setting-row">
-          <div class="setting-main">
-            <div class="setting-lead">
-              <span class="row-ico">${ICONS.message}</span>
-              <div class="setting-copy">
-                <strong>私聊回复方式</strong>
-                <small id="dm-reply-desc">${e(isBindFixed ? dmSessionInfo.fixedDesc : dmSessionInfo.desc)}</small>
+      <div class="group-head">
+        <span class="group-title">会话与回复方式</span>
+        <div class="sr-head-tools">
+          <span id="session-save-status" class="sr-save-status ${sessionSaveStatus ? 'show ' + sessionSaveStatus.tone : ''}" role="${sessionSaveStatus?.tone === 'err' ? 'alert' : 'status'}">
+            ${sessionSaveStatus?.tone === 'ok' ? ICONS.check : ''}<span>${e(sessionSaveStatus?.text || '')}</span>
+          </span>
+          ${button('refreshChats', ICONS.refresh + (chatsLoading ? '读取中…' : '刷新会话'), 'ghost sm sr-refresh-btn', '', chatsLoading ? 'disabled' : '')}
+        </div>
+      </div>
+      <div class="card sr-card">
+        <div class="sr-row" id="sr-dm-row">
+          <div class="sr-lead">
+            <span class="row-ico">${ICONS.message}</span>
+            <div class="sr-copy">
+              <div class="sr-title-line">
+                <strong>私聊</strong>
+                ${isDmShared ? '<span class="sr-badge amber" data-shared-hint="dm">共享此会话</span>' : ''}
               </div>
+              <div class="sr-desc" id="dm-reply-desc">${dmSessionDescHtml(dmSessionMode, dmBoundChat)}</div>
             </div>
-            <div class="setting-ctrl">
+          </div>
+          <div class="sr-ctrl-grid">
+            <div class="sr-ctrl-col">
+              <span class="sr-mini-label">回复方式</span>
               <select id="dmSessionMode" aria-label="私聊回复方式">
                 ${DM_REPLY_MODES.map((m) => option(m.id, m.label, dmSessionMode)).join('')}
               </select>
             </div>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-main">
-            <div class="setting-lead">
-              <span class="row-ico">${ICONS.at}</span>
-              <div class="setting-copy">
-                <strong>群聊回复方式</strong>
-                <small id="group-reply-desc">${e(isBindFixed ? groupReplyInfo.fixedDesc : groupReplyInfo.desc)}</small>
-              </div>
-            </div>
-            <div class="setting-ctrl">
-              <select id="groupReplyMode" aria-label="群聊回复方式">
-                ${GROUP_REPLY_MODES.map((m) => option(m.id, m.label, groupReplyMode)).join('')}
+            <div class="sr-ctrl-col">
+              <span class="sr-mini-label">目标会话</span>
+              <select id="dmPolicyChat" class="${dmBoundChat ? 'active-bind' : ''}" aria-label="私聊目标会话">
+                ${option('', '自动管理（不绑定）', dmBoundChat)}
+                ${dmBoundChat && !chats.some((c) => c.id === dmBoundChat) ? option(dmBoundChat, '固定：' + (chatsLoading ? '加载中…' : '已选会话（点击刷新核对）'), dmBoundChat) : ''}
+                ${chats.map((c) => option(c.id, '固定：' + c.name, dmBoundChat)).join('')}
               </select>
             </div>
           </div>
-          <div class="setting-sub">
-            <details class="subtle-fold" id="group-reply-overrides">
-              <summary>按群单独设置${overrideKeys.length ? `（已设 ${overrideKeys.length} 群）` : ''}</summary>
-              ${
-                overrideGroups.length
-                  ? `<div class="override-list">${overrideGroups
-                      .map((g) => {
-                        const val = Object.hasOwn(groupOverrides, g.id) ? groupOverrides[g.id] : ''
-                        return `<div class="override-row">
-                          <span class="override-name">${e(g.name)}</span>
-                          <select class="override-select" data-group-reply-override="${e(g.id)}" aria-label="${e(g.name)} 群聊回复方式">
-                            ${option('', '跟随全局', val)}
-                            ${option('thread', '独立话题回复', val)}
-                            ${option('quote', '直接引用回复', val)}
-                          </select>
-                        </div>`
-                      })
-                      .join('')}</div>`
-                  : `<small class="setting-hint">尚未读取到已加入群，请点击下方「读取群聊」后可按群单独设置。</small>`
-              }
-            </details>
+        </div>
+
+        <div class="sr-row" id="sr-group-default-row">
+          <div class="sr-lead">
+            <span class="row-ico">${ICONS.at}</span>
+            <div class="sr-copy">
+              <div class="sr-title-line">
+                <strong>群聊默认</strong>
+                ${groupDefaultBoundChat ? '<span class="sr-badge amber" data-shared-hint="group-default">未覆盖群共享此会话</span>' : ''}
+              </div>
+              <div class="sr-desc" id="group-reply-desc">${groupDefaultDescHtml(groupReplyMode, groupDefaultBoundChat)}</div>
+            </div>
+          </div>
+          <div class="sr-ctrl-grid">
+            <div class="sr-ctrl-col">
+              <span class="sr-mini-label">默认回复方式</span>
+              <select id="groupReplyMode" aria-label="群聊默认回复方式">
+                ${GROUP_REPLY_MODES.map((m) => option(m.id, m.label, groupReplyMode)).join('')}
+              </select>
+            </div>
+            <div class="sr-ctrl-col">
+              <span class="sr-mini-label">默认目标会话</span>
+              <select id="groupPolicyChat" class="${groupDefaultBoundChat ? 'active-bind' : ''}" aria-label="群聊默认目标会话">
+                ${option('', '自动管理（不绑定）', groupDefaultBoundChat)}
+                ${groupDefaultBoundChat && !chats.some((c) => c.id === groupDefaultBoundChat) ? option(groupDefaultBoundChat, '固定共享：' + (chatsLoading ? '加载中…' : '已选会话（点击刷新核对）'), groupDefaultBoundChat) : ''}
+                ${chats.map((c) => option(c.id, '固定共享：' + c.name, groupDefaultBoundChat)).join('')}
+              </select>
+            </div>
           </div>
         </div>
 
-        <div class="setting-row">
-          <div class="setting-main">
-            <div class="setting-lead">
-              <span class="row-ico">${ICONS.link}</span>
-              <div class="setting-copy">
-                <strong>绑定固定会话</strong>
-                <small>开启后私聊与群聊常规对话均写入同一已有 Orca 会话，仍支持 /solo 单次新开独立会话</small>
-              </div>
-            </div>
-            <div class="setting-ctrl">
-              ${switchEl(isBindFixed, 'id="bindFixedSession"', false, '绑定固定会话')}
+        <div class="sr-row" id="group-overrides" data-open="${groupOverridesListOpen ? 'true' : 'false'}">
+          <div class="sr-fold-head">
+            <button type="button" class="sr-fold-trigger" data-act="toggleGroupOverridesList" aria-expanded="${groupOverridesListOpen}">
+              <span class="row-ico">${ICONS.users}</span>
+              <span class="sr-copy">
+                <span class="sr-title-line">
+                  <strong>按群单独覆盖</strong>
+                  <span class="sr-badge ${listedGroupIds.length ? 'blue' : 'muted'}" id="group-overrides-count">${listedGroupIds.length ? `已设 ${listedGroupIds.length} 群` : '未设置'}</span>
+                </span>
+                <span class="sr-desc">为单个飞书群单独指定回复方式或固定会话，优先级高于上方群聊默认</span>
+              </span>
+            </button>
+            <div class="sr-fold-actions">
+              <button type="button" class="sm sr-link-blue" data-act="toggleGroupPicker" id="add-group-override-btn">${ICONS.plus}添加群</button>
+              <button type="button" class="ghost sm sr-fold-chevron-btn" data-act="toggleGroupOverridesList" aria-label="收起或展开群列表" aria-expanded="${groupOverridesListOpen}">
+                <span class="sr-chev-down${groupOverridesListOpen ? ' open' : ''}">${ICONS.chevDown}</span>
+              </button>
             </div>
           </div>
+
           ${
-            isBindFixed
-              ? `<div class="setting-sub" id="bind-target-wrap">
-                  <label class="field">目标会话
-                    <div class="line nowrap">
-                      <select data-f="bindChat" id="bindChat" class="grow" aria-label="目标会话">
-                        ${option('', chats.length ? '请选择目标会话…' : '暂无可用会话，请刷新列表或先在 Orca 创建', boundChat)}
-                        ${boundChat && !chats.some((c) => c.id === boundChat) ? option(boundChat, '已选会话（点击刷新列表核对）', boundChat) : ''}
-                        ${chats.map((c) => option(c.id, c.name, boundChat)).join('')}
-                      </select>
-                      ${button('refreshChats', ICONS.refresh + '刷新列表', 'sm')}
-                    </div>
-                  </label>
-                  <small class="setting-hint">仅展示当前 Orca Bot 下可用且未关闭的已有会话（含 Home 当前主会话），不支持跨 Bot 选择。</small>
+            groupOverridesListOpen
+              ? `<div class="sr-glist" id="group-overrides-list">
+                  ${
+                    listedGroupIds.length
+                      ? listedGroupIds
+                          .map((gid, idx) => {
+                            const gName = resolveGroupName(gid, idx)
+                            const ovReply: GroupReplyMode | '' = Object.hasOwn(groupReplyOverrides, gid)
+                              ? groupReplyOverrides[gid]
+                              : ''
+                            const gp = Object.hasOwn(groupPolicyOverrides, gid)
+                              ? groupPolicyOverrides[gid]
+                              : undefined
+                            const sessionVal =
+                              gp?.kind === 'bind'
+                                ? 'bind:' + gp.chat
+                                : gp?.kind === 'new'
+                                  ? '__new__'
+                                  : ''
+                            const boundGroupChat = gp?.kind === 'bind' ? gp.chat : ''
+                            const isUnknownBoundChat = Boolean(
+                              boundGroupChat && !chats.some((c) => c.id === boundGroupChat)
+                            )
+                            const effChat =
+                              gp?.kind === 'new'
+                                ? ''
+                                : gp?.kind === 'bind'
+                                  ? gp.chat
+                                  : groupDefaultBoundChat
+                            const isSharedChat = Boolean(
+                              effChat && (bindChatUsage.get(effChat) || 0) >= 2
+                            )
+                            const isRowOpen = expandedGroupOverrideRows.has(gid)
+                            return `<div class="sr-gitem" data-group-override-row="${e(gid)}" data-expanded="${isRowOpen ? 'true' : 'false'}">
+                              <button type="button" class="sr-gitem-head" data-act="toggleGroupOverrideRow" data-value="${e(gid)}" aria-expanded="${isRowOpen}">
+                                <span class="sr-gitem-left">
+                                  <span class="sr-chev${isRowOpen ? ' open' : ''}">${ICONS.chevron}</span>
+                                  <span class="sr-gitem-name">${e(gName)}</span>
+                                  ${isSharedChat ? `<span class="sr-badge amber" data-shared-hint="${e(gid)}">共享</span>` : ''}
+                                </span>
+                                <span class="sr-gitem-summary">${groupOverrideSummaryHtml(groupReplyMode, groupDefaultBoundChat, ovReply, gp)}</span>
+                              </button>
+                              ${
+                                isRowOpen
+                                  ? `<div class="sr-gitem-body">
+                                      <div class="sr-gitem-fields">
+                                        <div class="sr-ctrl-col">
+                                          <span class="sr-mini-label">回复方式</span>
+                                          <select class="${ovReply ? 'active-bind' : ''}" data-group-reply-override="${e(gid)}" aria-label="${e(gName)} 回复方式">
+                                            ${option('', `跟随默认（${REPLY_SHORT[groupReplyMode]}）`, ovReply)}
+                                            ${option('thread', '独立话题回复', ovReply)}
+                                            ${option('quote', '直接引用回复', ovReply)}
+                                          </select>
+                                        </div>
+                                        <div class="sr-ctrl-col">
+                                          <span class="sr-mini-label">目标会话</span>
+                                          <select class="${gp ? 'active-bind' : ''}" data-group-session-override="${e(gid)}" aria-label="${e(gName)} 目标会话">
+                                            ${option('', defaultChatFollowLabel, sessionVal)}
+                                            ${groupDefaultBoundChat || gp?.kind === 'new' ? option('__new__', '自动管理（不绑定固定会话）', sessionVal) : ''}
+                                            ${isUnknownBoundChat ? option('bind:' + boundGroupChat, '固定：' + (chatsLoading ? '加载中…' : '已选会话（点击刷新核对）'), sessionVal) : ''}
+                                            ${chats.map((c) => option('bind:' + c.id, '固定：' + c.name, sessionVal)).join('')}
+                                          </select>
+                                        </div>
+                                      </div>
+                                      <div class="sr-gitem-foot">
+                                        <span class="sr-eff-line" data-group-override-desc="${e(gid)}">${groupOverrideDescHtml(groupReplyMode, groupDefaultBoundChat, ovReply, gp)}</span>
+                                        <button type="button" class="ghost sm" data-act="removeGroupOverride" data-value="${e(gid)}">恢复默认</button>
+                                      </div>
+                                    </div>`
+                                  : ''
+                              }
+                            </div>`
+                          })
+                          .join('')
+                      : `<div class="sr-empty-row">当前全部群均跟随「群聊默认」，点右上角「+ 添加群」按需覆盖。</div>`
+                  }
+                  ${
+                    groupPickerOpen
+                      ? `<div class="sr-add-bar" id="group-override-picker">
+                          <div class="sr-add-picker">
+                            <div class="sr-picker-head">
+                              <span class="sr-mini-label">${groupsLoading ? '正在读取已加入群聊…' : remainingOverrideGroups.length ? `选择要单独覆盖的群（还有 ${remainingOverrideGroups.length} 个）：` : state.groups?.length ? '已读取的群均已添加' : '暂未读取到已加入群聊'}</span>
+                              <div class="line">
+                                ${button('refreshPickerGroups', ICONS.refresh + '刷新群聊', 'ghost sm', '', groupsLoading ? 'disabled' : '')}
+                                ${button('closeGroupPicker', '取消', 'ghost sm')}
+                              </div>
+                            </div>
+                            ${remainingOverrideGroups
+                              .map(
+                                (g) => `<button type="button" class="sr-pick-row" data-act="addGroupOverride" data-value="${e(g.id)}">
+                                  <span>${e(g.name)}</span>
+                                  <span class="sr-badge blue">+ 添加</span>
+                                </button>`
+                              )
+                              .join('')}
+                          </div>
+                        </div>`
+                      : ''
+                  }
                 </div>`
               : ''
           }
@@ -1764,14 +2040,21 @@ function countdown() {
   $('#ttl').textContent = '本次授权链接剩余 ' + sec + ' 秒'
 }
 
-async function loadBotChats() {
+async function loadBotChats(force = false) {
   const f = current()
-  if (!f || f.policy.kind !== 'bind') return
+  if (!f) return
+  if (!force && chatsBot === f.bot && chats.length > 0) return
   const targetBot = f.bot
-  const rows = await bridge('chats', { bot: targetBot })
-  if (current()?.bot !== targetBot) return
-  chats = rows
-  chatsBot = targetBot
+  chatsLoading = true
+  render()
+  try {
+    const rows = await bridge('chats', { bot: targetBot })
+    if (current()?.bot !== targetBot) return
+    chats = rows
+    chatsBot = targetBot
+  } finally {
+    chatsLoading = false
+  }
 }
 
 async function change(el: HTMLInputElement) {
@@ -1824,19 +2107,88 @@ async function change(el: HTMLInputElement) {
     return
   }
 
-  const { r, f, list, id, rule: ruleId, watchField, watchLines, watchNum, watchBool, watchChat, watchSender, groupReplyOverride } = el.dataset
+  const {
+    r,
+    f,
+    list,
+    id,
+    rule: ruleId,
+    watchField,
+    watchLines,
+    watchNum,
+    watchBool,
+    watchChat,
+    watchSender,
+    groupReplyOverride,
+    groupSessionOverride
+  } = el.dataset
   const v: any = el.type === 'checkbox' ? el.checked : el.type === 'range' ? Number(el.value) : el.value
   const feat = current()
 
   if (groupReplyOverride && feat) {
     const wasDirty = dirty
+    const prevFeat = structuredClone(feat)
+    const prevPending = [...pendingOverrideGroups]
     feat.groupReplyModeOverrides ||= {}
     if (v === 'thread' || v === 'quote') {
       feat.groupReplyModeOverrides[groupReplyOverride] = v
     } else {
       delete feat.groupReplyModeOverrides[groupReplyOverride]
+      if (!Object.hasOwn(feat.groupPolicyOverrides || {}, groupReplyOverride)) {
+        if (!pendingOverrideGroups.includes(groupReplyOverride)) {
+          pendingOverrideGroups.push(groupReplyOverride)
+        }
+      }
     }
-    await autoSaveModeChange(wasDirty, feat, '已保存：按群回复方式已更新')
+    await autoSaveSessionChange(
+      wasDirty,
+      feat,
+      () => {
+        restoreFeature(feat.key, prevFeat)
+        pendingOverrideGroups = prevPending
+      },
+      '已自动保存',
+      '已自动保存：按群回复方式已更新'
+    )
+    return
+  }
+
+  if (groupSessionOverride && feat) {
+    const wasDirty = dirty
+    const prevFeat = structuredClone(feat)
+    const prevPending = [...pendingOverrideGroups]
+    feat.groupPolicyOverrides ||= {}
+    if (typeof v === 'string' && v.startsWith('bind:')) {
+      const chatId = v.slice('bind:'.length)
+      if (chatId) {
+        feat.groupPolicyOverrides[groupSessionOverride] = {
+          kind: 'bind',
+          chat: chatId,
+          consent: true
+        }
+      } else {
+        delete feat.groupPolicyOverrides[groupSessionOverride]
+      }
+    } else if (v === '__new__') {
+      feat.groupPolicyOverrides[groupSessionOverride] = { kind: 'new' }
+    } else {
+      delete feat.groupPolicyOverrides[groupSessionOverride]
+      if (!Object.hasOwn(feat.groupReplyModeOverrides || {}, groupSessionOverride)) {
+        if (!pendingOverrideGroups.includes(groupSessionOverride)) {
+          pendingOverrideGroups.push(groupSessionOverride)
+        }
+      }
+    }
+    await autoSaveSessionChange(
+      wasDirty,
+      feat,
+      () => {
+        restoreFeature(feat.key, prevFeat)
+        pendingOverrideGroups = prevPending
+      },
+      '已自动保存',
+      '已自动保存：按群目标会话已更新'
+    )
     return
   }
 
@@ -1934,11 +2286,7 @@ async function change(el: HTMLInputElement) {
     }
   }
   if (f && feat) {
-    if (f === 'bindChat') {
-      feat.policy = v ? { kind: 'bind', chat: v, consent: true } : { kind: 'bind', chat: '', consent: true }
-    } else {
-      ;(feat as any)[f] = v
-    }
+    ;(feat as any)[f] = v
     mark()
   }
   if (list && id) {
@@ -1963,45 +2311,73 @@ async function change(el: HTMLInputElement) {
       }
       render()
       return
-    case 'bindFixedSession':
-      if (feat) {
-        if (v) {
-          const existing = feat.policy.kind === 'bind' ? feat.policy.chat : ''
-          feat.policy = { kind: 'bind', chat: existing, consent: true } as Policy
-          mark()
-          render()
-          if (chatsBot !== feat.bot) {
-            await loadBotChats()
-            render()
-          }
-        } else {
-          feat.policy = { kind: 'new' }
-          mark()
-          render()
-        }
-      }
-      return
     case 'dmSessionMode':
       if (feat && DM_REPLY_MODES.some((m) => m.id === v)) {
         const wasDirty = dirty
+        const prevFeat = structuredClone(feat)
         feat.dmSessionMode = v as DmSessionMode
         const label = DM_REPLY_MODES.find((m) => m.id === v)?.label || ''
-        await autoSaveModeChange(
+        await autoSaveSessionChange(
           wasDirty,
           feat,
-          label ? '已保存：私聊回复方式已切换为' + label : '已保存私聊回复方式'
+          () => restoreFeature(feat.key, prevFeat),
+          '已自动保存',
+          label ? '已自动保存：私聊回复方式已切换为' + label : '已自动保存私聊回复方式'
+        )
+      }
+      return
+    case 'dmPolicyChat':
+      if (feat) {
+        const wasDirty = dirty
+        const prevFeat = structuredClone(feat)
+        const chatId = typeof v === 'string' ? v.trim() : ''
+        feat.dmPolicy = chatId
+          ? { kind: 'bind', chat: chatId, consent: true }
+          : { kind: 'new' }
+        await autoSaveSessionChange(
+          wasDirty,
+          feat,
+          () => restoreFeature(feat.key, prevFeat),
+          '已自动保存',
+          chatId ? '已自动保存：私聊目标会话已更新' : '已自动保存：私聊已切回自动管理'
         )
       }
       return
     case 'groupReplyMode':
       if (feat && GROUP_REPLY_MODES.some((m) => m.id === v)) {
         const wasDirty = dirty
+        const prevFeat = structuredClone(feat)
         feat.groupReplyMode = v as GroupReplyMode
         const label = GROUP_REPLY_MODES.find((m) => m.id === v)?.label || ''
-        await autoSaveModeChange(
+        await autoSaveSessionChange(
           wasDirty,
           feat,
-          label ? '已保存：群聊回复方式已切换为' + label : '已保存群聊回复方式'
+          () => restoreFeature(feat.key, prevFeat),
+          '已自动保存',
+          label ? '已自动保存：群聊默认回复方式已切换为' + label : '已自动保存群聊默认回复方式'
+        )
+      }
+      return
+    case 'groupPolicyChat':
+      if (feat) {
+        const wasDirty = dirty
+        const prevFeat = structuredClone(feat)
+        const chatId = typeof v === 'string' ? v.trim() : ''
+        applyGroupDefaultPolicy(
+          feat,
+          chatId ? { kind: 'bind', chat: chatId, consent: true } : { kind: 'new' }
+        )
+        if (!chatId && feat.groupPolicyOverrides) {
+          for (const [gid, gp] of Object.entries(feat.groupPolicyOverrides)) {
+            if (gp.kind === 'new') delete feat.groupPolicyOverrides[gid]
+          }
+        }
+        await autoSaveSessionChange(
+          wasDirty,
+          feat,
+          () => restoreFeature(feat.key, prevFeat),
+          '已自动保存',
+          chatId ? '已自动保存：群聊默认目标会话已更新' : '已自动保存：群聊默认已切回自动管理'
         )
       }
       return
@@ -2094,8 +2470,18 @@ async function roster() {
 async function save() {
   for (const f of draft.features) {
     if (f.policy.kind === 'bind' && !f.policy.chat) {
-      notice('请为「' + f.name + '」选择目标会话')
+      notice('请为「' + f.name + '」选择群聊默认目标会话')
       return
+    }
+    if (f.dmPolicy?.kind === 'bind' && !f.dmPolicy.chat) {
+      notice('请为「' + f.name + '」选择私聊目标会话')
+      return
+    }
+    for (const gp of Object.values(f.groupPolicyOverrides || {})) {
+      if (gp.kind === 'bind' && !gp.chat) {
+        notice('请为「' + f.name + '」的按群固定会话选择目标会话')
+        return
+      }
     }
     for (const rule of f.autoWatch || []) {
       rule.senderMode = rule.senderIds.length > 0 ? 'specific_senders' : 'any_sender'
@@ -2126,6 +2512,10 @@ async function save() {
   render()
   try {
     update(await bridge('save', { revision, rules: draft, expand: botExpand }), true)
+    const savedCustomized = new Set(customizedGroupIdsOf(current()))
+    pendingOverrideGroups = pendingOverrideGroups.filter((gid) => !savedCustomized.has(gid))
+    clearTimeout(sessionSaveTimer)
+    sessionSaveStatus = null
     notice('已保存「' + appName() + '」的修改')
   } finally {
     saving = false
@@ -2170,6 +2560,7 @@ async function act(a: string, v: string, ruleRef = '') {
       memberFeedback = null
       watchMemberLoadingRule = ''
       watchMemberFeedback = {}
+      resetSessionUiState(undefined)
       chats = []
       chatsBot = ''
       render(true)
@@ -2184,14 +2575,119 @@ async function act(a: string, v: string, ruleRef = '') {
       watchMemberLoadingRule = ''
       watchMemberFeedback = {}
       botGroupScopeMode = current()?.groups.length ? 'selected' : 'all'
+      resetSessionUiState(current())
       chats = []
       chatsBot = ''
+      chatsLoading = false
       render(true)
-      if (current()?.policy.kind === 'bind') {
-        await loadBotChats()
-        render()
-      }
+      await loadBotChats(true).catch(() => {})
+      render()
       return
+    case 'toggleGroupOverridesList':
+      groupOverridesListOpen = !groupOverridesListOpen
+      if (!groupOverridesListOpen) groupPickerOpen = false
+      render()
+      return
+    case 'toggleGroupOverrideRow':
+      if (expandedGroupOverrideRows.has(v)) expandedGroupOverrideRows.delete(v)
+      else expandedGroupOverrideRows.add(v)
+      render()
+      return
+    case 'toggleGroupPicker': {
+      const f = current()
+      if (!groupPickerOpen) {
+        groupOverridesListOpen = true
+        groupPickerOpen = true
+        const needGroups = !state.groups?.length
+        const needChats = Boolean(f && chatsBot !== f.bot && !chatsLoading)
+        if (needGroups) {
+          groupsLoading = true
+          render()
+          try {
+            update(await bridge('groups', {}))
+          } catch (err) {
+            notice(err instanceof Error ? err.message : '未能读取已加入群聊')
+          } finally {
+            groupsLoading = false
+          }
+        }
+        if (needChats) {
+          await loadBotChats(true).catch(() => {})
+        }
+      } else {
+        groupPickerOpen = false
+      }
+      render()
+      return
+    }
+    case 'closeGroupPicker':
+      groupPickerOpen = false
+      render()
+      return
+    case 'refreshPickerGroups':
+      groupsLoading = true
+      render()
+      try {
+        update(await bridge('groups', {}))
+        notice(
+          state.groups.length
+            ? '已读取 ' + state.groups.length + ' 个已加入群聊'
+            : '当前尚未读取到已加入群聊'
+        )
+      } finally {
+        groupsLoading = false
+      }
+      render()
+      return
+    case 'addGroupOverride': {
+      const f = current()
+      if (!f || !v) return
+      if (!customizedGroupIdsOf(f).includes(v) && !pendingOverrideGroups.includes(v)) {
+        pendingOverrideGroups.push(v)
+      }
+      expandedGroupOverrideRows.add(v)
+      groupOverridesListOpen = true
+      groupPickerOpen = false
+      flashSessionStatus('ok', '已添加群，请选择覆盖项', 2000)
+      render()
+      return
+    }
+    case 'removeGroupOverride': {
+      const f = current()
+      if (!f || !v) return
+      const hadOverride =
+        Object.hasOwn(f.groupReplyModeOverrides || {}, v) ||
+        Object.hasOwn(f.groupPolicyOverrides || {}, v)
+      if (!hadOverride) {
+        pendingOverrideGroups = pendingOverrideGroups.filter((id) => id !== v)
+        expandedGroupOverrideRows.delete(v)
+        flashSessionStatus('ok', '已恢复跟随默认', 1800)
+        notice('已恢复跟随默认')
+        render()
+        return
+      }
+      const wasDirty = dirty
+      const prevFeat = structuredClone(f)
+      const prevPending = [...pendingOverrideGroups]
+      const prevExpanded = new Set(expandedGroupOverrideRows)
+      if (f.groupReplyModeOverrides) delete f.groupReplyModeOverrides[v]
+      if (f.groupPolicyOverrides) delete f.groupPolicyOverrides[v]
+      pendingOverrideGroups = pendingOverrideGroups.filter((id) => id !== v)
+      expandedGroupOverrideRows.delete(v)
+      await autoSaveSessionChange(
+        wasDirty,
+        f,
+        () => {
+          restoreFeature(f.key, prevFeat)
+          pendingOverrideGroups = prevPending
+          expandedGroupOverrideRows = prevExpanded
+        },
+        '已恢复跟随默认',
+        '已自动保存：该群已恢复跟随默认',
+        true
+      )
+      return
+    }
     case 'addWatchRule': {
       const f = current()
       if (!f) return
@@ -2338,9 +2834,11 @@ async function act(a: string, v: string, ruleRef = '') {
         public: true,
         dm: true,
         dmSessionMode: 'reuse',
+        dmPolicy: { kind: 'new' },
         groupAt: true,
         groupReplyMode: 'thread',
         groupReplyModeOverrides: {},
+        groupPolicyOverrides: {},
         memberAccessMode: 'owner_and_group_members',
         groupConfirmMode: 'group_owner_and_requester',
         delegate: false,
@@ -2352,8 +2850,13 @@ async function act(a: string, v: string, ruleRef = '') {
         groups: []
       })
       botGroupScopeMode = 'all'
+      resetSessionUiState(current())
+      chats = []
+      chatsBot = ''
       mark()
       render(true)
+      await loadBotChats(true).catch(() => {})
+      render()
       return
     }
     case 'unbind': {
@@ -2417,7 +2920,7 @@ async function act(a: string, v: string, ruleRef = '') {
       return
     }
     case 'refreshChats':
-      await loadBotChats()
+      await loadBotChats(true)
       notice('已刷新会话列表')
       render()
       return
@@ -2427,6 +2930,7 @@ async function act(a: string, v: string, ruleRef = '') {
     case 'reset':
       if (!(await confirmAction('放弃这台机器人全部未保存的修改？'))) return
       update(await bridge('snapshot'), true)
+      resetSessionUiState(current())
       break
     case 'save':
       await save()
