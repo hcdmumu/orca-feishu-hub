@@ -74,7 +74,7 @@ function makeControllerPlatform(appId = 'cli_rc24test000001') {
 }
 
 test('1. rc.24 dmPolicy 缺省向下兼容旧 policy、独立落盘互不串扰与 3 层策略解析优先级', () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.24')
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.25')
 
   // Legacy config: policy=bind, dmPolicy=undefined -> both DM and unoverridden group inherit policy
   const legacyRules: any = structuredClone(config().rules)

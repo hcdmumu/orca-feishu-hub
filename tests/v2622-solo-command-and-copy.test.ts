@@ -12,7 +12,7 @@ const asId = (v: unknown): string => {
 }
 
 test('1. rc.24 版本、面板「会话与回复方式」文案、排队卡文案与全仓零 /thread 残留契约', () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.24')
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.25')
 
   const panelSrc = readFileSync('src/panel.ts', 'utf8')
   assert(

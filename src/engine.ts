@@ -40,6 +40,7 @@ import {
   route,
   safe,
   sanitizeOutbound,
+  sanitizeSessionSharedSlots,
   uid,
   virtualSessionFeature,
   type AutoWatchRule,
@@ -225,7 +226,7 @@ function resetTopicContextForNew(s: State, topicKey: string) {
 }
 
 function sharedQueueKey(s: State, t: Topic | undefined, topicKey: string): string | undefined {
-  if (!t) return undefined
+  if (!t || t.targetKind === 'session') return undefined
   if (t.strategy === 'bind' && t.chat) return 'chat:' + t.chat
   if (t.dmReuse) return 'topic:' + topicKey
   if (t.groupShared) return 'topic:' + topicKey
@@ -397,18 +398,22 @@ function claim(
   const f = r.feature!,
     p = r.policy!
   const existingTopic = r.topic ? s.topics[r.topic] : undefined
-  const forcedThread = opts?.forceIndependentThread === true || existingTopic?.forcedThread === true
+  const isSessionTopic = existingTopic?.targetKind === 'session'
+  const forcedThread =
+    !isSessionTopic && (opts?.forceIndependentThread === true || existingTopic?.forcedThread === true)
   const existingRootOwner = Boolean(
     m.root && (s.topics[ref(m, m.root)] || s.refs[ref(m, m.root)])
   )
   const root = !r.topic && (forcedThread || existingRootOwner) ? m.id : m.root || m.id
   const dmReuse =
+    !isSessionTopic &&
     !forcedThread &&
     m.dm &&
     (!m.thread || Boolean(findQueueFallback(s, m))) &&
     effectiveDmSessionMode(f) === 'reuse' &&
     (p.kind === 'new' || p.kind === 'seed')
   const groupShared =
+    !isSessionTopic &&
     !forcedThread &&
     !m.dm &&
     (!m.thread || Boolean(findQueueFallback(s, m))) &&
@@ -511,12 +516,13 @@ function claim(
   }
   j.topic = key
   const t = s.topics[key]
+  const isSession = t.targetKind === 'session'
   const quoteGroup = !forcedThread && !m.dm && !m.thread && t.replyInThread === false
-  if (dmReuse && dmSlot) {
+  if (!isSession && dmReuse && dmSlot) {
     t.dmReuse = true
     t.slotKey = dmSlot
     s.dmSessions = { ...(s.dmSessions || {}), [dmSlot]: key }
-  } else if (groupShared && grpSlot) {
+  } else if (!isSession && groupShared && grpSlot) {
     t.groupShared = true
     t.slotKey = grpSlot
     t.thread = undefined
@@ -574,10 +580,20 @@ function claimAutoWatch(
   id = uid() as string
 ) {
   // AutoWatch alerts ALWAYS use independent thread & independent Orca session,
-  // never mixing into group shared slots or feature-level fixed sessions.
+  // never mixing into group shared slots, pre-bound local sessions, or feature-level fixed sessions.
   const p: Policy = { kind: 'new' }
-  const root = m.root || m.id
-  const key = ref(m, root)
+  const rawRoot = m.root || m.id
+  const rawKey = ref(m, rawRoot)
+  const existingAtRoot = s.topics[rawKey]
+  const conflictWithNonWatch = Boolean(
+    existingAtRoot &&
+      (existingAtRoot.targetKind === 'session' ||
+        existingAtRoot.groupShared ||
+        existingAtRoot.strategy === 'bind' ||
+        !existingAtRoot.autoWatchRuleId)
+  )
+  const root = conflictWithNonWatch ? m.id : rawRoot
+  const key = conflictWithNonWatch ? ref(m, 'aw:' + m.id) : rawKey
   if (!s.topics[key]) {
     const t: Topic = {
       root,
@@ -651,7 +667,9 @@ function aliasTopic(
   const t = s.topics[topicKey]
   if (!t) return
   const noThread = Boolean(
-    !t.forcedThread && (t.dmReuse || t.groupShared || (!t.dm && t.replyInThread === false))
+    !t.forcedThread &&
+      ((t.targetKind !== 'session' && (t.dmReuse || t.groupShared)) ||
+        (!t.dm && t.replyInThread === false))
   )
   if (d.thread && !t.thread && !noThread) t.thread = d.thread
   const idKey = ref(channel, d.id)
@@ -866,7 +884,7 @@ export class Engine {
     if (t?.forcedThread || m.thread) return false
     if (t) {
       if (t.replyInThread === true) return false
-      if (t.dmReuse) return true
+      if (t.targetKind !== 'session' && t.dmReuse) return true
     }
     if (f) return effectiveDmSessionMode(f) === 'reuse'
     if (t) {
@@ -890,6 +908,7 @@ export class Engine {
       const existing = findTopic(this.s, m)
       const bound = existing ? this.s.topics[existing] : undefined
       if (bound) {
+        if (bound.targetKind === 'session') return bound.replyInThread !== true
         const bf = this.s.rules.features.find((x) => x.key === bound.key && x.bot === bound.bot)
         if (bf) return effectiveDmSessionMode(bf) === 'reuse'
         if (bound.dmReuse) return true
@@ -1057,6 +1076,7 @@ export class Engine {
     const now = this.clock()
     const dirs: { id: string; dir?: string }[] = []
     await this.db.edit((s) => {
+      sanitizeSessionSharedSlots(s)
       for (const j of Object.values(s.jobs)) {
         if (j.stage === 'creating') {
           j.stage = 'review'
@@ -1268,6 +1288,7 @@ export class Engine {
       c.state !== 'open' ||
       !j ||
       !t ||
+      t.targetKind === 'session' ||
       j.stage !== 'queued' ||
       j.queueCard?.state !== 'waiting'
     ) {
@@ -1303,7 +1324,7 @@ export class Engine {
           if (cardRec && cardRec.state === 'open') cardRec.state = 'closed'
         }
       }
-      if (jobRec?.queueCard?.state !== 'transferred') {
+      if (jobRec?.queueCard?.state !== 'transferred' && t.targetKind !== 'session') {
         s.queueFallbackThreads ||= {}
         const fb = {
           topicKey: j.topic,
@@ -1598,7 +1619,11 @@ export class Engine {
               return claim(s, { ...m, text: slash.rest }, targetFeat.key)
             }
             const slot = groupSharedSlot(s.identity.app, targetFeat.key, targetFeat.bot, m.room)
-            const activeKey = s.groupSessions?.[slot]
+            const rawActiveKey = s.groupSessions?.[slot]
+            const activeKey =
+              rawActiveKey && s.topics[rawActiveKey]?.targetKind !== 'session'
+                ? rawActiveKey
+                : undefined
             if (activeKey && isTopicBusy(s, activeKey)) {
               return {
                 hint: true,
@@ -1622,7 +1647,11 @@ export class Engine {
           const dmFeatures = targetFeat ? [targetFeat] : allowedList
           for (const df of dmFeatures) {
             const slot = dmReuseSlot(df.key, m.room, m.actor)
-            const activeKey = s.dmSessions?.[slot]
+            const rawActiveKey = s.dmSessions?.[slot]
+            const activeKey =
+              rawActiveKey && s.topics[rawActiveKey]?.targetKind !== 'session'
+                ? rawActiveKey
+                : undefined
             if (activeKey && isTopicBusy(s, activeKey)) {
               return {
                 hint: true,
@@ -2150,6 +2179,7 @@ export class Engine {
       t = j ? s.topics[j.topic] : undefined,
       f = t ? s.rules.features.find((v) => v.key === t.key && v.bot === t.bot) : undefined
     if (c.type === 'queue') {
+      if (!t || t.targetKind === 'session') return false
       const actorOk = Boolean(x.actor && m && (x.actor === m.actor || x.actor === s.identity.owner))
       const nonceOk = !c.nonce || !x.nonce || x.nonce === c.nonce
       return !!(
@@ -2206,9 +2236,9 @@ export class Engine {
       (c.type === 'ask' ? askAllowed : allowed(s, x) && m.actor === x.actor) &&
       c.expires > this.clock() &&
       (!x.thread ||
-        (t?.dmReuse && m.dm && !m.thread) ||
+        (t?.targetKind !== 'session' && t?.dmReuse && m.dm && !m.thread) ||
         x.thread === m.thread ||
-        (!t?.dmReuse && x.thread === t?.thread))
+        ((t?.targetKind === 'session' || !t?.dmReuse) && x.thread === t?.thread))
     )
   }
   async submitDetailed(x: Click): Promise<ClickOutcome> {
@@ -2241,7 +2271,11 @@ export class Engine {
         const k = s.cards[x.token]
         const j = k ? s.jobs[k.job] : undefined
         const oldTopic = j ? s.topics[j.topic] : undefined
-        if (this.closing || !k || !j || !oldTopic) {
+        if (this.closing || !k || !j || !oldTopic || oldTopic.targetKind === 'session') {
+          if (oldTopic?.targetKind === 'session') {
+            if (k && k.state === 'open') k.state = 'closed'
+            if (j?.queueCard && j.queueCard.state === 'waiting') j.queueCard.state = 'closed'
+          }
           return { action: 'invalid' as const }
         }
         if (!this.mark(s, x)) {
@@ -2511,7 +2545,7 @@ export class Engine {
       if (j.stage === 'done' || j.stage === 'review') continue
       const topicObj = this.s.topics[j.topic]
       const chat = topicObj?.chat
-      const slot = topicObj?.slotKey
+      const slot = topicObj?.targetKind === 'session' ? undefined : topicObj?.slotKey
       if (
         (j.topic && topics.has(j.topic)) ||
         (chat && chats.has(chat)) ||

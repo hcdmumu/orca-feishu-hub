@@ -44,7 +44,7 @@ function makeAutoWatchRule(overrides: Partial<AutoWatchRule> = {}): AutoWatchRul
 }
 
 test('1. rc.20~rc.24 版本与配置面板/旧数据平滑迁移契约 + autoWatch 绝对隔离（不混入群共享或功能级固定会话）', async () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.24')
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.25')
 
   // Panel source contract: removed old 「新话题」 section, setPolicy, and #bindFixedSession toggle; unified 3-tier 「会话与回复方式」
   const panelSrc = readFileSync('src/panel.ts', 'utf8')

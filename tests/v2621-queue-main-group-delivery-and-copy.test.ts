@@ -11,7 +11,7 @@ const asId = (v: unknown): string => {
 }
 
 test('1. rc.24 版本与排队卡片主群折叠预览/Thread 正文/按钮/底部提示及完成状态摘要文案断言', () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.24')
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.25')
 
   const groupCard = queueNoticeCard(
     {

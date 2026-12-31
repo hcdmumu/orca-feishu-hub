@@ -73,7 +73,7 @@ function makeControllerPlatform(appId = 'cli_rc23test000001') {
 }
 
 test('1. rc.23~rc.24 版本契约、Schema 兼容、同 Bot 多群共享放行与跨 Bot 严格拦截', () => {
-  assert.equal(PLUGIN_VERSION, '2.6.0-rc.24')
+  assert.equal(PLUGIN_VERSION, '2.6.0-rc.25')
 
   // Legacy config missing groupPolicyOverrides -> defaults cleanly to {}
   const raw: any = structuredClone(config().rules)

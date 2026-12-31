@@ -729,6 +729,74 @@ export function upgradeRules(raw: unknown): unknown {
   })
   return changed ? { ...next, features: normalizedFeatures } : next
 }
+export function sanitizeSessionSharedSlots(state: State): boolean {
+  let changed = false
+  const isSessionKey = (topicKey: unknown): boolean =>
+    typeof topicKey === 'string' && state.topics?.[topicKey]?.targetKind === 'session'
+
+  if (state.groupSessions && typeof state.groupSessions === 'object') {
+    for (const [slot, topicKey] of Object.entries(state.groupSessions)) {
+      if (isSessionKey(topicKey)) {
+        delete state.groupSessions[slot]
+        bumpSlotGeneration(state, slot)
+        changed = true
+      }
+    }
+  }
+  if (state.dmSessions && typeof state.dmSessions === 'object') {
+    for (const [slot, topicKey] of Object.entries(state.dmSessions)) {
+      if (isSessionKey(topicKey)) {
+        delete state.dmSessions[slot]
+        bumpSlotGeneration(state, slot)
+        changed = true
+      }
+    }
+  }
+  if (state.queueFallbackThreads && typeof state.queueFallbackThreads === 'object') {
+    for (const [fbKey, fb] of Object.entries(state.queueFallbackThreads)) {
+      if (fb && isSessionKey(fb.topicKey)) {
+        delete state.queueFallbackThreads[fbKey]
+        changed = true
+      }
+    }
+  }
+  if (state.topics && typeof state.topics === 'object') {
+    for (const t of Object.values(state.topics)) {
+      if (!t || t.targetKind !== 'session') continue
+      if (Object.hasOwn(t, 'slotKey')) {
+        delete t.slotKey
+        changed = true
+      }
+      if (Object.hasOwn(t, 'slotGeneration')) {
+        delete t.slotGeneration
+        changed = true
+      }
+      if (Object.hasOwn(t, 'groupShared')) {
+        delete t.groupShared
+        changed = true
+      }
+      if (Object.hasOwn(t, 'dmReuse')) {
+        delete t.dmReuse
+        changed = true
+      }
+    }
+  }
+  if (state.jobs && typeof state.jobs === 'object') {
+    for (const j of Object.values(state.jobs)) {
+      if (!j?.queueCard || !isSessionKey(j.topic)) continue
+      if (j.queueCard.state === 'waiting') {
+        j.queueCard.state = 'closed'
+        changed = true
+      }
+      const card = state.cards?.[j.queueCard.token]
+      if (card && card.type === 'queue' && card.state === 'open') {
+        card.state = 'closed'
+        changed = true
+      }
+    }
+  }
+  return changed
+}
 export function migrateLegacyState(state: State): State {
   if (state.rules && Array.isArray((state.rules as any).features)) {
     for (const f of (state.rules as any).features) {
@@ -769,6 +837,7 @@ export function migrateLegacyState(state: State): State {
       }
     }
   }
+  sanitizeSessionSharedSlots(state)
   return state
 }
 export function validate(raw: unknown) {
@@ -876,7 +945,10 @@ export function findQueueFallback(s: State, m: Incoming): QueueFallbackRef | und
   for (const id of [m.thread, m.parent]) {
     if (!id) continue
     const hit = s.queueFallbackThreads[ref(m, id)]
-    if (hit && hit.room === m.room && hit.dm === m.dm) return hit
+    if (hit && hit.room === m.room && hit.dm === m.dm) {
+      if (s.topics[hit.topicKey]?.targetKind === 'session') continue
+      return hit
+    }
   }
   return undefined
 }
@@ -1233,7 +1305,12 @@ export function route(
   ) {
     const activeKey = s.dmSessions?.[dmReuseSlot(f.key, m.room, m.actor)]
     const activeTopic = activeKey ? s.topics[activeKey] : undefined
-    if (activeKey && activeTopic && permitted(s, activeTopic, m)) {
+    if (
+      activeKey &&
+      activeTopic &&
+      activeTopic.targetKind !== 'session' &&
+      permitted(s, activeTopic, m)
+    ) {
       topic = activeKey
       bound = activeTopic
     }
@@ -1250,7 +1327,12 @@ export function route(
     const slot = groupSharedSlot(s.identity.app, f.key, f.bot, m.room)
     const activeKey = s.groupSessions?.[slot]
     const activeTopic = activeKey ? s.topics[activeKey] : undefined
-    if (activeKey && activeTopic && permitted(s, activeTopic, m)) {
+    if (
+      activeKey &&
+      activeTopic &&
+      activeTopic.targetKind !== 'session' &&
+      permitted(s, activeTopic, m)
+    ) {
       topic = activeKey
       bound = activeTopic
     }

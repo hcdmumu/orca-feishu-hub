@@ -47,6 +47,7 @@ import {
   requireThat,
   reason,
   sanitizeOutbound,
+  sanitizeSessionSharedSlots,
   scopeDiff,
   validate,
   uid,
@@ -1273,6 +1274,7 @@ class Robot {
       }
     await this.db.edit((s) => {
       s.rules = r
+      sanitizeSessionSharedSlots(s)
       const activeInSave = new Set(
         Object.values(s.jobs)
           .filter((j) => j.stage !== 'done' && j.stage !== 'review')
@@ -1443,6 +1445,7 @@ class Robot {
           }
         }
       }
+      sanitizeSessionSharedSlots(s)
       if (s.chatRules && removedChats.size) {
         const stillUsed = new Set(
           Object.values(s.topics)
